@@ -23,6 +23,7 @@ export const en = {
     title: "Interactive Web Terminal",
     splitPane: "Split Terminal",
     closeSplitPane: "Close Split",
+    splitterTooltip: "Double-click to reset 50%, drag to resize",
     paneMain: "Terminal #1",
     paneSplit: "Terminal #2",
     activePaneBadge: "Active",
@@ -313,6 +314,9 @@ export const en = {
       commandRequired: 'Command is required',
       scriptRequired: 'Script is required',
       noScripts: 'No scripts available in Hub. Use Shell Command or add scripts to script library.',
+      advancedOptions: 'Advanced Options (Concurrency, Timeout, CWD)',
+      loadingScripts: 'Loading scripts...',
+      selectScriptPlaceholder: '-- Select a script --',
       presets: {
         everyMinute: 'Every minute',
         every5Min: 'Every 5 min',
@@ -381,6 +385,11 @@ export const en = {
   common: {
     serverTimezone: 'Server Timezone',
     serverTimezoneTooltip: 'Global baseline timezone of the server',
+    confirm: 'Confirm',
+    cancel: 'Cancel',
+    moreActions: 'More Actions',
+    lightTheme: 'Light Theme',
+    darkTheme: 'Dark Theme',
   },
   tasks: {
     tabName: 'Tasks',
@@ -422,6 +431,9 @@ export const en = {
       timeoutPlaceholder: 'Leave empty for unlimited',
       submit: 'Start Task',
       cancel: 'Cancel',
+      starting: 'Starting...',
+      invalidTimeout: 'Timeout must be a positive integer',
+      startFailed: 'Failed to start task',
     },
     logsModal: {
       title: 'Task Execution Logs',

@@ -1,4 +1,4 @@
-import React, { useEffect, useId } from 'react';
+import React, { useEffect, useId, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 
@@ -20,6 +20,13 @@ export interface ModalShellProps {
   bodyClassName?: string;
   noHeader?: boolean;
   ariaLabel?: string;
+  fullscreen?: boolean;
+}
+
+const openModalStack: symbol[] = [];
+
+export function isTopMostModal(stack: readonly symbol[], id: symbol): boolean {
+  return stack.length > 0 && stack[stack.length - 1] === id;
 }
 
 export function getModalShellClasses(opts: {
@@ -27,6 +34,7 @@ export function getModalShellClasses(opts: {
   zIndex?: 'base' | 'nested';
   maxWidthClassName?: string;
   heightClassName?: string;
+  fullscreen?: boolean;
 }): {
   backdropClassName: string;
   panelClassName: string;
@@ -42,6 +50,14 @@ export function getModalShellClasses(opts: {
       panelClassName: `ui-modal-shell bg-[var(--bg-sidebar)] border-l border-[var(--border-subtle)] text-[var(--text-primary)] shadow-[var(--shadow-popover)] h-full w-full ${maxW} flex flex-col overflow-hidden`
         .replace(/\s+/g, ' ')
         .trim(),
+      bodyClassName: 'flex-1 min-h-0 overflow-y-auto overscroll-contain',
+    };
+  }
+
+  if (opts.fullscreen) {
+    return {
+      backdropClassName: `fixed inset-0 ${zClass} flex items-center justify-center p-0 bg-zinc-950/35 dark:bg-black/60 backdrop-blur-xl ui-modal-shell`,
+      panelClassName: 'ui-card ui-modal-shell overflow-hidden flex flex-col w-screen h-[100dvh] max-h-[100dvh] max-w-none rounded-none border-0',
       bodyClassName: 'flex-1 min-h-0 overflow-y-auto overscroll-contain',
     };
   }
@@ -79,19 +95,34 @@ export const ModalShell: React.FC<ModalShellProps> = ({
   bodyClassName,
   noHeader = false,
   ariaLabel,
+  fullscreen = false,
 }) => {
   const titleId = useId();
+  const modalIdRef = useRef<symbol | null>(null);
+  if (!modalIdRef.current) {
+    modalIdRef.current = Symbol('ModalShell');
+  }
 
   useEffect(() => {
     if (!isOpen || typeof window === 'undefined') return;
+    const modalId = modalIdRef.current!;
+    openModalStack.push(modalId);
+
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (!isTopMostModal(openModalStack, modalId)) return;
       if (shouldCloseOnModalKeyDown(e.key, disableClose)) {
         e.stopPropagation();
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      const idx = openModalStack.lastIndexOf(modalId);
+      if (idx !== -1) {
+        openModalStack.splice(idx, 1);
+      }
+    };
   }, [isOpen, onClose, disableClose]);
 
   if (!isOpen || typeof document === 'undefined') {
@@ -103,6 +134,7 @@ export const ModalShell: React.FC<ModalShellProps> = ({
     zIndex,
     maxWidthClassName,
     heightClassName,
+    fullscreen,
   });
 
   const handleBackdropClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -125,7 +157,7 @@ export const ModalShell: React.FC<ModalShellProps> = ({
         className={classes.panelClassName}
         onClick={(e) => e.stopPropagation()}
       >
-        {variant === 'modal' && (
+        {variant === 'modal' && !fullscreen && (
           <div className="sm:hidden w-10 h-1 bg-[var(--border-hover)] rounded-full mx-auto mt-2 mb-1 shrink-0" />
         )}
 

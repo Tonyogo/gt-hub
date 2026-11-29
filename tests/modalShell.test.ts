@@ -3,7 +3,10 @@ import * as path from 'path';
 import {
   getModalShellClasses,
   shouldCloseOnModalKeyDown,
+  isTopMostModal,
 } from '../frontend/src/components/ui/ModalShell';
+import { en } from '../frontend/src/i18n/locales/en';
+import { zh } from '../frontend/src/i18n/locales/zh';
 
 describe('ModalShell Portal Primitive & Accessibility', () => {
   const modalShellPath = path.resolve(__dirname, '../frontend/src/components/ui/ModalShell.tsx');
@@ -68,5 +71,79 @@ describe('ModalShell Portal Primitive & Accessibility', () => {
     expect(src).not.toContain('indigo-');
     expect(src).not.toContain('slate-');
     expect(src).not.toContain('zoom-in');
+  });
+
+  test('getModalShellClasses supports true fullscreen mode removing max-h-[88dvh], padding, and border radius', () => {
+    const classes = getModalShellClasses({
+      variant: 'modal',
+      zIndex: 'base',
+      maxWidthClassName: 'max-w-5xl',
+      heightClassName: 'h-[88dvh]',
+      fullscreen: true,
+    });
+    expect(classes.backdropClassName).toContain('p-0');
+    expect(classes.backdropClassName).not.toContain('sm:p-4');
+    expect(classes.panelClassName).toContain('w-screen');
+    expect(classes.panelClassName).toContain('h-[100dvh]');
+    expect(classes.panelClassName).toContain('max-h-[100dvh]');
+    expect(classes.panelClassName).toContain('max-w-none');
+    expect(classes.panelClassName).toContain('rounded-none');
+    expect(classes.panelClassName).toContain('border-0');
+    expect(classes.panelClassName).not.toContain('max-h-[88dvh]');
+    expect(classes.panelClassName).not.toContain('sm:rounded-xl');
+  });
+
+  test('isTopMostModal ensures Escape closes only the topmost stacked modal', () => {
+    const baseId = Symbol('base');
+    const nestedId = Symbol('nested');
+    expect(isTopMostModal([baseId, nestedId], nestedId)).toBe(true);
+    expect(isTopMostModal([baseId, nestedId], baseId)).toBe(false);
+    expect(isTopMostModal([], baseId)).toBe(false);
+  });
+
+  test('ConfirmDialog uses nested ModalShell, disableClose guard, semantic tones, and zero Context dependencies', () => {
+    const confirmPath = path.resolve(__dirname, '../frontend/src/components/ui/ConfirmDialog.tsx');
+    expect(fs.existsSync(confirmPath)).toBe(true);
+    const src = fs.readFileSync(confirmPath, 'utf-8');
+    expect(src).toContain('ModalShell');
+    expect(src).toContain('zIndex="nested"');
+    expect(src).toContain('disableClose={isLoading}');
+    expect(src).toContain('ui-btn-danger');
+    expect(src).toContain('ui-btn-primary');
+    expect(src).toContain('Loader2');
+    expect(src).toContain('disabled={isLoading}');
+    expect(src).not.toContain('createContext');
+  });
+
+  test('ToastPortal renders via document.body Portal at z-[70] above all modals', () => {
+    const toastPath = path.resolve(__dirname, '../frontend/src/components/ui/ToastPortal.tsx');
+    expect(fs.existsSync(toastPath)).toBe(true);
+    const src = fs.readFileSync(toastPath, 'utf-8');
+    expect(src).toContain('createPortal(');
+    expect(src).toContain('document.body');
+    expect(src).toContain("typeof document === 'undefined'");
+    expect(src).toContain('z-[70]');
+    expect(src).toContain('ui-elevated-glass');
+    expect(src).toContain('shadow-[var(--shadow-popover)]');
+    expect(src).toContain('top-right');
+    expect(src).toContain('bottom-right');
+    expect(src).not.toContain('createContext');
+  });
+
+  test('i18n locales include common, splitterTooltip, tasks.createModal, and cron.modal keys', () => {
+    for (const locale of [en, zh]) {
+      expect((locale.common as any).confirm).toBeTruthy();
+      expect((locale.common as any).cancel).toBeTruthy();
+      expect((locale.common as any).moreActions).toBeTruthy();
+      expect((locale.common as any).lightTheme).toBeTruthy();
+      expect((locale.common as any).darkTheme).toBeTruthy();
+      expect((locale.webTerminal as any).splitterTooltip).toBeTruthy();
+      expect((locale.tasks.createModal as any).starting).toBeTruthy();
+      expect((locale.tasks.createModal as any).invalidTimeout).toBeTruthy();
+      expect((locale.tasks.createModal as any).startFailed).toBeTruthy();
+      expect((locale.cron.modal as any).advancedOptions).toBeTruthy();
+      expect((locale.cron.modal as any).loadingScripts).toBeTruthy();
+      expect((locale.cron.modal as any).selectScriptPlaceholder).toBeTruthy();
+    }
   });
 });

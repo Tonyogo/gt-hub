@@ -25,6 +25,7 @@ export const zh: Translations = {
     title: "交互式网页终端",
     splitPane: "左右分屏",
     closeSplitPane: "关闭分屏",
+    splitterTooltip: "双击恢复 50% 居中，拖拽调整比例",
     paneMain: "终端 #1",
     paneSplit: "终端 #2",
     activePaneBadge: "当前活动",
@@ -315,6 +316,9 @@ export const zh: Translations = {
       commandRequired: '请输入执行命令',
       scriptRequired: '请选择要执行的托管脚本',
       noScripts: 'Hub 中暂无可用脚本，请选择“直接命令”或先前往脚本库创建',
+      advancedOptions: '高级选项 (并发策略、超时、工作目录)',
+      loadingScripts: '加载脚本列表中...',
+      selectScriptPlaceholder: '-- 请选择脚本 --',
       presets: {
         everyMinute: '每 1 分钟',
         every5Min: '每 5 分钟',
@@ -383,6 +387,11 @@ export const zh: Translations = {
   common: {
     serverTimezone: '服务器时区',
     serverTimezoneTooltip: '服务器全局基准时区',
+    confirm: '确认',
+    cancel: '取消',
+    moreActions: '更多操作',
+    lightTheme: '亮色主题',
+    darkTheme: '暗色主题',
   },
   tasks: {
     tabName: '任务管理',
@@ -424,6 +433,9 @@ export const zh: Translations = {
       timeoutPlaceholder: '留空表示无限制',
       submit: '启动任务',
       cancel: '取消',
+      starting: '正在启动...',
+      invalidTimeout: '超时时间必须为正整数',
+      startFailed: '启动任务失败',
     },
     logsModal: {
       title: '任务执行日志',
