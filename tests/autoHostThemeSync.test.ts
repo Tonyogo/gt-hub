@@ -10,6 +10,7 @@ import {
   resolveAutoTheme,
   resolveThemeBackgroundColor,
   getEmbeddedShellVisibility,
+  isAcceptedThemeMessageEvent,
 } from '../frontend/src/theme/ThemeContext';
 
 describe('Auto System & Embedded Host Theme Sync Engine', () => {
@@ -481,5 +482,219 @@ describe('Auto System & Embedded Host Theme Sync Engine', () => {
     expect(terminalCode).toMatch(
       /xtermRef\.current\.options\.theme\s*=[\s\S]{0,160}xtermRef\.current\.refresh\(/
     );
+  });
+
+  test('isAcceptedThemeMessageEvent strictly enforces parent source in iframe and same-origin protocol types in standalone', () => {
+    const parentWin = { id: 'parent' };
+    const otherWin = { id: 'other' };
+    const embeddedWin = {
+      self: { id: 'self' },
+      top: parentWin,
+      parent: parentWin,
+      location: { origin: 'https://hub.example.com' },
+    };
+
+    expect(
+      isAcceptedThemeMessageEvent(
+        { source: parentWin as any, origin: 'https://app-hub.example.com', data: { type: 'theme-change', theme: 'light' } },
+        embeddedWin
+      )
+    ).toBe(true);
+    expect(
+      isAcceptedThemeMessageEvent(
+        { source: otherWin as any, origin: 'https://hub.example.com', data: { type: 'theme-change', theme: 'light' } },
+        embeddedWin
+      )
+    ).toBe(false);
+    expect(
+      isAcceptedThemeMessageEvent(
+        { source: null, origin: 'https://hub.example.com', data: { type: 'theme-change', theme: 'light' } },
+        embeddedWin
+      )
+    ).toBe(false);
+
+    const standaloneSelf = { id: 'self' };
+    const standaloneWin = {
+      self: standaloneSelf,
+      top: standaloneSelf,
+      parent: standaloneSelf,
+      location: { origin: 'https://hub.example.com' },
+    };
+
+    // Unrelated extension/page noise even from same origin must be rejected
+    expect(
+      isAcceptedThemeMessageEvent(
+        { source: standaloneSelf as any, origin: 'https://hub.example.com', data: { mode: 'light' } },
+        standaloneWin
+      )
+    ).toBe(false);
+    expect(
+      isAcceptedThemeMessageEvent(
+        { source: standaloneSelf as any, origin: 'https://hub.example.com', data: { value: 'dark' } },
+        standaloneWin
+      )
+    ).toBe(false);
+    expect(
+      isAcceptedThemeMessageEvent(
+        { source: standaloneSelf as any, origin: 'https://hub.example.com', data: { isDark: false } },
+        standaloneWin
+      )
+    ).toBe(false);
+    // Cross-origin standalone messages must be rejected
+    expect(
+      isAcceptedThemeMessageEvent(
+        { source: otherWin as any, origin: 'https://evil.example.com', data: { type: 'theme-change', theme: 'light' } },
+        standaloneWin
+      )
+    ).toBe(false);
+    // Same-origin explicit theme protocol messages must be accepted
+    expect(
+      isAcceptedThemeMessageEvent(
+        { source: standaloneSelf as any, origin: 'https://hub.example.com', data: { type: 'theme-change', theme: 'light' } },
+        standaloneWin
+      )
+    ).toBe(true);
+    expect(
+      isAcceptedThemeMessageEvent(
+        { source: standaloneSelf as any, origin: 'https://hub.example.com', data: JSON.stringify({ type: 'set-theme', theme: 'dark' }) },
+        standaloneWin
+      )
+    ).toBe(true);
+    expect(
+      isAcceptedThemeMessageEvent(
+        { source: standaloneSelf as any, origin: 'https://hub.example.com', data: { type: 'zashboard-theme', value: 'dark' } },
+        standaloneWin
+      )
+    ).toBe(true);
+    expect(
+      isAcceptedThemeMessageEvent(
+        { source: standaloneSelf as any, origin: 'https://hub.example.com', data: { type: 'app-hub:auth-init', theme: 'light' } },
+        standaloneWin
+      )
+    ).toBe(true);
+    expect(
+      isAcceptedThemeMessageEvent(
+        { source: standaloneSelf as any, origin: 'https://hub.example.com', data: 'theme:light' },
+        standaloneWin
+      )
+    ).toBe(true);
+  });
+
+  test('ThemeContext uses useLayoutEffect instead of render-phase DOM mutation', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const contextCode = fs.readFileSync(
+      path.resolve(__dirname, '../frontend/src/theme/ThemeContext.tsx'),
+      'utf-8'
+    );
+    expect(contextCode).toContain('useLayoutEffect');
+    expect(contextCode).not.toMatch(/const resolvedTheme:[\s\S]{0,200}\n\s*applyThemeToRootDocument\(resolvedTheme\);/);
+  });
+
+  test('index.html has theme-color meta, favicon.svg exists, and Anti-FOUC handles iframe priority and cross-origin SecurityError', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const indexHtml = fs.readFileSync(
+      path.resolve(__dirname, '../frontend/index.html'),
+      'utf-8'
+    );
+    const faviconPath = path.resolve(__dirname, '../frontend/public/favicon.svg');
+    expect(indexHtml).toMatch(/<meta\s+name="theme-color"\s+content="#07080a"\s*\/?>/i);
+    expect(fs.existsSync(faviconPath)).toBe(true);
+    const faviconSvg = fs.readFileSync(faviconPath, 'utf-8');
+    expect(faviconSvg).toContain('<svg');
+    expect(faviconSvg).toContain('gt');
+
+    const scriptMatch = indexHtml.match(/<script>\s*([\s\S]*?)\s*<\/script>/);
+    expect(scriptMatch).not.toBeNull();
+    const scriptBody = scriptMatch![1];
+
+    const runAntiFouc = (mockWindow: any, mockDocument: any) => {
+      const fn = new Function('window', 'document', 'URLSearchParams', scriptBody);
+      fn(mockWindow, mockDocument, URLSearchParams);
+    };
+
+    // Scenario A: Embedded iframe with stale gt_hub_theme_mode='dark' + same-origin light parent
+    const metaAttrsA: Record<string, string> = { content: '#07080a' };
+    const rootAttrsA: Record<string, string> = {};
+    const rootClassesA = new Set<string>(['dark']);
+    const docA = {
+      documentElement: {
+        classList: {
+          toggle: (cls: string, force: boolean) => {
+            if (force) rootClassesA.add(cls);
+            else rootClassesA.delete(cls);
+          },
+        },
+        setAttribute: (k: string, v: string) => { rootAttrsA[k] = v; },
+        style: { colorScheme: '', backgroundColor: '' },
+      },
+      querySelector: (sel: string) =>
+        sel === 'meta[name="theme-color"]'
+          ? { setAttribute: (k: string, v: string) => { metaAttrsA[k] = v; } }
+          : null,
+    };
+    const winA = {
+      self: { id: 1 },
+      top: { id: 2 },
+      parent: {
+        document: {
+          documentElement: {
+            classList: { contains: (c: string) => c === 'light' },
+            getAttribute: (k: string) => (k === 'data-theme' ? 'light' : null),
+          },
+          body: null,
+        },
+      },
+      location: { search: '', hash: '' },
+      localStorage: {
+        getItem: (key: string) => (key === 'gt_hub_theme_mode' ? 'dark' : null),
+      },
+      matchMedia: () => ({ matches: true }),
+    };
+    runAntiFouc(winA, docA);
+    expect(rootAttrsA['data-theme']).toBe('light');
+    expect(rootClassesA.has('dark')).toBe(false);
+    expect(docA.documentElement.style.backgroundColor).toBe('#f5f6f8');
+    expect(metaAttrsA.content).toBe('#f5f6f8');
+
+    // Scenario B: Cross-origin iframe throwing SecurityError on parent.document + ?theme=light
+    const metaAttrsB: Record<string, string> = { content: '#07080a' };
+    const rootAttrsB: Record<string, string> = {};
+    const rootClassesB = new Set<string>(['dark']);
+    const docB = {
+      documentElement: {
+        classList: {
+          toggle: (cls: string, force: boolean) => {
+            if (force) rootClassesB.add(cls);
+            else rootClassesB.delete(cls);
+          },
+        },
+        setAttribute: (k: string, v: string) => { rootAttrsB[k] = v; },
+        style: { colorScheme: '', backgroundColor: '' },
+      },
+      querySelector: (sel: string) =>
+        sel === 'meta[name="theme-color"]'
+          ? { setAttribute: (k: string, v: string) => { metaAttrsB[k] = v; } }
+          : null,
+    };
+    const winB = {
+      self: { id: 1 },
+      top: { id: 2 },
+      parent: {
+        get document(): any {
+          throw new Error('SecurityError');
+        },
+      },
+      location: { search: '?theme=light', hash: '' },
+      localStorage: {
+        getItem: () => 'dark',
+      },
+      matchMedia: () => ({ matches: true }),
+    };
+    expect(() => runAntiFouc(winB, docB)).not.toThrow();
+    expect(rootAttrsB['data-theme']).toBe('light');
+    expect(docB.documentElement.style.backgroundColor).toBe('#f5f6f8');
+    expect(metaAttrsB.content).toBe('#f5f6f8');
   });
 });

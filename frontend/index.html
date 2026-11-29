@@ -3,10 +3,24 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#07080a" />
     <script>
       (function () {
         try {
           var root = document.documentElement;
+          var inIframe = false;
+          try {
+            inIframe = window.self !== window.top;
+          } catch (e) {
+            inIframe = true;
+          }
+          var parseVal = function (val) {
+            if (!val) return null;
+            var norm = String(val).trim().toLowerCase();
+            if (norm === 'light' || norm === 'day' || norm === 'false' || norm === 'light-mode') return 'light';
+            if (norm === 'dark' || norm === 'night' || norm === 'true' || norm === 'dark-mode') return 'dark';
+            return null;
+          };
           var searchParams = new URLSearchParams(window.location.search || '');
           var urlTheme = searchParams.get('theme') || searchParams.get('colorScheme') || searchParams.get('colorMode');
           if (!urlTheme && window.location.hash) {
@@ -16,29 +30,47 @@
               urlTheme = hashParams.get('theme') || hashParams.get('colorScheme') || hashParams.get('colorMode');
             }
           }
+          var parentTheme = null;
+          if (inIframe) {
+            try {
+              var pDoc = window.parent && window.parent.document;
+              if (pDoc) {
+                var els = [pDoc.documentElement, pDoc.body];
+                for (var i = 0; i < els.length && !parentTheme; i++) {
+                  var el = els[i];
+                  if (!el) continue;
+                  if (el.classList && typeof el.classList.contains === 'function') {
+                    if (el.classList.contains('dark')) { parentTheme = 'dark'; break; }
+                    if (el.classList.contains('light')) { parentTheme = 'light'; break; }
+                  }
+                  if (typeof el.getAttribute === 'function') {
+                    var attrVal = el.getAttribute('data-theme') || el.getAttribute('data-color-mode') || el.getAttribute('data-color-scheme');
+                    parentTheme = parseVal(attrVal);
+                  }
+                }
+              }
+            } catch (e) {}
+          }
           var stored = null;
           try {
-            stored = window.localStorage.getItem('gt_hub_theme_mode') || window.localStorage.getItem('app_hub_theme_mode');
+            stored = inIframe
+              ? window.localStorage.getItem('app_hub_theme_mode')
+              : (window.localStorage.getItem('gt_hub_theme_mode') || window.localStorage.getItem('app_hub_theme_mode'));
           } catch (e) {}
-          var raw = urlTheme || stored;
-          var isDark = true;
-          if (raw) {
-            var norm = String(raw).trim().toLowerCase();
-            if (norm === 'light' || norm === 'day' || norm === 'false' || norm === 'light-mode') {
-              isDark = false;
-            } else if (norm === 'dark' || norm === 'night' || norm === 'true' || norm === 'dark-mode') {
-              isDark = true;
-            } else {
-              isDark = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)').matches : true;
-            }
-          } else {
-            isDark = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)').matches : true;
-          }
-          var resolved = isDark ? 'dark' : 'light';
+          var resolved = parseVal(urlTheme) || parentTheme || parseVal(stored);
+          var isDark = resolved
+            ? resolved === 'dark'
+            : (window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)').matches : true);
+          resolved = isDark ? 'dark' : 'light';
+          var bg = isDark ? '#07080a' : '#f5f6f8';
           root.classList.toggle('dark', isDark);
           root.setAttribute('data-theme', resolved);
           root.style.colorScheme = resolved;
-          root.style.backgroundColor = isDark ? '#07080a' : '#f5f6f8';
+          root.style.backgroundColor = bg;
+          var metaTheme = document.querySelector('meta[name="theme-color"]');
+          if (metaTheme) {
+            metaTheme.setAttribute('content', bg);
+          }
         } catch (e) {}
       })();
     </script>

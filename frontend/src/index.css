@@ -4,7 +4,7 @@
 
 @layer base {
   :root {
-    --font-sans: 'Inter Variable', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    --font-sans: 'Inter Variable', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
     --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
     /* Four-layer surfaces (Light) */
@@ -64,7 +64,7 @@
     --status-info-border: #bae6fd;
 
     /* Code & charts */
-    --code-bg: #ffffff;
+    --code-bg: #f8f9fb;
     --code-text: #111318;
     --chart-grid: #e7eaef;
     --chart-axis: #646b7a;
@@ -278,6 +278,15 @@
     font-feature-settings: "liga" 0, "calt" 0;
     letter-spacing: -0.01em;
   }
+
+  .no-scrollbar {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
 }
 
 @layer components {
@@ -350,8 +359,8 @@
     color: var(--cta-text);
     border-radius: 8px;
     font-weight: 500;
-    font-size: 0.75rem;
-    line-height: 1rem;
+    font-size: 0.8125rem;
+    line-height: 1.125rem;
     box-shadow: var(--shadow-input);
     transition: background-color 0.18s ease, transform 0.15s ease, opacity 0.18s ease;
   }
@@ -371,18 +380,18 @@
 
   /* Secondary Button */
   .ui-btn-secondary {
-    background-color: var(--bg-control);
+    background-color: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
     border-radius: 8px;
     font-weight: 500;
-    font-size: 0.75rem;
-    line-height: 1rem;
+    font-size: 0.8125rem;
+    line-height: 1.125rem;
     transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease, transform 0.15s ease;
   }
 
   .ui-btn-secondary:hover:not(:disabled) {
-    background-color: var(--bg-control-hover);
+    background-color: var(--bg-surface-hover);
     border-color: var(--border-hover);
     color: var(--text-primary);
   }
@@ -392,6 +401,31 @@
   }
 
   .ui-btn-secondary:disabled {
+    opacity: 0.5;
+    pointer-events: none;
+  }
+
+  /* High-Contrast Danger CTA */
+  .ui-btn-danger {
+    background-color: #dc2626;
+    color: #ffffff;
+    border-radius: 8px;
+    font-weight: 500;
+    font-size: 0.8125rem;
+    line-height: 1.125rem;
+    box-shadow: var(--shadow-input);
+    transition: background-color 0.18s ease, transform 0.15s ease, opacity 0.18s ease;
+  }
+
+  .ui-btn-danger:hover:not(:disabled) {
+    background-color: #b91c1c;
+  }
+
+  .ui-btn-danger:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  .ui-btn-danger:disabled {
     opacity: 0.5;
     pointer-events: none;
   }
@@ -474,7 +508,21 @@
 
   :root.dark .ui-ambient-stage::before,
   :root[data-theme="dark"] .ui-ambient-stage::before {
-    background: radial-gradient(60% 100% at 50% 0%, rgba(56, 189, 248, 0.08), transparent 70%);
+    background:
+      radial-gradient(ellipse 55% 240px at 32% 0%, rgba(56, 189, 248, 0.13), transparent 72%),
+      radial-gradient(ellipse 55% 240px at 68% 0%, rgba(59, 130, 246, 0.09), transparent 75%);
+  }
+
+  /* Theme-reactive Image Preview Dot Grid Canvas */
+  .ui-canvas-dot-grid {
+    background-color: var(--bg-canvas);
+    background-image: radial-gradient(circle at 1px 1px, rgba(17, 19, 24, 0.12) 1px, transparent 0);
+    background-size: 24px 24px;
+  }
+
+  :root.dark .ui-canvas-dot-grid,
+  :root[data-theme="dark"] .ui-canvas-dot-grid {
+    background-image: radial-gradient(circle at 1px 1px, rgba(255, 255, 255, 0.14) 1px, transparent 0);
   }
 
   /* Active Row Left Indicator */
@@ -505,6 +553,7 @@
   }
 
   .ui-modal-shell {
+    box-shadow: var(--shadow-popover);
     animation: uiModalFadeIn 0.18s ease-out;
   }
 

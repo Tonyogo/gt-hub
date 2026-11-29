@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
+import React, { createContext, useContext, useEffect, useLayoutEffect, useState, useCallback, useRef } from 'react';
 import { flushSync } from 'react-dom';
 
 export type ThemeMode = 'system' | 'dark' | 'light';
@@ -632,6 +632,54 @@ export function resolveAutoTheme(win?: any): ResolvedTheme {
   return 'dark';
 }
 
+const ACCEPTED_STANDALONE_THEME_MESSAGE_TYPES = new Set([
+  'theme-change',
+  'set-theme',
+  'zashboard-theme',
+  'app-hub:auth-init',
+]);
+
+export function isAcceptedThemeMessageEvent(
+  event: Pick<MessageEvent, 'data' | 'origin' | 'source'>,
+  win?: any
+): boolean {
+  const w = win !== undefined ? win : typeof window !== 'undefined' ? window : null;
+  if (!w) return false;
+
+  if (isEmbeddedIframe(w)) {
+    return Boolean(w.parent && event.source === w.parent);
+  }
+
+  const selfOrigin = w.location?.origin;
+  if (!selfOrigin || selfOrigin === 'null' || event.origin !== selfOrigin) {
+    return false;
+  }
+
+  let payload: unknown = event.data;
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    if (/^theme:.+$/i.test(trimmed)) {
+      return true;
+    }
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        payload = JSON.parse(trimmed);
+      } catch {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+
+  if (typeof payload === 'object' && payload !== null) {
+    const type = (payload as Record<string, unknown>).type;
+    return typeof type === 'string' && ACCEPTED_STANDALONE_THEME_MESSAGE_TYPES.has(type);
+  }
+
+  return false;
+}
+
 function applyThemeToRootDocument(resolved: ResolvedTheme): void {
   if (typeof document === 'undefined' || !document.documentElement) return;
   const root = document.documentElement;
@@ -660,9 +708,6 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   externalThemeOverrideRef.current = externalThemeOverride;
 
   const resolvedTheme: ResolvedTheme = externalThemeOverride ?? (theme === 'system' ? autoResolvedTheme : theme);
-
-  // Apply synchronously during render so child effects (e.g. Xterm/Monaco) see the active theme immediately
-  applyThemeToRootDocument(resolvedTheme);
 
   const setTheme = useCallback((newTheme: ThemeMode) => {
     externalThemeOverrideRef.current = null;
@@ -700,8 +745,8 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [resolvedTheme]);
 
-  // Synchronize documentElement classes, attributes, and colorScheme
-  useEffect(() => {
+  // Synchronize documentElement classes, attributes, and colorScheme before browser paint and child effects
+  useLayoutEffect(() => {
     applyThemeToRootDocument(resolvedTheme);
   }, [resolvedTheme]);
 
@@ -806,7 +851,7 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     // 3. postMessage listener (with synchronous flush + host repaint acknowledgment)
     const handleMessage = (event: MessageEvent) => {
       try {
-        if (window.parent && window.parent !== window && event.source && event.source !== window.parent) {
+        if (!isAcceptedThemeMessageEvent(event, window)) {
           return;
         }
         const parsed = parseThemeFromMessage(event.data);
