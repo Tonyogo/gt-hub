@@ -265,7 +265,7 @@ export const CronLogModal: React.FC<CronLogModalProps> = ({
           </div>
         ) : status === 'skipped' ? (
           <div className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-3">
-            <div className="p-3 rounded-full bg-[var(--status-warning-bg)] border border-[var(--status-warning-border)] text-[var(--status-warning-text)]">
+            <div className="p-3 rounded-xl bg-[var(--status-warning-bg)] border border-[var(--status-warning-border)] text-[var(--status-warning-text)]">
               <AlertTriangle className="w-6 h-6" />
             </div>
             <div className="max-w-md">

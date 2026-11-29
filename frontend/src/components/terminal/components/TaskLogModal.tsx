@@ -24,6 +24,7 @@ import {
   stripAnsiCodes,
 } from '../../../utils/ansiLogFormatter';
 import { ModalShell } from '../../ui/ModalShell';
+import { ConfirmDialog } from '../../ui/ConfirmDialog';
 
 const MAX_RENDERED_SEGMENTS = 2500;
 
@@ -70,6 +71,7 @@ export const TaskLogModal: React.FC<TaskLogModalProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [autoScroll, setAutoScroll] = useState<boolean>(true);
   const [isKilling, setIsKilling] = useState<boolean>(false);
+  const [isKillConfirmOpen, setIsKillConfirmOpen] = useState<boolean>(false);
   const [showAllSegments, setShowAllSegments] = useState<boolean>(false);
 
   const ansiCacheRef = useRef<{
@@ -80,6 +82,7 @@ export const TaskLogModal: React.FC<TaskLogModalProps> = ({
 
   useEffect(() => {
     setShowAllSegments(false);
+    setIsKillConfirmOpen(false);
   }, [task?.taskId, isOpen]);
 
   const logSegments = useMemo<AnsiLogSegment[]>(() => {
@@ -321,10 +324,13 @@ export const TaskLogModal: React.FC<TaskLogModalProps> = ({
     }
   };
 
-  const handleKill = async () => {
+  const handleKill = () => {
     if (currentStatus !== 'running' || isKilling) return;
-    const confirmed = window.confirm(t('tasks.killConfirm', '确定要向该任务发送终止信号吗？'));
-    if (!confirmed) return;
+    setIsKillConfirmOpen(true);
+  };
+
+  const executeKill = async () => {
+    if (currentStatus !== 'running' || isKilling) return;
 
     try {
       setIsKilling(true);
@@ -334,6 +340,7 @@ export const TaskLogModal: React.FC<TaskLogModalProps> = ({
         const ok = await onKillTask(task.taskId);
         if (ok !== false) {
           setCurrentStatus('killed');
+          setIsKillConfirmOpen(false);
         }
       } else {
         const res = await apiFetch(
@@ -355,6 +362,7 @@ export const TaskLogModal: React.FC<TaskLogModalProps> = ({
         }
 
         setCurrentStatus('killed');
+        setIsKillConfirmOpen(false);
       }
     } catch (err: any) {
       setErrorMessage(err.message || 'Failed to kill task');
@@ -378,6 +386,7 @@ export const TaskLogModal: React.FC<TaskLogModalProps> = ({
   };
 
   return (
+    <>
     <ModalShell
       isOpen={isOpen}
       onClose={onClose}
@@ -590,6 +599,17 @@ export const TaskLogModal: React.FC<TaskLogModalProps> = ({
         )}
       </div>
     </ModalShell>
+
+    <ConfirmDialog
+      isOpen={isKillConfirmOpen}
+      onClose={() => setIsKillConfirmOpen(false)}
+      onConfirm={executeKill}
+      isLoading={isKilling}
+      title={t('tasks.killTask', '终止任务')}
+      description={t('tasks.killConfirm', '确定要向该任务发送终止信号吗？')}
+      confirmText={t('tasks.killTask', '终止任务')}
+    />
+    </>
   );
 };
 

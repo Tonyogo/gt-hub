@@ -45,7 +45,7 @@ export const CreateTaskModal: React.FC<CreateTaskModalProps> = ({
     if (timeoutSeconds.trim()) {
       const parsedSec = parseInt(timeoutSeconds.trim(), 10);
       if (isNaN(parsedSec) || parsedSec <= 0) {
-        setErrorMessage('超时时间必须为正整数');
+        setErrorMessage(t('tasks.createModal.invalidTimeout', '超时时间必须为正整数'));
         return;
       }
       timeoutMs = parsedSec * 1000;
@@ -59,7 +59,7 @@ export const CreateTaskModal: React.FC<CreateTaskModalProps> = ({
         timeoutMs,
       });
     } catch (err: any) {
-      setErrorMessage(err.message || '启动任务失败');
+      setErrorMessage(err.message || t('tasks.createModal.startFailed', '启动任务失败'));
     }
   };
 
@@ -94,7 +94,7 @@ export const CreateTaskModal: React.FC<CreateTaskModalProps> = ({
             {isLoading ? (
               <>
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-current" />
-                <span>正在启动...</span>
+                <span>{t('tasks.createModal.starting', '正在启动...')}</span>
               </>
             ) : (
               <>

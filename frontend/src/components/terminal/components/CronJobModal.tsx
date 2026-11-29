@@ -281,7 +281,7 @@ export const CronJobModal: React.FC<CronJobModalProps> = ({
             <div className="text-[11px] text-[var(--text-secondary)] font-medium">
               {t('cron.modal.presetLabel', '快捷预设')}
             </div>
-            <div className="flex flex-wrap gap-1.5 overflow-x-auto scrollbar-none">
+            <div className="flex flex-wrap gap-1.5 overflow-x-auto no-scrollbar">
               {CRON_PRESETS.map((p) => {
                 const isActive = cron === p.expr;
                 return (
@@ -297,7 +297,7 @@ export const CronJobModal: React.FC<CronJobModalProps> = ({
                   >
                     {isActive && <Check className="w-3 h-3" />}
                     <span>{t(p.labelKey, p.fallback)}</span>
-                    <span className="text-[10px] font-mono opacity-75">({p.expr})</span>
+                    <span className="text-[11px] font-mono opacity-75">({p.expr})</span>
                   </button>
                 );
               })}
@@ -365,7 +365,7 @@ export const CronJobModal: React.FC<CronJobModalProps> = ({
               {isLoadingScripts ? (
                 <div className="flex items-center space-x-2 py-2 text-xs text-[var(--text-secondary)]">
                   <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-primary)]" />
-                  <span>加载脚本列表中...</span>
+                  <span>{t('cron.modal.loadingScripts', '加载脚本列表中...')}</span>
                 </div>
               ) : scripts.length > 0 ? (
                 <select
@@ -373,7 +373,7 @@ export const CronJobModal: React.FC<CronJobModalProps> = ({
                   onChange={(e) => setScriptName(e.target.value)}
                   className="ui-input w-full"
                 >
-                  <option value="" disabled>-- 请选择脚本 --</option>
+                  <option value="" disabled>{t('cron.modal.selectScriptPlaceholder', '-- 请选择脚本 --')}</option>
                   {scripts.map((s) => (
                     <option key={s.name} value={s.name}>
                       {s.name} {s.title && s.title !== s.name && s.title !== '新脚本' ? `(${s.title})` : ''}
@@ -411,7 +411,7 @@ export const CronJobModal: React.FC<CronJobModalProps> = ({
           >
             <div className="flex items-center space-x-2">
               <Settings className="w-3.5 h-3.5 text-[var(--accent-text)]" />
-              <span>高级选项 (并发策略、超时、工作目录)</span>
+              <span>{t('cron.modal.advancedOptions', '高级选项 (并发策略、超时、工作目录)')}</span>
             </div>
             {showAdvanced ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>

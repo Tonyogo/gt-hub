@@ -51,8 +51,9 @@ export const TerminalPdfPreviewModal: React.FC<TerminalPdfPreviewModalProps> = (
       onClose={onClose}
       noHeader={true}
       ariaLabel={file.name}
-      maxWidthClassName={isMaximized ? 'max-w-none' : 'max-w-5xl'}
-      heightClassName={isMaximized ? 'h-[100dvh]' : 'h-[88dvh]'}
+      fullscreen={isMaximized}
+      maxWidthClassName="max-w-5xl"
+      heightClassName="h-[88dvh]"
       bodyClassName="p-0 flex flex-col bg-[var(--bg-elevated)]"
     >
       {/* Header Bar */}
@@ -62,7 +63,7 @@ export const TerminalPdfPreviewModal: React.FC<TerminalPdfPreviewModalProps> = (
           <span className="font-semibold text-xs sm:text-sm text-[var(--text-primary)] truncate" title={file.path}>
             {file.name}
           </span>
-          <span className="ui-badge-neutral text-[10px] font-mono tabular-nums px-1.5 py-0.5 hidden sm:inline">
+          <span className="ui-badge-neutral text-[11px] font-mono tabular-nums px-1.5 py-0.5 hidden sm:inline">
             {formatFileSize(file.size)}
           </span>
         </div>

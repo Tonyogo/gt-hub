@@ -266,8 +266,9 @@ export function TerminalImagePreviewModal({
       noHeader={true}
       ariaLabel={file.name}
       closeOnBackdrop={!hasMoved}
-      maxWidthClassName={isMaximized ? 'max-w-none' : 'max-w-5xl'}
-      heightClassName={isMaximized ? 'h-[100dvh]' : 'h-[88dvh]'}
+      fullscreen={isMaximized}
+      maxWidthClassName="max-w-5xl"
+      heightClassName="h-[88dvh]"
       bodyClassName="p-0 flex flex-col bg-[var(--bg-elevated)]"
     >
       {/* Header Toolbar */}
@@ -281,7 +282,7 @@ export function TerminalImagePreviewModal({
           >
             {file.name}
           </span>
-          <span className="text-[10px] text-[var(--text-muted)] font-mono tabular-nums shrink-0 hidden sm:inline">
+          <span className="text-[11px] text-[var(--text-muted)] font-mono tabular-nums shrink-0 hidden sm:inline">
             ({formatBytes(file.size)}
             {naturalDimensions ? ` · ${naturalDimensions.width}×${naturalDimensions.height}` : ''})
           </span>
@@ -302,7 +303,7 @@ export function TerminalImagePreviewModal({
             type="button"
             onClick={handleReset}
             title="复位自适应 (快捷键 0)"
-            className="text-[10px] sm:text-[11px] font-mono tabular-nums px-1 sm:px-1.5 py-0.5 min-w-[38px] sm:min-w-[44px] text-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-control-hover)] rounded transition-colors"
+            className="text-[11px] font-mono tabular-nums px-1 sm:px-1.5 py-0.5 min-w-[38px] sm:min-w-[44px] text-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-control-hover)] rounded transition-colors"
           >
             {Math.round(scale * 100)}%
           </button>
@@ -322,7 +323,7 @@ export function TerminalImagePreviewModal({
             type="button"
             onClick={handleReset}
             title="自适应窗口 (快捷键 0)"
-            className="hidden sm:inline-block px-1.5 py-0.5 text-[10px] sm:text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-control-hover)] rounded transition-colors"
+            className="hidden sm:inline-block px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-control-hover)] rounded transition-colors"
           >
             Fit
           </button>
@@ -331,7 +332,7 @@ export function TerminalImagePreviewModal({
             type="button"
             onClick={handleActualSize}
             title="1:1 实际尺寸 (快捷键 1)"
-            className="px-1.5 py-0.5 text-[10px] sm:text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-control-hover)] rounded transition-colors"
+            className="px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-control-hover)] rounded transition-colors"
           >
             1:1
           </button>
@@ -385,20 +386,10 @@ export function TerminalImagePreviewModal({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onDoubleClick={handleDoubleClick}
-        className={`flex-1 min-h-0 relative flex items-center justify-center overflow-hidden select-none bg-zinc-950/90 touch-none ${
+        className={`ui-canvas-dot-grid flex-1 min-h-0 relative flex items-center justify-center overflow-hidden select-none touch-none ${
           isDragging ? 'cursor-grabbing' : scale > 1 ? 'cursor-grab' : 'cursor-default'
         }`}
       >
-        {/* Subtle Grid / Canvas Background */}
-        <div
-          className="absolute inset-0 pointer-events-none opacity-20"
-          style={{
-            backgroundImage:
-              'radial-gradient(circle at 1px 1px, rgba(255, 255, 255, 0.15) 1px, transparent 0)',
-            backgroundSize: '24px 24px',
-          }}
-        />
-
         <div
           style={{
             transform: `translate3d(${position.x}px, ${position.y}px, 0px) scale(${scale}) rotate(${rotation}deg)`,
@@ -416,12 +407,12 @@ export function TerminalImagePreviewModal({
               const img = e.currentTarget;
               setNaturalDimensions({ width: img.naturalWidth, height: img.naturalHeight });
             }}
-            className="max-w-[82vw] max-h-[72vh] object-contain rounded shadow-2xl pointer-events-none select-none transition-shadow"
+            className={`${isMaximized ? 'max-w-[94vw] max-h-[86vh]' : 'max-w-[82vw] max-h-[72vh]'} object-contain rounded shadow-[var(--shadow-popover)] pointer-events-none select-none transition-shadow`}
           />
         </div>
 
         {/* Bottom Floating Shortcut / Gesture Tips */}
-        <div className="ui-elevated-glass absolute bottom-2.5 left-1/2 -translate-x-1/2 pointer-events-none opacity-75 hidden sm:flex items-center space-x-2 text-[10px] text-[var(--text-secondary)] px-3 py-1 rounded-full border border-[var(--border-subtle)] font-mono">
+        <div className="ui-elevated-glass absolute bottom-2.5 left-1/2 -translate-x-1/2 pointer-events-none opacity-80 hidden sm:flex items-center space-x-2 text-[11px] text-[var(--text-secondary)] px-3 py-1 rounded-lg border border-[var(--border-subtle)] font-mono">
           <span>滚轮 / 捏合缩放</span>
           <span>·</span>
           <span>拖拽平移</span>

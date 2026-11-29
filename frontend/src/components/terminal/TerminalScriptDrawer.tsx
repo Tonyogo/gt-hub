@@ -17,6 +17,7 @@ import { useTranslation } from '../../i18n/LanguageContext';
 import { apiFetch } from '../../utils/apiClient';
 import { generateScriptExecutionCommand } from '../../utils/terminalScriptExecutor';
 import { ModalShell } from '../ui/ModalShell';
+import { ConfirmDialog } from '../ui/ConfirmDialog';
 
 export interface ScriptItem {
   name: string;
@@ -55,6 +56,8 @@ export const TerminalScriptDrawer: React.FC<TerminalScriptDrawerProps> = ({
   const [isCreating, setIsCreating] = useState<boolean>(false);
   const [newFileName, setNewFileName] = useState<string>('');
   const [statusMessage, setStatusMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
+  const [isDeleteConfirmOpen, setIsDeleteConfirmOpen] = useState<boolean>(false);
+  const [isDeleting, setIsDeleting] = useState<boolean>(false);
 
   const authHeaders = useMemo(() => {
     const headers: Record<string, string> = {};
@@ -85,6 +88,8 @@ export const TerminalScriptDrawer: React.FC<TerminalScriptDrawerProps> = ({
   useEffect(() => {
     if (isOpen) {
       loadScripts();
+    } else {
+      setIsDeleteConfirmOpen(false);
     }
   }, [isOpen, loadScripts]);
 
@@ -179,23 +184,32 @@ export const TerminalScriptDrawer: React.FC<TerminalScriptDrawerProps> = ({
     }
   };
 
-  const handleDelete = async () => {
+  const handleDelete = () => {
     if (!selectedScriptName) return;
-    if (!window.confirm(t('scripts.deleteConfirm', '确定要删除该脚本吗？'))) return;
+    setIsDeleteConfirmOpen(true);
+  };
 
+  const confirmDelete = async () => {
+    if (!selectedScriptName) return;
     try {
+      setIsDeleting(true);
       const res = await apiFetch(`/api/admin/scripts/${encodeURIComponent(selectedScriptName)}`, {
         method: 'DELETE',
         headers: authHeaders,
       });
       const json = await res.json();
       if (json.success) {
+        setIsDeleteConfirmOpen(false);
         setSelectedScriptName(null);
         setCurrentContent('');
         await loadScripts();
+      } else {
+        setStatusMessage({ text: json.error || '删除失败', type: 'error' });
       }
     } catch {
       setStatusMessage({ text: '删除失败', type: 'error' });
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -208,6 +222,7 @@ export const TerminalScriptDrawer: React.FC<TerminalScriptDrawerProps> = ({
   };
 
   return (
+    <>
     <ModalShell
       variant="drawer"
       isOpen={isOpen}
@@ -227,10 +242,10 @@ export const TerminalScriptDrawer: React.FC<TerminalScriptDrawerProps> = ({
               <button
                 type="button"
                 onClick={handleSave}
-                className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-colors"
+                className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-[var(--status-success-bg)] hover:opacity-90 text-[var(--status-success-text)] border border-[var(--status-success-border)] text-xs font-medium transition-all"
               >
                 <Save className="w-3.5 h-3.5" />
-                <span>保存</span>
+                <span>{t('files.save', '保存').replace(/\s*\(.*?\)\s*$/, '')}</span>
               </button>
             )}
           </div>
@@ -333,12 +348,12 @@ export const TerminalScriptDrawer: React.FC<TerminalScriptDrawerProps> = ({
                       <span className="text-xs font-medium truncate">
                         {item.title && item.title !== '新脚本' ? item.title : item.name}
                       </span>
-                      <span className="ui-badge-neutral text-[10px] px-1.5 py-0.2 font-mono shrink-0">
+                      <span className="ui-badge-neutral text-[11px] px-1.5 py-0.5 font-mono shrink-0">
                         {item.interpreter || 'sh'}
                       </span>
                     </div>
                     {item.title && item.title !== item.name && item.title !== '新脚本' && (
-                      <p className="text-[10px] text-[var(--text-muted)] font-mono truncate">{item.name}</p>
+                      <p className="text-[11px] text-[var(--text-muted)] font-mono truncate">{item.name}</p>
                     )}
                     {item.description && item.description !== '描述信息' && (
                       <p className="text-[11px] text-[var(--text-muted)] line-clamp-1">{item.description}</p>
@@ -413,6 +428,17 @@ export const TerminalScriptDrawer: React.FC<TerminalScriptDrawerProps> = ({
         </div>
       </div>
     </ModalShell>
+
+    <ConfirmDialog
+      isOpen={isDeleteConfirmOpen}
+      onClose={() => setIsDeleteConfirmOpen(false)}
+      onConfirm={confirmDelete}
+      isLoading={isDeleting}
+      title={t('files.delete', '删除')}
+      description={t('scripts.deleteConfirm', '确定要删除该脚本吗？')}
+      confirmText={t('files.delete', '删除')}
+    />
+    </>
   );
 };
 
