@@ -294,4 +294,270 @@ describe('StreamSessionManager PTY Fallback & Interactive Execution', () => {
     // Custom option override
     expect(getDefaultShell({ shell: '/bin/customsh' })).toBe('/bin/customsh');
   });
+
+  it('PosixPtyDriver survives BlockingIOError and short writes under raw-mode stdin backpressure without dropping bytes or closing stdin', async () => {
+    if (!hasSystemPython3()) {
+      return;
+    }
+
+    const crypto = await import('crypto');
+    const burstChunks: Buffer[] = [];
+    for (let i = 0; i < 16; i++) {
+      const prefix = `C${String(i).padStart(2, '0')}:`;
+      const fill = 'x'.repeat(1024 - prefix.length - 1);
+      burstChunks.push(Buffer.from(`${prefix}${fill}\n`, 'utf-8'));
+    }
+    const expectedBurst = Buffer.concat(burstChunks);
+    const expectedLen = expectedBurst.length;
+    const expectedHash = crypto.createHash('sha256').update(expectedBurst).digest('hex');
+
+    const childPy = [
+      'import os, sys, termios, time, select, hashlib',
+      'fd = sys.stdin.fileno()',
+      'attrs = termios.tcgetattr(fd)',
+      'attrs[3] &= ~(termios.ICANON | termios.ECHO | termios.ISIG)',
+      'attrs[0] &= ~(termios.ICRNL | termios.IXON)',
+      'termios.tcsetattr(fd, termios.TCSANOW, attrs)',
+      'sys.stdout.write("READY\\n")',
+      'sys.stdout.flush()',
+      // Pause consumption so master input queue fills and triggers short write + BlockingIOError
+      'time.sleep(0.3)',
+      'buf = bytearray()',
+      'deadline = time.monotonic() + 5.0',
+      `while len(buf) < ${expectedLen} and time.monotonic() < deadline:`,
+      '    r, _, _ = select.select([fd], [], [], 0.05)',
+      '    if r:',
+      '        chunk = os.read(fd, 4096)',
+      '        if not chunk: break',
+      '        buf.extend(chunk)',
+      'h = hashlib.sha256(bytes(buf)).hexdigest()',
+      'sys.stdout.write(f"BURST:{len(buf)}:{h}\\n")',
+      'sys.stdout.flush()',
+      `if len(buf) != ${expectedLen} or h != "${expectedHash}":`,
+      '    sys.exit(2)',
+      'follow = bytearray()',
+      'deadline2 = time.monotonic() + 5.0',
+      'while b"AFTER_BACKPRESSURE\\n" not in follow and time.monotonic() < deadline2:',
+      '    r, _, _ = select.select([fd], [], [], 0.05)',
+      '    if r:',
+      '        chunk = os.read(fd, 1024)',
+      '        if not chunk: break',
+      '        follow.extend(chunk)',
+      'if b"AFTER_BACKPRESSURE\\n" in follow:',
+      '    sys.stdout.write("FOLLOWUP_OK\\n")',
+      '    sys.stdout.flush()',
+      '    sys.exit(0)',
+      'sys.stdout.write("FOLLOWUP_TIMEOUT\\n")',
+      'sys.stdout.flush()',
+      'sys.exit(3)',
+    ].join('\n');
+
+    const encodedPy = Buffer.from(childPy, 'utf-8').toString('base64');
+    const command = `python3 -c "import base64; exec(base64.b64decode('${encodedPy}'))"`;
+
+    const result = await new Promise<{ output: string; code: number | null }>((resolve, reject) => {
+      let output = '';
+      let burstSent = false;
+      let followupSent = false;
+      const timer = setTimeout(() => {
+        driver.kill('SIGKILL');
+        reject(new Error(`Timed out waiting for PosixPtyDriver backpressure test. Output so far:\n${output}`));
+      }, 15000);
+
+      const driver = new PosixPtyDriver({
+        command,
+        shell: '/bin/sh',
+        cwd: process.cwd(),
+        env: { ...process.env, TERM: 'xterm-256color' } as Record<string, string>,
+        cols: 80,
+        rows: 24,
+        onData: (chunk: Buffer | string) => {
+          output += Buffer.isBuffer(chunk) ? chunk.toString('utf-8') : String(chunk);
+          if (!burstSent && output.includes('READY')) {
+            burstSent = true;
+            for (const c of burstChunks) {
+              driver.write(c);
+            }
+          }
+          if (!followupSent && output.includes(`BURST:${expectedLen}:${expectedHash}`)) {
+            followupSent = true;
+            driver.write('AFTER_BACKPRESSURE\n');
+          }
+        },
+        onExit: (code: number | null) => {
+          clearTimeout(timer);
+          resolve({ output, code });
+        },
+      });
+    });
+
+    expect(result.output).toContain(`BURST:${expectedLen}:${expectedHash}`);
+    expect(result.output).toContain('FOLLOWUP_OK');
+    expect(result.code).toBe(0);
+  }, 20000);
+
+  it('PosixPtyDriver closes inherited ctl_fd (FD 3) before exec in child process', async () => {
+    if (!hasSystemPython3()) {
+      return;
+    }
+
+    const childPy = [
+      'import os, errno, sys',
+      'try:',
+      '    os.fstat(3)',
+      '    print("FD3_LEAKED")',
+      '    sys.exit(1)',
+      'except OSError as e:',
+      '    if e.errno == errno.EBADF:',
+      '        print("FD3_CLOSED")',
+      '        sys.exit(0)',
+      '    print(f"FD3_ERR:{e.errno}")',
+      '    sys.exit(2)',
+    ].join('\n');
+
+    const encodedPy = Buffer.from(childPy, 'utf-8').toString('base64');
+    const command = `python3 -c "import base64; exec(base64.b64decode('${encodedPy}'))"`;
+
+    const result = await new Promise<{ output: string; code: number | null }>((resolve, reject) => {
+      let output = '';
+      const timer = setTimeout(() => {
+        driver.kill('SIGKILL');
+        reject(new Error(`Timed out waiting for FD 3 check. Output:\n${output}`));
+      }, 10000);
+
+      const driver = new PosixPtyDriver({
+        command,
+        shell: '/bin/sh',
+        cwd: process.cwd(),
+        env: { ...process.env, TERM: 'xterm-256color' } as Record<string, string>,
+        cols: 80,
+        rows: 24,
+        onData: (chunk: Buffer | string) => {
+          output += Buffer.isBuffer(chunk) ? chunk.toString('utf-8') : String(chunk);
+        },
+        onExit: (code: number | null) => {
+          clearTimeout(timer);
+          resolve({ output, code });
+        },
+      });
+    });
+
+    expect(result.output).toContain('FD3_CLOSED');
+    expect(result.output).not.toContain('FD3_LEAKED');
+    expect(result.code).toBe(0);
+  }, 15000);
+
+  it('PosixPtyDriver drains large stdout burst without truncation on immediate child exit', async () => {
+    if (!hasSystemPython3()) {
+      return;
+    }
+
+    const lineCount = 1024;
+    const childPy = [
+      'import sys',
+      `for i in range(${lineCount}):`,
+      '    sys.stdout.write(f"L{i:04d}:" + ("Z" * 58) + "\\n")',
+      'sys.stdout.write("END_DRAIN_MARKER\\n")',
+      'sys.stdout.flush()',
+      'sys.exit(0)',
+    ].join('\n');
+
+    const encodedPy = Buffer.from(childPy, 'utf-8').toString('base64');
+    const command = `python3 -c "import base64; exec(base64.b64decode('${encodedPy}'))"`;
+
+    const result = await new Promise<{ output: string; code: number | null }>((resolve, reject) => {
+      let output = '';
+      const timer = setTimeout(() => {
+        driver.kill('SIGKILL');
+        reject(new Error(`Timed out waiting for stdout drain test. Output length=${output.length}`));
+      }, 10000);
+
+      const driver = new PosixPtyDriver({
+        command,
+        shell: '/bin/sh',
+        cwd: process.cwd(),
+        env: { ...process.env, TERM: 'xterm-256color' } as Record<string, string>,
+        cols: 80,
+        rows: 24,
+        onData: (chunk: Buffer | string) => {
+          output += Buffer.isBuffer(chunk) ? chunk.toString('utf-8') : String(chunk);
+        },
+        onExit: (code: number | null) => {
+          clearTimeout(timer);
+          resolve({ output, code });
+        },
+      });
+    });
+
+    const normalized = result.output.replace(/\r\n/g, '\n');
+    expect(result.code).toBe(0);
+    expect(normalized).toContain('L0000:' + 'Z'.repeat(58));
+    expect(normalized).toContain(`L${String(lineCount - 1).padStart(4, '0')}:` + 'Z'.repeat(58));
+    expect(normalized).toContain('END_DRAIN_MARKER');
+    const matchedLines = normalized.match(/^L\d{4}:Z{58}$/gm) || [];
+    expect(matchedLines.length).toBe(lineCount);
+  }, 15000);
+
+  it('PosixPtyDriver handles stdout backpressure and short writes during child exit drain without data loss', async () => {
+    if (!hasSystemPython3()) {
+      return;
+    }
+
+    const lineCount = 2048;
+    const childPy = [
+      'import os, sys',
+      'lines = [f"B{i:04d}:" + ("Q" * 58) + "\\n" for i in range(' + lineCount + ')]',
+      'lines.append("END_BACKPRESSURE_DRAIN\\n")',
+      'payload = "".join(lines).encode("utf-8")',
+      'view = memoryview(payload)',
+      'off = 0',
+      'while off < len(view):',
+      '    off += os.write(1, view[off:])',
+      'sys.exit(0)',
+    ].join('\n');
+
+    const encodedPy = Buffer.from(childPy, 'utf-8').toString('base64');
+    const command = `python3 -c "import base64; exec(base64.b64decode('${encodedPy}'))"`;
+
+    const startedAt = Date.now();
+    const result = await new Promise<{ output: string; code: number | null; elapsedMs: number }>((resolve, reject) => {
+      let output = '';
+      let resumeTimer: NodeJS.Timeout | null = null;
+      const timer = setTimeout(() => {
+        if (resumeTimer) clearTimeout(resumeTimer);
+        driver.kill('SIGKILL');
+        reject(new Error(`Timed out waiting for stdout backpressure test. Output length=${output.length}`));
+      }, 10000);
+
+      const driver = new PosixPtyDriver({
+        command,
+        shell: '/bin/sh',
+        cwd: process.cwd(),
+        env: { ...process.env, TERM: 'xterm-256color' } as Record<string, string>,
+        cols: 80,
+        rows: 24,
+        onData: (chunk: Buffer | string) => {
+          output += Buffer.isBuffer(chunk) ? chunk.toString('utf-8') : String(chunk);
+        },
+        onExit: (code: number | null) => {
+          clearTimeout(timer);
+          if (resumeTimer) clearTimeout(resumeTimer);
+          resolve({ output, code, elapsedMs: Date.now() - startedAt });
+        },
+      });
+
+      // Pause Node stdout consumption briefly to force kernel socket backpressure & short writes on Python stdout_fileno
+      driver.proc.stdout?.pause();
+      resumeTimer = setTimeout(() => {
+        driver.proc.stdout?.resume();
+      }, 250);
+    });
+
+    const normalized = result.output.replace(/\r\n/g, '\n');
+    expect(result.elapsedMs).toBeGreaterThanOrEqual(230);
+    expect(result.code).toBe(0);
+    expect(normalized).toContain('END_BACKPRESSURE_DRAIN');
+    const matchedLines = normalized.match(/^B\d{4}:Q{58}$/gm) || [];
+    expect(matchedLines.length).toBe(lineCount);
+  }, 15000);
 });

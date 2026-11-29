@@ -42,6 +42,7 @@ import {
   shouldBlockPtyResize,
   isTouchOnCursorLine,
   encodeSgrMouseTap,
+  shouldSkipDuplicateForceResize,
 } from '../utils/mobileViewportHelper';
 import {
   isUserAtBottom,
@@ -322,6 +323,8 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
 
   const lastSentColsRef = useRef<number>(0);
   const lastSentRowsRef = useRef<number>(0);
+  const lastForcedResizeAtRef = useRef<number>(0);
+  const onOpenFitTimersRef = useRef<NodeJS.Timeout[]>([]);
   const viewportDebounceTimerRef = useRef<NodeJS.Timeout | null>(null);
   const pingIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const connectSeqRef = useRef<number>(0);
@@ -515,6 +518,18 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
     if (!force && cols === lastSentColsRef.current && rows === lastSentRowsRef.current) {
       return;
     }
+    if (
+      shouldSkipDuplicateForceResize({
+        cols,
+        rows,
+        force,
+        lastSentCols: lastSentColsRef.current,
+        lastSentRows: lastSentRowsRef.current,
+        lastForcedResizeAt: lastForcedResizeAtRef.current,
+      })
+    ) {
+      return;
+    }
 
     const isMobileDevice = isMobileRef.current || (typeof window !== 'undefined' && (window.innerWidth < 768 || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)));
     if (isMobileDevice && !force && lastSentRowsRef.current > 0) {
@@ -532,6 +547,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       lastSentColsRef.current = cols;
       lastSentRowsRef.current = rows;
+      lastForcedResizeAtRef.current = force ? Date.now() : 0;
       console.debug(`[WebTerminal] Sending resize to backend: ${cols}x${rows} (force=${force})`);
       wsRef.current.send(`JSON:${JSON.stringify({ type: 'resize', cols, rows, force })}`);
     }
@@ -620,6 +636,10 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
       clearInterval(countdownIntervalRef.current);
       countdownIntervalRef.current = null;
     }
+    if (onOpenFitTimersRef.current.length > 0) {
+      onOpenFitTimersRef.current.forEach((t) => clearTimeout(t));
+      onOpenFitTimersRef.current = [];
+    }
     clearPingInterval();
     setReconnectCountdown(0);
   }, [clearPingInterval]);
@@ -632,6 +652,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
     hasFirstDataFittedRef.current = false;
     lastSentColsRef.current = 0;
     lastSentRowsRef.current = 0;
+    lastForcedResizeAtRef.current = 0;
     binaryControlConfirmedRef.current = false;
 
     if (wsRef.current) {
@@ -724,11 +745,14 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
 
         lastSentColsRef.current = 0;
         lastSentRowsRef.current = 0;
+        lastForcedResizeAtRef.current = 0;
+        const fitTimers: NodeJS.Timeout[] = [];
         if (!safeFit(true)) {
-          setTimeout(() => safeFit(true), 80);
+          fitTimers.push(setTimeout(() => safeFit(true), 80));
         }
-        setTimeout(() => safeFit(false), 250);
-        setTimeout(() => safeFit(false), 600);
+        fitTimers.push(setTimeout(() => safeFit(false), 250));
+        fitTimers.push(setTimeout(() => safeFit(false), 600));
+        onOpenFitTimersRef.current = fitTimers;
       };
 
       ws.onmessage = (event) => {
@@ -2740,6 +2764,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
   const handleHostChange = (newHostId: string) => {
     lastSentColsRef.current = 0;
     lastSentRowsRef.current = 0;
+    lastForcedResizeAtRef.current = 0;
     if (newHostId === activeHostIdRef.current && (wsRef.current?.readyState === WebSocket.OPEN || wsRef.current?.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -2774,6 +2799,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
     if (controlledHostId !== undefined && controlledHostId !== activeHostId) {
       lastSentColsRef.current = 0;
       lastSentRowsRef.current = 0;
+      lastForcedResizeAtRef.current = 0;
       setActiveHostId(controlledHostId);
       activeHostIdRef.current = controlledHostId;
       if (xtermRef.current) {
@@ -2790,6 +2816,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
     altScreenEscapeTailRef.current = '';
     lastSentColsRef.current = 0;
     lastSentRowsRef.current = 0;
+    lastForcedResizeAtRef.current = 0;
     reconnectAttemptRef.current = 0;
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(`JSON:${JSON.stringify({ type: 'reset' })}`);

@@ -114,3 +114,46 @@ export function encodeSgrMouseTap(col: number, viewportRow: number): string {
   return `\x1b[<0;${col1};${row1}M\x1b[<0;${col1};${row1}m`;
 }
 
+export interface ForceResizeDedupOptions {
+  cols: number;
+  rows: number;
+  force: boolean;
+  lastSentCols: number;
+  lastSentRows: number;
+  lastForcedResizeAt: number;
+  now?: number;
+  dedupWindowMs?: number;
+}
+
+/**
+ * Suppresses redundant forced resize (SIGWINCH nudge) frames for identical dimensions
+ * within a short attach/reconnect window (e.g., overlapping ws.onopen, activeHostId,
+ * and document.fonts.ready ladder probes), while always allowing initial sync or
+ * genuine dimension changes.
+ */
+export function shouldSkipDuplicateForceResize({
+  cols,
+  rows,
+  force,
+  lastSentCols,
+  lastSentRows,
+  lastForcedResizeAt,
+  now = Date.now(),
+  dedupWindowMs = 800,
+}: ForceResizeDedupOptions): boolean {
+  if (!force) {
+    return false;
+  }
+  if (lastSentCols <= 0 || lastSentRows <= 0) {
+    return false;
+  }
+  if (cols !== lastSentCols || rows !== lastSentRows) {
+    return false;
+  }
+  if (lastForcedResizeAt <= 0) {
+    return false;
+  }
+  const elapsed = now - lastForcedResizeAt;
+  return elapsed >= 0 && elapsed < dedupWindowMs;
+}
+

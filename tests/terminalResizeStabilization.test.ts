@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { shouldSkipDuplicateForceResize } from '../frontend/src/utils/mobileViewportHelper';
 
 describe('Terminal Fullscreen Resize Repaint Stabilization', () => {
   const unifiedPath = path.resolve(__dirname, '../frontend/src/components/UnifiedTerminalView.tsx');
@@ -74,5 +75,81 @@ describe('Terminal Fullscreen Resize Repaint Stabilization', () => {
     const isActiveBlock = webTerminalContent.slice(isActiveStart, isActiveEnd);
     expect(isActiveBlock).not.toContain('safeFit(true)');
     expect(isActiveBlock).toContain('safeFit(false)');
+  });
+
+  it('shouldSkipDuplicateForceResize suppresses redundant same-dimension forced resizes within the attach window', () => {
+    // First forced sync after connect/reset (lastSentCols === 0) must never be skipped
+    expect(
+      shouldSkipDuplicateForceResize({
+        cols: 120,
+        rows: 40,
+        force: true,
+        lastSentCols: 0,
+        lastSentRows: 0,
+        lastForcedResizeAt: 0,
+        now: 1000,
+      })
+    ).toBe(false);
+
+    // Duplicate forced resize with identical dimensions within 800ms window (e.g. 60ms/500ms ladder probes) is skipped
+    expect(
+      shouldSkipDuplicateForceResize({
+        cols: 120,
+        rows: 40,
+        force: true,
+        lastSentCols: 120,
+        lastSentRows: 40,
+        lastForcedResizeAt: 1000,
+        now: 1060,
+      })
+    ).toBe(true);
+    expect(
+      shouldSkipDuplicateForceResize({
+        cols: 120,
+        rows: 40,
+        force: true,
+        lastSentCols: 120,
+        lastSentRows: 40,
+        lastForcedResizeAt: 1000,
+        now: 1500,
+      })
+    ).toBe(true);
+
+    // Dimension change within window (e.g. font load / container settle) must NOT be skipped
+    expect(
+      shouldSkipDuplicateForceResize({
+        cols: 124,
+        rows: 40,
+        force: true,
+        lastSentCols: 120,
+        lastSentRows: 40,
+        lastForcedResizeAt: 1000,
+        now: 1500,
+      })
+    ).toBe(false);
+
+    // After dedup window expires, explicit forced resize is allowed again
+    expect(
+      shouldSkipDuplicateForceResize({
+        cols: 120,
+        rows: 40,
+        force: true,
+        lastSentCols: 120,
+        lastSentRows: 40,
+        lastForcedResizeAt: 1000,
+        now: 1850,
+      })
+    ).toBe(false);
+  });
+
+  it('WebTerminalView deduplicates overlapping forced resizes in sendResize and clears ws.onopen fit timers on reconnect', () => {
+    expect(webTerminalContent).toContain('shouldSkipDuplicateForceResize');
+    expect(webTerminalContent).toContain('lastForcedResizeAtRef');
+    expect(webTerminalContent).toContain('onOpenFitTimersRef');
+
+    const clearStart = webTerminalContent.indexOf('const clearReconnectTimers = useCallback');
+    const clearEnd = webTerminalContent.indexOf('const initWebSocket =', clearStart);
+    const clearBlock = webTerminalContent.slice(clearStart, clearEnd);
+    expect(clearBlock).toContain('onOpenFitTimersRef');
   });
 });

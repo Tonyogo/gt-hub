@@ -216,6 +216,7 @@ export class PosixPtyDriver {
   public proc: ChildProcess;
   public ctlStream: any;
   private exited = false;
+  private stdinBackpressureLogged = false;
   private killEscalationTimer: NodeJS.Timeout | null = null;
 
   constructor({ command, shell, cwd, env, cols, rows, onData, onExit }: PtyDriverOptions) {
@@ -225,7 +226,7 @@ export class PosixPtyDriver {
     this.rows = Math.max(5, Math.min(200, Math.floor(rows || 24)));
 
     const pyScript = `
-import os, sys, pty, termios, fcntl, struct, select, signal, atexit
+import os, sys, pty, termios, fcntl, struct, select, signal, atexit, errno, time
 
 cols, rows = int(sys.argv[1]), int(sys.argv[2])
 cmd_to_run = sys.argv[3:]
@@ -235,11 +236,11 @@ try:
     attrs = termios.tcgetattr(slave)
     attrs[0] &= ~termios.IXON
     termios.tcsetattr(slave, termios.TCSANOW, attrs)
-except:
+except Exception:
     pass
 try:
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-except:
+except Exception:
     pass
 
 pid = os.fork()
@@ -248,12 +249,20 @@ if pid == 0:
     os.setsid()
     try:
         fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-    except:
+    except Exception:
         pass
     os.dup2(slave, 0)
     os.dup2(slave, 1)
     os.dup2(slave, 2)
-    os.close(slave)
+    if slave > 2:
+        os.close(slave)
+    try:
+        os.closerange(3, 256)
+    except Exception:
+        try:
+            os.close(3)
+        except Exception:
+            pass
     os.execvp(cmd_to_run[0], cmd_to_run)
 else:
     os.close(slave)
@@ -264,10 +273,10 @@ else:
     def cleanup():
         try:
             os.killpg(pid, signal.SIGKILL)
-        except:
+        except Exception:
             try:
                 os.kill(pid, signal.SIGKILL)
-            except:
+            except Exception:
                 pass
     atexit.register(cleanup)
 
@@ -281,40 +290,91 @@ else:
     except Exception:
         pass
 
-    # Non-blocking IO loop between sys.stdin/stdout, ctl_fd, and master
-    fl = fcntl.fcntl(master, fcntl.F_GETFL)
-    fcntl.fcntl(master, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+    def set_nonblocking(fd):
+        fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
 
+    def is_would_block(exc):
+        return isinstance(exc, BlockingIOError) or getattr(exc, "errno", None) in (errno.EAGAIN, errno.EWOULDBLOCK)
+
+    def safe_close(fd):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def log_diag(msg):
+        try:
+            os.write(2, ("[PosixPty] " + msg + "\\n").encode("utf-8", "replace"))
+        except OSError:
+            pass
+
+    def status_to_exitcode(status):
+        if hasattr(os, "waitstatus_to_exitcode"):
+            return os.waitstatus_to_exitcode(status)
+        return os.WEXITSTATUS(status) if os.WIFEXITED(status) else (128 + os.WTERMSIG(status))
+
+    # Non-blocking buffered IO loop between sys.stdin/stdout, ctl_fd, and master
+    set_nonblocking(master)
     stdin_fileno = sys.stdin.fileno()
     stdout_fileno = sys.stdout.fileno()
+    try:
+        set_nonblocking(stdin_fileno)
+    except OSError as exc:
+        log_diag(f"failed to set stdin non-blocking: {exc}")
+    try:
+        set_nonblocking(stdout_fileno)
+    except OSError as exc:
+        log_diag(f"failed to set stdout non-blocking: {exc}")
+
     stdin_closed = False
+    stdout_closed = False
+    master_closed = False
 
     ctl_fd = 3
     ctl_closed = False
     try:
-        fl_ctl = fcntl.fcntl(ctl_fd, fcntl.F_GETFL)
-        fcntl.fcntl(ctl_fd, fcntl.F_SETFL, fl_ctl | os.O_NONBLOCK)
-    except Exception:
+        set_nonblocking(ctl_fd)
+    except OSError:
         ctl_closed = True
 
     ctl_buf = ""
+    pending_to_master = bytearray()
+    pending_to_stdout = bytearray()
+    child_exited = False
+    child_status = 0
+    drain_deadline = 0.0
 
     while True:
-        read_fds = [master]
-        if not stdin_closed:
-            read_fds.append(stdin_fileno)
-        if not ctl_closed:
-            read_fds.append(ctl_fd)
-        try:
-            r, w, x = select.select(read_fds, [], [], 0.05)
-        except (InterruptedError, select.error):
-            continue
+        read_fds = []
+        write_fds = []
+        if not master_closed and not stdout_closed and len(pending_to_stdout) == 0:
+            read_fds.append(master)
+        if not child_exited:
+            if not stdin_closed and not master_closed and len(pending_to_master) == 0:
+                read_fds.append(stdin_fileno)
+            if not ctl_closed:
+                read_fds.append(ctl_fd)
+            if not master_closed and len(pending_to_master) > 0:
+                write_fds.append(master)
+        if not stdout_closed and len(pending_to_stdout) > 0:
+            write_fds.append(stdout_fileno)
 
-        if not ctl_closed and ctl_fd in r:
+        select_timeout = 0.05 if not child_exited else (0.05 if len(pending_to_stdout) > 0 else 0.0)
+        try:
+            r, w, _ = select.select(read_fds, write_fds, [], select_timeout)
+        except InterruptedError:
+            continue
+        except (OSError, ValueError) as exc:
+            log_diag(f"select error: {exc}")
+            break
+
+        if not child_exited and not ctl_closed and ctl_fd in r:
             try:
                 ctl_data = os.read(ctl_fd, 1024)
                 if not ctl_data:
                     ctl_closed = True
+                    safe_close(ctl_fd)
                 else:
                     ctl_buf += ctl_data.decode("utf-8", "replace")
                     while "\\n" in ctl_buf:
@@ -326,55 +386,111 @@ else:
                                 try:
                                     new_cols, new_rows = int(parts[1]), int(parts[2])
                                     fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", new_rows, new_cols, 0, 0))
-                                except Exception:
-                                    pass
-            except (OSError, EOFError):
-                ctl_closed = True
+                                except Exception as exc:
+                                    log_diag(f"resize ioctl failed: {exc}")
+            except InterruptedError:
+                pass
+            except OSError as exc:
+                if not is_would_block(exc):
+                    log_diag(f"ctl_fd read error (errno={exc.errno}): {exc}")
+                    ctl_closed = True
+                    safe_close(ctl_fd)
 
-        if not stdin_closed and stdin_fileno in r:
+        just_read_stdin = False
+        if not child_exited and not stdin_closed and not master_closed and len(pending_to_master) == 0 and stdin_fileno in r:
             try:
                 data = os.read(stdin_fileno, 16384)
                 if not data:
                     stdin_closed = True
+                    safe_close(stdin_fileno)
                 else:
-                    os.write(master, data)
-            except (OSError, EOFError):
-                stdin_closed = True
+                    pending_to_master.extend(data)
+                    just_read_stdin = True
+            except InterruptedError:
+                pass
+            except OSError as exc:
+                if not is_would_block(exc):
+                    log_diag(f"stdin read error (errno={exc.errno}): {exc}")
+                    stdin_closed = True
+                    safe_close(stdin_fileno)
 
-        if master in r:
+        if not child_exited and not master_closed and len(pending_to_master) > 0 and (just_read_stdin or master in w):
+            try:
+                written = os.write(master, pending_to_master)
+                if written > 0:
+                    del pending_to_master[:written]
+            except InterruptedError:
+                pass
+            except OSError as exc:
+                if not is_would_block(exc):
+                    log_diag(f"master write error (errno={exc.errno}): {exc}")
+                    pending_to_master.clear()
+                    master_closed = True
+
+        just_read_master = False
+        if not master_closed and not stdout_closed and len(pending_to_stdout) == 0 and (master in r or child_exited):
             try:
                 data = os.read(master, 16384)
                 if not data:
-                    break
-                os.write(stdout_fileno, data)
-            except (BlockingIOError, OSError):
+                    master_closed = True
+                else:
+                    pending_to_stdout.extend(data)
+                    just_read_master = True
+            except InterruptedError:
                 pass
+            except OSError as exc:
+                if is_would_block(exc):
+                    if child_exited:
+                        master_closed = True
+                elif exc.errno == errno.EIO:
+                    master_closed = True
+                else:
+                    log_diag(f"master read error (errno={exc.errno}): {exc}")
+                    master_closed = True
 
-        # Check child status
-        wpid, status = os.waitpid(pid, os.WNOHANG)
-        if wpid != 0:
-            # Drain remaining
+        if not stdout_closed and len(pending_to_stdout) > 0 and (just_read_master or stdout_fileno in w):
             try:
-                while True:
-                    data = os.read(master, 16384)
-                    if not data: break
-                    os.write(stdout_fileno, data)
-            except:
+                written = os.write(stdout_fileno, pending_to_stdout)
+                if written > 0:
+                    del pending_to_stdout[:written]
+            except InterruptedError:
                 pass
-            if hasattr(os, "waitstatus_to_exitcode"):
-                exit_code = os.waitstatus_to_exitcode(status)
-            else:
-                exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else (128 + os.WTERMSIG(status))
-            sys.exit(exit_code)
+            except OSError as exc:
+                if not is_would_block(exc):
+                    log_diag(f"stdout write error (errno={exc.errno}): {exc}")
+                    pending_to_stdout.clear()
+                    stdout_closed = True
+                    safe_close(stdout_fileno)
 
-    try:
-        _, status = os.waitpid(pid, 0)
-        if hasattr(os, "waitstatus_to_exitcode"):
-            exit_code = os.waitstatus_to_exitcode(status)
-        else:
-            exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else (128 + os.WTERMSIG(status))
-    except:
-        exit_code = 0
+        if not child_exited:
+            try:
+                wpid, status = os.waitpid(pid, os.WNOHANG)
+                if wpid != 0:
+                    child_exited = True
+                    child_status = status
+                    drain_deadline = time.monotonic() + 2.0
+            except ChildProcessError:
+                child_exited = True
+                child_status = 0
+                drain_deadline = time.monotonic() + 2.0
+
+        if child_exited:
+            if (master_closed or stdout_closed) and (len(pending_to_stdout) == 0 or stdout_closed):
+                break
+            if time.monotonic() >= drain_deadline:
+                log_diag(f"exit drain timed out with {len(pending_to_stdout)} pending stdout bytes")
+                break
+        elif master_closed and (len(pending_to_stdout) == 0 or stdout_closed):
+            break
+
+    if not child_exited:
+        try:
+            _, child_status = os.waitpid(pid, 0)
+            exit_code = status_to_exitcode(child_status)
+        except Exception:
+            exit_code = 0
+    else:
+        exit_code = status_to_exitcode(child_status)
     sys.exit(exit_code)
 `;
 
@@ -397,12 +513,29 @@ else:
 
     this.ctlStream = this.proc.stdio && this.proc.stdio[3] ? this.proc.stdio[3] : null;
 
-    this.proc.on('error', () => {});
-    if (this.proc.stdin) this.proc.stdin.on('error', () => {});
-    if (this.ctlStream) this.ctlStream.on('error', () => {});
+    this.proc.on('error', (err) => {
+      console.warn(`[PosixPty] Process error: ${err.message}`);
+    });
+    if (this.proc.stdin) {
+      this.proc.stdin.on('error', (err) => {
+        console.warn(`[PosixPty] stdin error: ${err.message}`);
+      });
+    }
+    if (this.ctlStream) {
+      this.ctlStream.on('error', (err: any) => {
+        console.warn(`[PosixPty] ctl stream error: ${err?.message || err}`);
+      });
+    }
 
     if (this.proc.stdout) this.proc.stdout.on('data', (chunk) => this.onData(chunk));
-    if (this.proc.stderr) this.proc.stderr.on('data', (chunk) => this.onData(chunk));
+    if (this.proc.stderr) {
+      this.proc.stderr.on('data', (chunk) => {
+        const msg = Buffer.isBuffer(chunk) ? chunk.toString('utf-8').trim() : String(chunk).trim();
+        if (msg) {
+          console.warn(`[PosixPty] stderr: ${msg}`);
+        }
+      });
+    }
     this.proc.on('close', (code, signal) => {
       this.exited = true;
       if (this.killEscalationTimer) {
@@ -417,8 +550,17 @@ else:
     if (this.proc && this.proc.stdin && !this.proc.stdin.destroyed && !this.proc.stdin.writableEnded) {
       try {
         const buffer = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
-        this.proc.stdin.write(buffer);
-      } catch {}
+        const ok = this.proc.stdin.write(buffer);
+        if (!ok && !this.stdinBackpressureLogged) {
+          this.stdinBackpressureLogged = true;
+          console.warn(`[PosixPty] stdin backpressure detected (queued=${this.proc.stdin.writableLength}B)`);
+          this.proc.stdin.once('drain', () => {
+            this.stdinBackpressureLogged = false;
+          });
+        }
+      } catch (err: any) {
+        console.warn(`[PosixPty] stdin write failed: ${err?.message || err}`);
+      }
     }
   }
 
@@ -433,7 +575,9 @@ else:
     if (this.ctlStream && !this.ctlStream.destroyed && !this.ctlStream.writableEnded) {
       try {
         this.ctlStream.write(`RESIZE ${this.cols} ${this.rows}\n`);
-      } catch {}
+      } catch (err: any) {
+        console.warn(`[PosixPty] ctl resize write failed: ${err?.message || err}`);
+      }
     }
   }
 
