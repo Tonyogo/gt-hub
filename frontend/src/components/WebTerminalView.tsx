@@ -80,6 +80,7 @@ import { TerminalMagnifierBubble } from './terminal/components/TerminalMagnifier
 import { TerminalSelectionToolbar } from './terminal/components/TerminalSelectionToolbar';
 import { TerminalEmptyState } from './terminal/components/TerminalEmptyState';
 import { TerminalScriptDrawer } from './terminal/TerminalScriptDrawer';
+import { ConfirmDialog } from './ui/ConfirmDialog';
 import { TerminalWriteScheduler, BackgroundBufferQueue } from '../utils/terminalStreamHelper';
 
 
@@ -253,6 +254,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
   const [selectedCharCount, setSelectedCharCount] = useState<number>(0);
   const [isSelectMode, setIsSelectMode] = useState<boolean>(false);
   const [isScriptDrawerOpen, setIsScriptDrawerOpen] = useState<boolean>(false);
+  const [isResetConfirmOpen, setIsResetConfirmOpen] = useState<boolean>(false);
   const [magnifier, setMagnifier] = useState<{
     visible: boolean;
     x: number;
@@ -959,7 +961,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
       cursorBlink: true,
       cursorStyle: 'block',
       fontSize,
-      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
+      fontFamily: "'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
       convertEol: false,
       scrollback: scrollback,
       macOptionIsMeta: true,
@@ -2800,10 +2802,8 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
   }, []);
 
   const handleResetSession = useCallback(() => {
-    if (window.confirm(t('webTerminal.resetConfirm'))) {
-      executeReset();
-    }
-  }, [t, executeReset]);
+    setIsResetConfirmOpen(true);
+  }, []);
 
   useEffect(() => {
     onConnectionChange?.({ isConnected, isConnecting });
@@ -2935,7 +2935,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
 
           {/* Connection Status Badge (desktop only) */}
           <div
-            className={`hidden sm:flex items-center space-x-1 sm:space-x-1.5 px-1.5 sm:px-2 py-0.5 rounded-full text-[10px] font-medium border shrink-0 ${
+            className={`hidden sm:flex items-center space-x-1 sm:space-x-1.5 px-1.5 sm:px-2 py-0.5 rounded-md text-[11px] font-medium border shrink-0 ${
               !activeHostId
                 ? 'bg-[var(--bg-control)] text-[var(--text-muted)] border-[var(--border-subtle)]'
                 : isConnected
@@ -2956,7 +2956,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
                   : 'bg-rose-400'
               }`}
             />
-            <span className="hidden sm:inline text-[10px]">
+            <span className="hidden sm:inline text-[11px]">
               {!activeHostId
                 ? t('webTerminal.emptyState.noOnlineHosts', '无在线节点')
                 : isConnected
@@ -2986,7 +2986,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
             onClick={handleToggleSelectMode}
             className={`p-1 sm:p-1.5 rounded-lg border transition-all flex items-center justify-center shrink-0 ${
               isSelectMode
-                ? 'bg-amber-500/20 text-amber-600 dark:text-amber-300 border-amber-500/40 shadow-sm ring-1 ring-amber-500/30'
+                ? 'bg-[var(--status-warning-bg)] text-[var(--status-warning-text)] border-[var(--status-warning-border)] shadow-sm'
                 : 'bg-[var(--bg-control)] hover:bg-[var(--bg-control-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-[var(--border-subtle)]'
             }`}
             title={isSelectMode ? t('webTerminal.exitSelectMode', '退出选择') : t('webTerminal.selectMode', '划选模式')}
@@ -3078,7 +3078,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
             xtermRef.current?.focus();
           }
         }}
-        className={`flex-1 py-1.5 sm:py-2 pl-[max(0.5rem,env(safe-area-inset-left,0px))] pr-[max(0.5rem,env(safe-area-inset-right,0px))] bg-[var(--bg-canvas)] overflow-hidden min-h-0 relative ${
+        className={`flex-1 py-1.5 sm:py-2 pl-[max(0.5rem,env(safe-area-inset-left,0px))] pr-[max(0.5rem,env(safe-area-inset-right,0px))] bg-[var(--bg-terminal)] overflow-hidden min-h-0 relative ${
           isSelectMode ? 'cursor-crosshair select-none' : 'cursor-text'
         } ${isRefitting ? 'opacity-40 select-none pointer-events-none' : isFocusedPane ? 'opacity-100' : 'opacity-75 hover:opacity-90'} transition-opacity duration-150`}
         style={{
@@ -3243,6 +3243,18 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
         isConnected={isConnected}
         activeHostTitle={activeHostId}
         adminKey={adminKey}
+      />
+
+      <ConfirmDialog
+        isOpen={isResetConfirmOpen}
+        onClose={() => setIsResetConfirmOpen(false)}
+        onConfirm={() => {
+          setIsResetConfirmOpen(false);
+          executeReset();
+        }}
+        title={t('webTerminal.resetSession')}
+        description={t('webTerminal.resetConfirm')}
+        confirmText={t('webTerminal.resetSession')}
       />
       </div>
     </div>

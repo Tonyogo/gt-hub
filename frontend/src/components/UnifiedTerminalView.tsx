@@ -5,6 +5,7 @@ import TerminalCronView, { TerminalCronHandle } from './terminal/TerminalCronVie
 import TerminalTaskView, { TerminalTaskHandle } from './terminal/TerminalTaskView';
 import TerminalProxyView, { TerminalProxyHandle } from './terminal/TerminalProxyView';
 import { TerminalHostSelector } from './terminal/TerminalHostSelector';
+import { ConfirmDialog } from './ui/ConfirmDialog';
 import {
   TerminalSquare,
   FolderOpen,
@@ -156,6 +157,7 @@ export default function UnifiedTerminalView({
   const [isAddNodeModalOpen, setIsAddNodeModalOpen] = useState<boolean>(false);
   const [isBrowserFullscreen, setIsBrowserFullscreen] = useState<boolean>(() => isFullscreenActive());
   const [isMoreMenuOpen, setIsMoreMenuOpen] = useState<boolean>(false);
+  const [isResetConfirmOpen, setIsResetConfirmOpen] = useState<boolean>(false);
   const moreMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -550,10 +552,8 @@ export default function UnifiedTerminalView({
   }, [isMobile]);
 
   const handleResetSession = useCallback(() => {
-    if (window.confirm(t('webTerminal.resetConfirm'))) {
-      getActiveTerminalRef()?.resetSession();
-    }
-  }, [t, getActiveTerminalRef]);
+    setIsResetConfirmOpen(true);
+  }, []);
 
   const handleToggleSelectMode = useCallback(() => {
     getActiveTerminalRef()?.toggleSelectMode();
@@ -728,7 +728,7 @@ export default function UnifiedTerminalView({
                 onClick={handleToggleSelectMode}
                 className={`p-1 sm:p-1.5 rounded-lg border transition-all flex items-center justify-center shrink-0 ${
                   isSelectMode
-                    ? 'bg-amber-500/20 text-amber-600 dark:text-amber-300 border-amber-500/40 shadow-sm ring-1 ring-amber-500/30'
+                    ? 'bg-[var(--status-warning-bg)] text-[var(--status-warning-text)] border-[var(--status-warning-border)] shadow-sm'
                     : 'bg-[var(--bg-control)] hover:bg-[var(--bg-control-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-[var(--border-subtle)]'
                 }`}
                 title={isSelectMode ? t('webTerminal.exitSelectMode', '退出选择') : t('webTerminal.selectMode', '划选模式')}
@@ -815,7 +815,7 @@ export default function UnifiedTerminalView({
               <button
                 type="button"
                 onClick={handleResetSession}
-                className="hidden sm:inline-flex p-1 sm:p-1.5 rounded-lg bg-[var(--bg-control)] hover:bg-rose-500/20 text-[var(--text-secondary)] hover:text-rose-600 dark:hover:text-rose-300 border border-[var(--border-subtle)] hover:border-rose-500/30 transition-all"
+                className="hidden sm:inline-flex p-1 sm:p-1.5 rounded-lg bg-[var(--bg-control)] hover:bg-[var(--status-danger-bg)] text-[var(--text-secondary)] hover:text-[var(--status-danger-text)] border border-[var(--border-subtle)] hover:border-[var(--status-danger-border)] transition-all"
                 title={t('webTerminal.resetSession')}
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -894,7 +894,7 @@ export default function UnifiedTerminalView({
                   ? 'bg-[var(--accent-soft-bg)] text-[var(--accent-text)] border-[var(--accent-soft-border)]'
                   : 'bg-[var(--bg-control)] hover:bg-[var(--bg-control-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-[var(--border-subtle)]'
               }`}
-              title="更多操作"
+              title={t('common.moreActions', '更多操作')}
             >
               <MoreVertical className="w-3.5 h-3.5" />
             </button>
@@ -1022,8 +1022,8 @@ export default function UnifiedTerminalView({
                       }}
                       className="w-full px-3 py-2 flex items-center space-x-2.5 hover:bg-[var(--bg-control-hover)] text-left transition-colors"
                     >
-                      {resolvedTheme === 'dark' ? <Sun className="w-3.5 h-3.5 text-amber-500" /> : <Moon className="w-3.5 h-3.5 text-[var(--accent-text)]" />}
-                      <span>{resolvedTheme === 'dark' ? '亮色主题' : '暗色主题'}</span>
+                      {resolvedTheme === 'dark' ? <Sun className="w-3.5 h-3.5 text-[var(--text-secondary)]" /> : <Moon className="w-3.5 h-3.5 text-[var(--text-secondary)]" />}
+                      <span>{resolvedTheme === 'dark' ? t('common.lightTheme', '亮色主题') : t('common.darkTheme', '暗色主题')}</span>
                     </button>
                   )}
 
@@ -1162,13 +1162,13 @@ export default function UnifiedTerminalView({
                   {activePane === 'main' && (
                     <span
                       data-testid="active-pane-badge"
-                      className="px-1.5 py-0.2 rounded-md text-[9px] font-semibold bg-[var(--accent-soft-bg)] text-[var(--accent-text)] border border-[var(--accent-soft-border)] leading-tight"
+                      className="px-1.5 py-0.5 rounded-md text-[11px] font-semibold bg-[var(--accent-soft-bg)] text-[var(--accent-text)] border border-[var(--accent-soft-border)] leading-tight"
                     >
                       {t('webTerminal.activePaneBadge', '当前活动')}
                     </span>
                   )}
                 </div>
-                <span className="hidden sm:inline text-[10px] font-mono text-[var(--text-muted)]">Alt+←</span>
+                <span className="hidden sm:inline text-[11px] font-mono text-[var(--text-muted)]">Alt+←</span>
               </div>
             )}
             <div className="flex-1 min-h-0 min-w-0 h-full relative">
@@ -1207,7 +1207,7 @@ export default function UnifiedTerminalView({
               onTouchStart={handleSplitterTouchStart}
               onDoubleClick={handleSplitterDoubleClick}
               className="w-1 hover:w-1.5 bg-[var(--border-subtle)] hover:bg-[var(--accent-primary)] cursor-col-resize transition-all shrink-0 z-20 flex items-center justify-center select-none"
-              title="双击恢复 50% 居中，拖拽调整比例"
+              title={t('webTerminal.splitterTooltip', '双击恢复 50% 居中，拖拽调整比例')}
             >
               <div className="w-0.5 h-6 bg-[var(--border-hover)] rounded-full" />
             </div>
@@ -1249,14 +1249,14 @@ export default function UnifiedTerminalView({
                   {activePane === 'split' && (
                     <span
                       data-testid="active-pane-badge"
-                      className="px-1.5 py-0.2 rounded-md text-[9px] font-semibold bg-[var(--accent-soft-bg)] text-[var(--accent-text)] border border-[var(--accent-soft-border)] leading-tight"
+                      className="px-1.5 py-0.5 rounded-md text-[11px] font-semibold bg-[var(--accent-soft-bg)] text-[var(--accent-text)] border border-[var(--accent-soft-border)] leading-tight"
                     >
                       {t('webTerminal.activePaneBadge', '当前活动')}
                     </span>
                   )}
                 </div>
                 <div className="flex items-center space-x-2">
-                  <span className="hidden sm:inline text-[10px] font-mono text-[var(--text-muted)]">Alt+→</span>
+                  <span className="hidden sm:inline text-[11px] font-mono text-[var(--text-muted)]">Alt+→</span>
                   <button
                     type="button"
                     data-testid="close-split-pane-btn"
@@ -1346,6 +1346,17 @@ export default function UnifiedTerminalView({
         </div>
       </div>
 
+      <ConfirmDialog
+        isOpen={isResetConfirmOpen}
+        onClose={() => setIsResetConfirmOpen(false)}
+        onConfirm={() => {
+          setIsResetConfirmOpen(false);
+          getActiveTerminalRef()?.resetSession();
+        }}
+        title={t('webTerminal.resetSession')}
+        description={t('webTerminal.resetConfirm')}
+        confirmText={t('webTerminal.resetSession')}
+      />
     </div>
   );
 }

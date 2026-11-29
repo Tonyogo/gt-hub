@@ -22,12 +22,12 @@ describe('TerminalAccessoryBar and Anti-Keyboard-Popup Controls', () => {
     expect(content).toContain("{t('webTerminal.accessoryKeys.shift')}");
     expect(content).toContain('onClick={onToggleShift}');
     expect(content).toContain('isShiftActive');
-    expect(content).toContain('bg-amber-600');
+    expect(content).toContain('bg-[var(--status-warning-bg)]');
 
     // Quick OK button grouped with ^C signal/action keys
     expect(content).toContain("onClick={() => onSendInput('OK\\r')}");
     expect(content).toContain("t('webTerminal.accessoryKeys.ok'");
-    expect(content).toContain('bg-emerald-500/15');
+    expect(content).toContain('bg-[var(--status-success-bg)]');
 
     // Relative ordering verification:
     // 1. ^C comes before ok

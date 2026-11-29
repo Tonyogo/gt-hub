@@ -11,7 +11,8 @@ import {
   Maximize2,
   Minimize2,
   TerminalSquare,
-  FileText
+  FileText,
+  ChevronDown,
 } from 'lucide-react';
 import { useTranslation } from '../i18n/LanguageContext';
 import { requestAuthTicket } from '../utils/apiClient';
@@ -185,13 +186,13 @@ export default function TerminalLogsView({
     return (
       <div className="flex items-start space-x-1.5 sm:space-x-2 py-0.5 hover:bg-[var(--bg-surface-hover)] px-1.5 sm:px-2 rounded-md transition-colors leading-relaxed group">
         {timestampStr && (
-          <span className="text-[var(--text-muted)] select-none font-mono tabular-nums text-[10px] sm:text-[11px] shrink-0">
+          <span className="text-[var(--text-muted)] select-none font-mono tabular-nums text-[11px] shrink-0">
             <span className="hidden sm:inline">{timestampStr}</span>
             <span className="inline sm:hidden">{shortTimeStr || timestampStr}</span>
           </span>
         )}
         {levelTag && (
-          <span className={`text-[9px] sm:text-[10px] px-1 sm:px-1.5 py-0.2 shrink-0 uppercase select-none font-mono ${levelBadgeClass}`}>
+          <span className={`text-[11px] px-1.5 py-0.5 shrink-0 uppercase select-none font-mono ${levelBadgeClass}`}>
             {levelTag.replace(/[\[\]]/g, '')}
           </span>
         )}
@@ -213,15 +214,9 @@ export default function TerminalLogsView({
         {/* Left: Window Dots & Title & Connection Pill */}
         <div className="flex items-center justify-between sm:justify-start space-x-2 sm:space-x-3">
           <div className="flex items-center space-x-2">
-            {/* macOS Action Dots */}
-            <div className="flex items-center space-x-1.5 mr-0.5 sm:mr-1">
-              <div className="w-2.5 h-2.5 rounded-full bg-[#EF4444]/90 border border-[#DC2626]/60 shadow-[0_0_6px_rgba(239,68,68,0.3)]" />
-              <div className="w-2.5 h-2.5 rounded-full bg-[#F59E0B]/90 border border-[#D97706]/60 shadow-[0_0_6px_rgba(245,158,11,0.3)]" />
-              <div
-                onClick={() => setIsFullscreen(!isFullscreen)}
-                className="w-2.5 h-2.5 rounded-full bg-[#10B981]/90 border border-[#059669]/60 shadow-[0_0_6px_rgba(16,185,129,0.3)] cursor-pointer hover:opacity-80"
-                title={isFullscreen ? t('terminal.exitFullscreen', '退出全屏') : t('terminal.fullscreen', '全屏')}
-              />
+            {/* Terminal Icon Badge */}
+            <div className="p-1.5 rounded-lg bg-[var(--accent-soft-bg)] border border-[var(--accent-soft-border)] text-[var(--accent-text)] shrink-0">
+              <TerminalIcon className="w-3.5 h-3.5" />
             </div>
 
             {onSubTabChange ? (
@@ -257,7 +252,7 @@ export default function TerminalLogsView({
           <div className="flex items-center space-x-2">
             {/* Connection Status Badge */}
             <div
-              className={`flex items-center space-x-1.5 px-2 py-0.5 rounded-md text-[10px] font-medium ${
+              className={`flex items-center space-x-1.5 px-2 py-0.5 rounded-md text-[11px] font-medium ${
                 isConnected
                   ? 'ui-badge-success'
                   : 'ui-badge-danger'
@@ -274,7 +269,7 @@ export default function TerminalLogsView({
             </div>
 
             {logs.length > 0 && (
-              <span className="text-[10px] sm:text-[11px] text-[var(--text-muted)] font-mono tabular-nums">
+              <span className="text-[11px] text-[var(--text-muted)] font-mono tabular-nums">
                 ({filteredLogs.length}/{logs.length})
               </span>
             )}
@@ -316,9 +311,7 @@ export default function TerminalLogsView({
               <option value="ERROR">ERROR</option>
               <option value="DEBUG">DEBUG</option>
             </select>
-            <div className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)] text-[8px]">
-              ▼
-            </div>
+            <ChevronDown className="w-3 h-3 pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
           </div>
 
           {/* Auto-scroll Toggle Pill */}
@@ -399,7 +392,7 @@ export default function TerminalLogsView({
           <span>•</span>
           <span>Filtered: {filteredLogs.length} lines</span>
         </div>
-        <div className="flex items-center space-x-2 text-[10px] text-[var(--text-muted)] font-mono">
+        <div className="flex items-center space-x-2 text-[11px] text-[var(--text-muted)] font-mono">
           <span>SSE Streaming Mode</span>
           <span>•</span>
           <span>UTF-8</span>

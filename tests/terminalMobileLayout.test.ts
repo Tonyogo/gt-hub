@@ -16,7 +16,7 @@ describe('Terminal Mobile Layout Responsiveness', () => {
     expect(content).toContain('px-2 sm:px-2.5 py-1');
 
     // 3. Status text is hidden on mobile, leaving only status indicator dot
-    expect(content).toContain('<span className="hidden sm:inline text-[10px]">');
+    expect(content).toContain('<span className="hidden sm:inline text-[11px]">');
 
     // 4. Zoom in and out buttons are hidden on mobile
     expect(content).toMatch(/className="[^"]*hidden sm:inline-flex[^"]*"[^>]*title="Zoom Out"/);

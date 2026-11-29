@@ -16,6 +16,7 @@ import { useTranslation } from '../../i18n/LanguageContext';
 import { formatRelativeTime, formatUptime } from '../../utils/timeHelpers';
 import { apiFetch, getStoredAdminKey } from '../../utils/apiClient';
 import { ModalShell } from '../ui/ModalShell';
+import { ConfirmDialog } from '../ui/ConfirmDialog';
 
 export interface ManagedHostItem {
   id: string;
@@ -106,6 +107,7 @@ export function TerminalHostSelector({
   const [copied, setCopied] = useState<boolean>(false);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isClearingOffline, setIsClearingOffline] = useState<boolean>(false);
+  const [isClearOfflineConfirmOpen, setIsClearOfflineConfirmOpen] = useState<boolean>(false);
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -177,11 +179,13 @@ export function TerminalHostSelector({
     }
   };
 
-  const handleClearOfflineHosts = async (e: React.MouseEvent) => {
+  const handleClearOfflineHosts = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!window.confirm(t('webTerminal.hostSelector.clearOfflineConfirm', '确定清除所有离线节点吗？'))) {
-      return;
-    }
+    setIsOpen(false);
+    setIsClearOfflineConfirmOpen(true);
+  };
+
+  const confirmClearOfflineHosts = async () => {
     try {
       setIsClearingOffline(true);
       const effectiveKey = adminKey || getStoredAdminKey();
@@ -191,6 +195,7 @@ export function TerminalHostSelector({
       });
       if (res.ok) {
         await fetchHosts();
+        setIsClearOfflineConfirmOpen(false);
       }
     } catch {
       // Ignore error
@@ -381,7 +386,7 @@ export function TerminalHostSelector({
         left: `${dropdownPos.left}px`,
         maxHeight: dropdownPos.maxHeight ? `${dropdownPos.maxHeight}px` : undefined,
       }}
-      className="ui-modal-shell w-72 sm:w-80 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--shadow-popover)] z-[9999] overflow-hidden font-sans flex flex-col"
+      className="ui-modal-shell w-72 sm:w-80 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--shadow-popover)] z-[55] overflow-hidden font-sans flex flex-col"
     >
       {/* Header with Search, Add Node Button & Clear Offline */}
       <div className="p-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-sub)] space-y-2 shrink-0">
@@ -398,7 +403,7 @@ export function TerminalHostSelector({
             </span>
             {serverUptimeText && (
               <span
-                className="text-[10px] font-normal text-[var(--text-muted)] font-mono tabular-nums truncate"
+                className="text-[11px] font-normal text-[var(--text-muted)] font-mono tabular-nums truncate"
                 title={
                   serverStartTime
                     ? `${t('webTerminal.hostSelector.serverStartedAt', '服务启动时间: ')}${new Date(serverStartTime).toLocaleString()}`
@@ -519,7 +524,7 @@ export function TerminalHostSelector({
                       }`}
                     />
                   </div>
-                  <div className="text-[10px] text-[var(--text-muted)] truncate font-mono tabular-nums">
+                  <div className="text-[11px] text-[var(--text-muted)] truncate font-mono tabular-nums">
                     {isOnline
                       ? `${h.ip} · ${h.platform}${nodeUptimeText ? ` · ${nodeUptimeText}` : ''}`
                       : `${h.ip} · ${formatRelativeTime(h.lastSeen, lang)}`}
@@ -686,11 +691,15 @@ export function TerminalHostSelector({
               <button
                 type="button"
                 onClick={handleCopyInstall}
-                className="absolute top-2 right-2 p-1.5 ui-btn-primary flex items-center justify-center cursor-pointer"
+                className={`absolute top-2 right-2 p-1.5 flex items-center justify-center cursor-pointer transition-colors ${
+                  copiedInstall
+                    ? 'rounded-lg bg-[var(--status-success-bg)] text-[var(--status-success-text)] border border-[var(--status-success-border)]'
+                    : 'ui-btn-primary'
+                }`}
                 title={copiedInstall ? t('webTerminal.hostSelector.commandCopied', '命令已复制！') : t('webTerminal.hostSelector.copyInstallCommand', '复制安装命令')}
                 aria-label={copiedInstall ? t('webTerminal.hostSelector.commandCopied', '命令已复制！') : t('webTerminal.hostSelector.copyInstallCommand', '复制安装命令')}
               >
-                {copiedInstall ? <Check className="w-3.5 h-3.5 text-[var(--status-success-text)]" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedInstall ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               </button>
             </div>
           </div>
@@ -713,11 +722,15 @@ export function TerminalHostSelector({
               <button
                 type="button"
                 onClick={handleCopyCommand}
-                className="absolute top-2 right-2 p-1.5 ui-btn-primary flex items-center justify-center cursor-pointer"
+                className={`absolute top-2 right-2 p-1.5 flex items-center justify-center cursor-pointer transition-colors ${
+                  copied
+                    ? 'rounded-lg bg-[var(--status-success-bg)] text-[var(--status-success-text)] border border-[var(--status-success-border)]'
+                    : 'ui-btn-primary'
+                }`}
                 title={copied ? t('webTerminal.hostSelector.commandCopied', '命令已复制！') : t('webTerminal.hostSelector.copyRunCommand', '复制启动命令')}
                 aria-label={copied ? t('webTerminal.hostSelector.commandCopied', '命令已复制！') : t('webTerminal.hostSelector.copyRunCommand', '复制启动命令')}
               >
-                {copied ? <Check className="w-3.5 h-3.5 text-[var(--status-success-text)]" /> : <Copy className="w-3.5 h-3.5" />}
+                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               </button>
             </div>
           </div>
@@ -741,6 +754,16 @@ export function TerminalHostSelector({
           </div>
         </div>
       </ModalShell>
+
+      <ConfirmDialog
+        isOpen={isClearOfflineConfirmOpen}
+        onClose={() => setIsClearOfflineConfirmOpen(false)}
+        onConfirm={confirmClearOfflineHosts}
+        isLoading={isClearingOffline}
+        title={t('webTerminal.hostSelector.clearOffline', '清理离线')}
+        description={t('webTerminal.hostSelector.clearOfflineConfirm', '确定清除所有离线节点吗？')}
+        confirmText={t('webTerminal.hostSelector.clearOffline', '清理离线')}
+      />
     </div>
   );
 }

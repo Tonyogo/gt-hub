@@ -73,7 +73,7 @@ export const TerminalSelectionToolbar: React.FC<TerminalSelectionToolbarProps> =
         <Copy className="w-3 h-3" />
         <span>{t('webTerminal.copy')}</span>
         {hasSelection && selectedCharCount > 0 && (
-          <span className="text-[10px] font-mono tabular-nums opacity-85">({selectedCharCount})</span>
+          <span className="text-[11px] font-mono tabular-nums opacity-85">({selectedCharCount})</span>
         )}
       </button>
 

@@ -82,7 +82,7 @@ export const TerminalAccessoryBar: React.FC<TerminalAccessoryBarProps> = ({
   };
 
   return (
-    <div className="bg-[var(--bg-surface)] border-t border-[var(--border-subtle)] px-2 py-1.5 flex items-center justify-between gap-1 select-none overflow-x-auto scrollbar-none z-20">
+    <div className="bg-[var(--bg-surface)] border-t border-[var(--border-subtle)] px-2 py-1.5 flex items-center justify-between gap-1 select-none overflow-x-auto no-scrollbar z-20">
       {/* Scrollable Accessory Key Row */}
       <div className="flex items-center space-x-1 sm:space-x-1.5 shrink-0">
         {/* Modifier: ESC */}
@@ -132,7 +132,7 @@ export const TerminalAccessoryBar: React.FC<TerminalAccessoryBarProps> = ({
               onClick={onToggleAlt}
               className={`px-2.5 py-1 rounded-lg font-mono text-xs font-semibold border transition-all shadow-sm active:scale-95 ${
                 isAltActive
-                  ? 'bg-purple-600 text-white border-purple-400 shadow-[0_0_10px_rgba(168,85,247,0.5)]'
+                  ? 'bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-500/15 dark:text-purple-300 dark:border-purple-400/35'
                   : 'bg-[var(--bg-control)] hover:bg-[var(--bg-control-hover)] text-[var(--text-primary)] border-[var(--border-subtle)]'
               }`}
             >
@@ -147,7 +147,7 @@ export const TerminalAccessoryBar: React.FC<TerminalAccessoryBarProps> = ({
               onClick={onToggleShift}
               className={`px-2.5 py-1 rounded-lg font-mono text-xs font-semibold border transition-all shadow-sm active:scale-95 ${
                 isShiftActive
-                  ? 'bg-amber-600 text-white border-amber-400 shadow-[0_0_10px_rgba(245,158,11,0.5)]'
+                  ? 'bg-[var(--status-warning-bg)] text-[var(--status-warning-text)] border-[var(--status-warning-border)]'
                   : 'bg-[var(--bg-control)] hover:bg-[var(--bg-control-hover)] text-[var(--text-primary)] border-[var(--border-subtle)]'
               }`}
             >
@@ -164,7 +164,7 @@ export const TerminalAccessoryBar: React.FC<TerminalAccessoryBarProps> = ({
           onTouchStart={(e) => e.preventDefault()}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => onSendInput('\x03')}
-          className="px-2 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 active:scale-95 text-rose-500 dark:text-rose-400 font-mono text-xs font-semibold border border-rose-500/30 transition-all"
+          className="px-2 py-1 rounded-lg bg-[var(--status-danger-bg)] hover:opacity-90 active:scale-95 text-[var(--status-danger-text)] font-mono text-xs font-semibold border border-[var(--status-danger-border)] transition-all"
           title="SIGINT (Ctrl+C)"
         >
           ^C
@@ -176,7 +176,7 @@ export const TerminalAccessoryBar: React.FC<TerminalAccessoryBarProps> = ({
           onTouchStart={(e) => e.preventDefault()}
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => onSendInput('OK\r')}
-          className="px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 active:scale-95 text-emerald-600 dark:text-emerald-400 font-mono text-xs font-semibold border border-emerald-500/30 transition-all shadow-sm"
+          className="px-2 py-1 rounded-lg bg-[var(--status-success-bg)] hover:opacity-90 active:scale-95 text-[var(--status-success-text)] font-mono text-xs font-semibold border border-[var(--status-success-border)] transition-all shadow-sm"
           title="Quick Input (OK + Enter)"
         >
           {t('webTerminal.accessoryKeys.ok', 'OK')}
@@ -191,7 +191,7 @@ export const TerminalAccessoryBar: React.FC<TerminalAccessoryBarProps> = ({
               onTouchStart={(e) => e.preventDefault()}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => onSendInput('\x04')}
-              className="px-2 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 active:scale-95 text-amber-500 dark:text-amber-400 font-mono text-xs font-semibold border border-amber-500/30 transition-all"
+              className="px-2 py-1 rounded-lg bg-[var(--status-warning-bg)] hover:opacity-90 active:scale-95 text-[var(--status-warning-text)] font-mono text-xs font-semibold border border-[var(--status-warning-border)] transition-all"
               title="EOF (Ctrl+D)"
             >
               ^D
@@ -203,7 +203,7 @@ export const TerminalAccessoryBar: React.FC<TerminalAccessoryBarProps> = ({
               onTouchStart={(e) => e.preventDefault()}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => onSendInput('\x1a')}
-              className="px-2 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 active:scale-95 text-amber-500 dark:text-amber-400 font-mono text-xs font-semibold border border-amber-500/30 transition-all"
+              className="px-2 py-1 rounded-lg bg-[var(--status-warning-bg)] hover:opacity-90 active:scale-95 text-[var(--status-warning-text)] font-mono text-xs font-semibold border border-[var(--status-warning-border)] transition-all"
               title="Suspend (Ctrl+Z)"
             >
               {t('webTerminal.accessoryKeys.ctrlZ', '^Z')}
@@ -227,7 +227,7 @@ export const TerminalAccessoryBar: React.FC<TerminalAccessoryBarProps> = ({
               onTouchStart={(e) => e.preventDefault()}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => onSendInput('\x02')}
-              className="px-2 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 active:scale-95 text-emerald-500 dark:text-emerald-400 font-mono text-xs font-semibold border border-emerald-500/30 transition-all"
+              className="px-2 py-1 rounded-lg bg-[var(--status-success-bg)] hover:opacity-90 active:scale-95 text-[var(--status-success-text)] font-mono text-xs font-semibold border border-[var(--status-success-border)] transition-all"
               title="tmux Prefix (Ctrl+B)"
             >
               ^B
@@ -404,7 +404,7 @@ export const TerminalAccessoryBar: React.FC<TerminalAccessoryBarProps> = ({
         <button
           type="button"
           onClick={onHideKeyboard || onToggleKeyboard}
-          className="px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 active:scale-95 text-emerald-600 dark:text-emerald-400 border border-emerald-500/40 flex items-center space-x-1 transition-all shadow-sm cursor-pointer"
+          className="px-2 py-1 rounded-lg bg-[var(--status-success-bg)] hover:opacity-90 active:scale-95 text-[var(--status-success-text)] border border-[var(--status-success-border)] flex items-center space-x-1 transition-all shadow-sm cursor-pointer"
           title={t('webTerminal.hideKeyboard')}
         >
           <Check className="w-3.5 h-3.5 stroke-[2.5]" />
