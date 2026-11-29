@@ -17,7 +17,6 @@ import {
   ArrowUp,
   Search,
   Save,
-  X,
   Copy,
   Check,
   Eye,
@@ -35,6 +34,8 @@ import { TerminalPdfPreviewModal } from './TerminalPdfPreviewModal';
 import { isMarkdownExtension, isPdfExtension } from '../../utils/markdownRenderer';
 import { apiFetch, requestAuthTicket } from '../../utils/apiClient';
 import { ModalShell } from '../ui/ModalShell';
+import { ConfirmDialog } from '../ui/ConfirmDialog';
+import { ToastPortal } from '../ui/ToastPortal';
 
 export interface ToastMessage {
   id: string;
@@ -723,26 +724,26 @@ const TerminalFileManagerView = React.forwardRef<TerminalFileManagerHandle, Term
   // Render File Icon
   const renderItemIcon = (item: TerminalFileItem) => {
     if (item.isDirectory) {
-      return <Folder className="w-4 h-4 text-amber-500 fill-amber-500/20 shrink-0" />;
+      return <Folder className="w-4 h-4 text-amber-600 dark:text-amber-400 fill-amber-500/15 shrink-0" />;
     }
     const ext = item.extension.toLowerCase();
     if (isPdfExtension(ext)) {
-      return <FileText className="w-4 h-4 text-rose-400 shrink-0" />;
+      return <FileText className="w-4 h-4 text-[var(--status-danger-text)] shrink-0" />;
     }
     if (IMAGE_EXTENSIONS.has(ext)) {
-      return <ImageIcon className="w-4 h-4 text-emerald-400 shrink-0" />;
+      return <ImageIcon className="w-4 h-4 text-[var(--status-success-text)] shrink-0" />;
     }
     if (isMarkdownExtension(ext)) {
-      return <FileText className="w-4 h-4 text-sky-400 shrink-0" />;
+      return <FileText className="w-4 h-4 text-[var(--status-info-text)] shrink-0" />;
     }
     if (CODE_EXTENSIONS.has(ext)) {
-      return <FileCode className="w-4 h-4 text-blue-500 dark:text-blue-400 shrink-0" />;
+      return <FileCode className="w-4 h-4 text-[var(--accent-text)] shrink-0" />;
     }
     if (ARCHIVE_EXTENSIONS.has(ext)) {
-      return <Archive className="w-4 h-4 text-orange-400 shrink-0" />;
+      return <Archive className="w-4 h-4 text-[var(--status-warning-text)] shrink-0" />;
     }
     if (['txt', 'log', 'conf', 'env'].includes(ext)) {
-      return <FileText className="w-4 h-4 text-sky-400 shrink-0" />;
+      return <FileText className="w-4 h-4 text-[var(--status-info-text)] shrink-0" />;
     }
     return <File className="w-4 h-4 text-[var(--text-muted)] shrink-0" />;
   };
@@ -874,15 +875,15 @@ const TerminalFileManagerView = React.forwardRef<TerminalFileManagerHandle, Term
             </div>
 
             {/* Right: Search, Refresh, Upload, New Folder */}
-            <div className="flex items-center space-x-1 sm:space-x-1.5 shrink-0">
-              <div className="relative">
+            <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 w-full sm:w-auto shrink-0">
+              <div className="relative flex-1 min-w-[140px] sm:flex-none">
                 <Search className="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder={t('files.searchPlaceholder', '过滤当前目录文件...')}
-                  className="ui-input pl-7 pr-2 py-1 w-24 sm:w-36 focus:w-36 sm:focus:w-48 transition-all"
+                  className="ui-input pl-7 pr-2 py-1 w-full sm:w-40 sm:focus:w-52 transition-all"
                 />
               </div>
 
@@ -917,7 +918,7 @@ const TerminalFileManagerView = React.forwardRef<TerminalFileManagerHandle, Term
                 title={t('files.newFolder', '新建文件夹')}
                 className="ui-btn-secondary flex items-center space-x-1 px-2 sm:px-2.5 py-1 shrink-0 whitespace-nowrap"
               >
-                <FolderPlus className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                <FolderPlus className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
                 <span className="hidden md:inline">{t('files.newFolder', '新建文件夹')}</span>
               </button>
 
@@ -984,7 +985,7 @@ const TerminalFileManagerView = React.forwardRef<TerminalFileManagerHandle, Term
                         className="hover:bg-[var(--bg-surface-hover)] cursor-pointer transition-colors"
                       >
                         <td className="py-2 px-3 flex items-center space-x-2 text-[var(--text-secondary)] font-medium">
-                          <Folder className="w-4 h-4 text-amber-500/80" />
+                          <Folder className="w-4 h-4 text-amber-600 dark:text-amber-400" />
                           <span className="font-mono">.. ({t('files.parentDir', '返回上级')})</span>
                         </td>
                         <td className="py-2 px-3 hidden sm:table-cell" />
@@ -1189,41 +1190,20 @@ const TerminalFileManagerView = React.forwardRef<TerminalFileManagerHandle, Term
       </ModalShell>
 
       {/* Modal: Delete Confirmation */}
-      <ModalShell
+      <ConfirmDialog
         isOpen={Boolean(deleteTarget)}
         onClose={() => setDeleteTarget(null)}
-        disableClose={deleting}
-        maxWidthClassName="max-w-sm"
+        onConfirm={handleDelete}
+        isLoading={deleting}
         title={t('files.delete', '删除')}
-        icon={<AlertTriangle className="w-4 h-4 text-[var(--status-danger-text)]" />}
-        footer={
-          <div className="flex justify-end space-x-2">
-            <button
-              type="button"
-              onClick={() => setDeleteTarget(null)}
-              disabled={deleting}
-              className="ui-btn-secondary px-3 py-1.5 disabled:opacity-50"
-            >
-              {t('files.cancel', '取消')}
-            </button>
-            <button
-              type="button"
-              onClick={handleDelete}
-              disabled={deleting}
-              className="flex items-center space-x-1 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium disabled:opacity-50"
-            >
-              {deleting && <Loader2 className="w-3 h-3 animate-spin" />}
-              <span>{t('files.delete', '删除')}</span>
-            </button>
-          </div>
-        }
-      >
-        <p className="text-xs text-[var(--text-secondary)]">
-          {deleteTarget
+        description={
+          deleteTarget
             ? t('files.deleteConfirm', '确定要删除 "{name}" 吗？此操作不可逆！').replace('{name}', deleteTarget.name)
-            : ''}
-        </p>
-      </ModalShell>
+            : ''
+        }
+        confirmText={t('files.delete', '删除')}
+        cancelText={t('files.cancel', '取消')}
+      />
 
       {/* Modal: Text/Code Editor */}
       <ModalShell
@@ -1242,11 +1222,11 @@ const TerminalFileManagerView = React.forwardRef<TerminalFileManagerHandle, Term
               <span className="truncate" title={editorTarget.file.path}>
                 {editorTarget.file.name}
               </span>
-              <span className="ui-badge-neutral text-[10px] font-mono tabular-nums px-1.5 py-0.5 hidden sm:inline shrink-0">
+              <span className="ui-badge-neutral text-[11px] font-mono tabular-nums px-1.5 py-0.5 hidden sm:inline shrink-0">
                 {formatFileSize(editorTarget.file.size)}
               </span>
               {editorTarget.savedAlert && (
-                <span className="text-[10px] text-[var(--status-success-text)] font-medium animate-pulse flex items-center space-x-1 shrink-0">
+                <span className="text-[11px] text-[var(--status-success-text)] font-medium animate-pulse flex items-center space-x-1 shrink-0">
                   <Check className="w-3 h-3" />
                   <span>{t('files.saved', '文件保存成功！')}</span>
                 </span>
@@ -1376,6 +1356,8 @@ const TerminalFileManagerView = React.forwardRef<TerminalFileManagerHandle, Term
                 options={{
                   minimap: { enabled: false },
                   fontSize: 13,
+                  fontFamily: "'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+                  fontLigatures: false,
                   scrollBeyondLastLine: false,
                   lineNumbers: 'on',
                   automaticLayout: true,
@@ -1413,36 +1395,7 @@ const TerminalFileManagerView = React.forwardRef<TerminalFileManagerHandle, Term
       )}
 
       {/* Toast Notifications */}
-      {toasts.length > 0 && (
-        <div className="fixed bottom-6 right-6 z-50 flex flex-col gap-2 max-w-md w-full px-4 pointer-events-none">
-          {toasts.map((toast) => (
-            <div
-              key={toast.id}
-              className={`ui-elevated-glass pointer-events-auto flex items-center justify-between p-3.5 rounded-xl border shadow-[var(--shadow-popover)] text-sm transition-all duration-200 ${
-                toast.type === 'error'
-                  ? 'border-[var(--status-danger-border)] text-[var(--status-danger-text)]'
-                  : toast.type === 'success'
-                  ? 'border-[var(--status-success-border)] text-[var(--status-success-text)]'
-                  : 'border-[var(--border-default)] text-[var(--text-primary)]'
-              }`}
-            >
-              <div className="flex items-center gap-2.5 flex-1 min-w-0">
-                {toast.type === 'error' && <AlertTriangle className="w-4 h-4 shrink-0" />}
-                {toast.type === 'success' && <Check className="w-4 h-4 shrink-0" />}
-                {toast.type === 'info' && <AlertTriangle className="w-4 h-4 shrink-0" />}
-                <span className="truncate">{toast.message}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => dismissToast(toast.id)}
-                className="ml-3 p-1 hover:bg-[var(--bg-control-hover)] rounded transition"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
+      <ToastPortal toasts={toasts} onDismiss={dismissToast} position="bottom-right" />
     </div>
   );
 });

@@ -22,6 +22,7 @@ import { useTranslation } from '../../i18n/LanguageContext';
 import { apiFetch, getStoredAdminKey } from '../../utils/apiClient';
 import { isCurlCommandText, parseCurlCommand } from '../../utils/curlParser';
 import { TerminalEmptyState } from './components/TerminalEmptyState';
+import { ToastPortal } from '../ui/ToastPortal';
 
 export interface ListeningPortInfo {
   port: number;
@@ -655,14 +656,11 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
     return (
       <div className="flex-1 min-h-0 flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)] overflow-y-auto lg:overflow-hidden relative">
         {/* Toast Notification */}
-        {toastMessage && (
-          <div className="ui-elevated-glass fixed sm:absolute top-3 right-3 sm:right-4 z-50 flex items-center space-x-2 px-3 py-1.5 rounded-xl text-xs shadow-[var(--shadow-popover)] border border-[var(--border-default)] text-[var(--text-primary)] max-w-[90vw]">
-            <span className={toastMessage.type === 'error' ? 'text-[var(--status-danger-text)] shrink-0' : 'text-[var(--status-success-text)] shrink-0'}>
-              {toastMessage.type === 'error' ? '●' : '✓'}
-            </span>
-            <span className="truncate font-mono">{toastMessage.text}</span>
-          </div>
-        )}
+        <ToastPortal
+          toasts={toastMessage ? [{ id: 'proxy-toast', message: toastMessage.text, type: toastMessage.type }] : []}
+          onDismiss={() => setToastMessage(null)}
+          position="top-right"
+        />
 
         {/* Top Compact Bar: Discovered Listening Ports & CLI Command Shortcuts */}
         <div className="px-3 sm:px-4 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] shrink-0 space-y-2">
@@ -672,7 +670,7 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
               <span className="text-xs font-medium text-[var(--text-primary)] truncate">
                 {t('proxy.listeningPorts', '监听端口 (点击复制 gt forward)')}
               </span>
-              <span className="px-1.5 py-0.5 bg-[var(--bg-surface-sub)] rounded-md text-[10px] text-[var(--text-secondary)] font-mono tabular-nums shrink-0 border border-[var(--border-subtle)]">
+              <span className="px-1.5 py-0.5 bg-[var(--bg-surface-sub)] rounded-md text-[11px] text-[var(--text-secondary)] font-mono tabular-nums shrink-0 border border-[var(--border-subtle)]">
                 {listeningPorts.length}
               </span>
               <button
@@ -776,7 +774,7 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
                       <Copy className="w-3 h-3 text-[var(--accent-text)] shrink-0" />
                     )}
                     <span className="font-semibold text-[var(--accent-text)]">:{p.port}</span>
-                    {p.process && <span className="text-[var(--text-muted)] text-[10px]">({p.process})</span>}
+                    {p.process && <span className="text-[var(--text-muted)] text-[11px]">({p.process})</span>}
                   </button>
                 );
               })}
@@ -832,7 +830,7 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
                 <button
                   type="button"
                   onClick={handleCopySpeedtest}
-                  className="ui-btn-secondary flex items-center space-x-1 px-2 py-0.5 text-[10px] font-mono cursor-pointer"
+                  className="ui-btn-secondary flex items-center space-x-1 px-2 py-0.5 text-[11px] font-mono cursor-pointer"
                   title="Copy gt speedtest CLI command"
                 >
                   {copiedCli === 'speedtest' ? <Check className="w-3 h-3 text-[var(--status-success-text)]" /> : <Copy className="w-3 h-3" />}
@@ -864,7 +862,7 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
                   onClick={handleStartSpeedtest}
                   className={
                     isRunningSpeedtest
-                      ? 'flex items-center space-x-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all shadow-xs cursor-pointer bg-rose-600 hover:bg-rose-500 text-white'
+                      ? 'ui-btn-danger flex items-center space-x-1.5 px-3.5 py-1.5 cursor-pointer'
                       : 'ui-btn-primary flex items-center space-x-1.5 px-3.5 py-1.5 cursor-pointer'
                   }
                 >
@@ -895,7 +893,7 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
                   <div className="text-lg sm:text-xl font-bold font-mono tabular-nums text-[var(--text-primary)]">
                     {latencyMetrics ? `${latencyMetrics.avgTotalRttMs} ms` : '--'}
                   </div>
-                  <div className="text-[10px] text-[var(--text-muted)] font-mono tabular-nums mt-0.5 leading-tight">
+                  <div className="text-[11px] text-[var(--text-muted)] font-mono tabular-nums mt-0.5 leading-tight">
                     {latencyMetrics ? (
                       <>
                         <div>Browser↔Hub: {latencyMetrics.avgClientHubRttMs}ms</div>
@@ -918,7 +916,7 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
                   <div className="text-lg sm:text-xl font-bold font-mono tabular-nums text-[var(--text-primary)]">
                     {latencyMetrics ? `±${latencyMetrics.jitterMs} ms` : '--'}
                   </div>
-                  <div className="text-[10px] text-[var(--text-muted)] font-mono tabular-nums mt-0.5 leading-tight">
+                  <div className="text-[11px] text-[var(--text-muted)] font-mono tabular-nums mt-0.5 leading-tight">
                     {latencyMetrics ? (
                       <>
                         <div>Min: {latencyMetrics.minRttMs}ms</div>
@@ -945,7 +943,7 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
                       ? `${dlCurrentMbps} Mbps`
                       : '--'}
                   </div>
-                  <div className="text-[10px] text-[var(--text-muted)] font-mono tabular-nums mt-0.5 truncate">
+                  <div className="text-[11px] text-[var(--text-muted)] font-mono tabular-nums mt-0.5 truncate">
                     {downloadMetrics ? `${downloadMetrics.mbPerSec} MB/s` : '-- MB/s'}
                   </div>
                   <div className="w-full bg-[var(--bg-surface)] h-1 rounded-full overflow-hidden mt-1.5">
@@ -968,7 +966,7 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
                       ? `${ulCurrentMbps} Mbps`
                       : '--'}
                   </div>
-                  <div className="text-[10px] text-[var(--text-muted)] font-mono tabular-nums mt-0.5 truncate">
+                  <div className="text-[11px] text-[var(--text-muted)] font-mono tabular-nums mt-0.5 truncate">
                     {uploadMetrics ? `${uploadMetrics.mbPerSec} MB/s` : '-- MB/s'}
                   </div>
                   <div className="w-full bg-[var(--bg-surface)] h-1 rounded-full overflow-hidden mt-1.5">
@@ -1049,7 +1047,7 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
 
                       <div className="flex items-center space-x-2 shrink-0">
                         <span
-                          className={`px-1.5 py-0.2 text-[10px] font-semibold font-mono tabular-nums ${
+                          className={`px-1.5 py-0.5 text-[11px] font-semibold font-mono tabular-nums ${
                             probe.ok ? 'ui-badge-success' : 'ui-badge-danger'
                           }`}
                         >
@@ -1113,7 +1111,7 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
                         setShowCurlImport(false);
                         setCurlInputText('');
                       }}
-                      className="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                      className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
                       {isZh ? '取消' : 'Cancel'}
                     </button>
@@ -1221,7 +1219,7 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <div className="flex flex-col space-y-1">
-                      <label className="text-[10px] text-[var(--text-secondary)] font-medium uppercase tracking-wider">
+                      <label className="text-[11px] text-[var(--text-secondary)] font-medium uppercase tracking-wider">
                         {t('proxy.headers', '请求头 (JSON 或 Key: Value)')}
                       </label>
                       <textarea
@@ -1235,7 +1233,7 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
 
                     {method !== 'GET' && method !== 'HEAD' && (
                       <div className="flex flex-col space-y-1">
-                        <label className="text-[10px] text-[var(--text-secondary)] font-medium uppercase tracking-wider">
+                        <label className="text-[11px] text-[var(--text-secondary)] font-medium uppercase tracking-wider">
                           {t('proxy.body', '请求体 (Request Body)')}
                         </label>
                         <textarea

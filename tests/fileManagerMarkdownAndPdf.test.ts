@@ -59,6 +59,9 @@ describe('File Manager Markdown & PDF Preview Integration', () => {
       'utf-8'
     );
     expect(fmCode).toContain('ModalShell');
+    expect(fmCode).toContain('ConfirmDialog');
+    expect(fmCode).toContain('ToastPortal');
+    expect(fmCode).toContain('JetBrains Mono Variable');
     expect(fmCode).toContain('ui-surface-glass');
     expect(fmCode).not.toContain('bg-[var(--bg-surface)]/80');
     expect(fmCode).not.toMatch(/\bindigo-\d+/);

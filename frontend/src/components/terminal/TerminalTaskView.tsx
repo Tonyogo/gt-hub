@@ -13,15 +13,15 @@ import {
   Copy,
   Check,
   Server,
-  Loader2,
-  AlertCircle,
-  X
+  Loader2
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/LanguageContext';
 import { apiFetch, getStoredAdminKey } from '../../utils/apiClient';
 import { TaskSummary, CreateTaskInput } from './types/task';
 import { TaskLogModal } from './components/TaskLogModal';
 import { CreateTaskModal } from './components/CreateTaskModal';
+import { ConfirmDialog } from '../ui/ConfirmDialog';
+import { ToastPortal } from '../ui/ToastPortal';
 
 export interface ToastMessage {
   id: string;
@@ -57,6 +57,8 @@ export const TerminalTaskView = React.forwardRef<TerminalTaskHandle, TerminalTas
     const [isCreating, setIsCreating] = useState<boolean>(false);
     const [selectedTaskForLogs, setSelectedTaskForLogs] = useState<TaskSummary | null>(null);
     const [isLogModalOpen, setIsLogModalOpen] = useState<boolean>(false);
+    const [killConfirmTaskId, setKillConfirmTaskId] = useState<string | null>(null);
+    const [isKillingTask, setIsKillingTask] = useState<boolean>(false);
 
     // Toast notifications
     const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -328,16 +330,16 @@ export const TerminalTaskView = React.forwardRef<TerminalTaskHandle, TerminalTas
             )}
           </div>
 
-          <div className="flex items-center space-x-2">
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 w-full sm:w-auto">
             {/* Search Input */}
-            <div className="relative">
+            <div className="relative flex-1 min-w-[140px] sm:flex-none">
               <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder={t('tasks.searchPlaceholder', '搜索任务 ID 或命令...')}
-                className="ui-input pl-8 pr-3 py-1.5 w-24 focus:w-36 sm:w-56 transition-all"
+                className="ui-input pl-8 pr-3 py-1.5 w-full sm:w-56 transition-all"
               />
             </div>
 
@@ -482,7 +484,7 @@ export const TerminalTaskView = React.forwardRef<TerminalTaskHandle, TerminalTas
               </div>
 
               {/* Status Filter Pills */}
-              <div className="flex items-center space-x-1.5 overflow-x-auto py-1 shrink-0 scrollbar-none">
+              <div className="flex items-center space-x-1.5 overflow-x-auto py-1 shrink-0 no-scrollbar">
                 {[
                   { id: 'all', label: t('tasks.filterAll', '全部状态'), count: totalCount },
                   { id: 'running', label: t('tasks.filterRunning', '运行中'), count: runningCount },
@@ -505,7 +507,7 @@ export const TerminalTaskView = React.forwardRef<TerminalTaskHandle, TerminalTas
                     }`}
                   >
                     <span>{pill.label}</span>
-                    <span className="text-[10px] px-1.5 py-0.2 rounded-md bg-[var(--bg-surface-sub)] font-mono tabular-nums">
+                    <span className="text-[11px] px-1.5 py-0.5 rounded-md bg-[var(--bg-surface-sub)] font-mono tabular-nums">
                       {pill.count}
                     </span>
                   </button>
@@ -574,31 +576,31 @@ export const TerminalTaskView = React.forwardRef<TerminalTaskHandle, TerminalTas
 
                             <div className="flex items-center space-x-1.5 shrink-0">
                               {task.status === 'completed' && (
-                                <span className="ui-badge-success inline-flex items-center space-x-1 px-1.5 py-0.5 text-[10px] font-medium">
+                                <span className="ui-badge-success inline-flex items-center space-x-1 px-1.5 py-0.5 text-[11px] font-medium">
                                   <CheckCircle2 className="w-2.5 h-2.5" />
                                   <span>{t('tasks.filterCompleted', '已完成')}</span>
                                 </span>
                               )}
                               {task.status === 'running' && (
-                                <span className="ui-badge-warning inline-flex items-center space-x-1 px-1.5 py-0.5 text-[10px] font-medium">
+                                <span className="ui-badge-warning inline-flex items-center space-x-1 px-1.5 py-0.5 text-[11px] font-medium">
                                   <PlayCircle className="w-2.5 h-2.5 animate-pulse" />
                                   <span>{t('tasks.filterRunning', '运行中')}</span>
                                 </span>
                               )}
                               {task.status === 'failed' && (
-                                <span className="ui-badge-danger inline-flex items-center space-x-1 px-1.5 py-0.5 text-[10px] font-medium">
+                                <span className="ui-badge-danger inline-flex items-center space-x-1 px-1.5 py-0.5 text-[11px] font-medium">
                                   <XCircle className="w-2.5 h-2.5" />
                                   <span>{t('tasks.filterFailed', '失败')}</span>
                                 </span>
                               )}
                               {task.status === 'timeout' && (
-                                <span className="ui-badge-danger inline-flex items-center space-x-1 px-1.5 py-0.5 text-[10px] font-medium">
+                                <span className="ui-badge-danger inline-flex items-center space-x-1 px-1.5 py-0.5 text-[11px] font-medium">
                                   <AlertTriangle className="w-2.5 h-2.5" />
                                   <span>超时</span>
                                 </span>
                               )}
                               {task.status === 'killed' && (
-                                <span className="ui-badge-neutral inline-flex items-center space-x-1 px-1.5 py-0.5 text-[10px] font-medium">
+                                <span className="ui-badge-neutral inline-flex items-center space-x-1 px-1.5 py-0.5 text-[11px] font-medium">
                                   <Square className="w-2.5 h-2.5" />
                                   <span>{t('tasks.filterKilled', '已终止')}</span>
                                 </span>
@@ -606,7 +608,7 @@ export const TerminalTaskView = React.forwardRef<TerminalTaskHandle, TerminalTas
 
                               {task.exitCode !== null && task.exitCode !== undefined && (
                                 <span
-                                  className={`font-mono tabular-nums px-1.5 py-0.5 text-[10px] font-medium ${
+                                  className={`font-mono tabular-nums px-1.5 py-0.5 text-[11px] font-medium ${
                                     task.exitCode === 0 ? 'ui-badge-success' : 'ui-badge-danger'
                                   }`}
                                 >
@@ -627,11 +629,11 @@ export const TerminalTaskView = React.forwardRef<TerminalTaskHandle, TerminalTas
                           {/* Start Time & Duration */}
                           <div className="flex items-center justify-between text-xs text-[var(--text-secondary)] pt-0.5">
                             <div className="flex items-center space-x-1.5">
-                              <span className="text-[10px] text-[var(--text-muted)]">{t('tasks.colStartTime', '启动时间')}:</span>
+                              <span className="text-[11px] text-[var(--text-muted)]">{t('tasks.colStartTime', '启动时间')}:</span>
                               <span className="font-mono tabular-nums text-[11px] text-[var(--text-primary)]">{formatTime(task.startTime)}</span>
                             </div>
                             <div className="flex items-center space-x-1.5">
-                              <span className="text-[10px] text-[var(--text-muted)]">{t('tasks.colDuration', '耗时')}:</span>
+                              <span className="text-[11px] text-[var(--text-muted)]">{t('tasks.colDuration', '耗时')}:</span>
                               <span className="font-mono tabular-nums text-[11px] text-[var(--text-primary)]">
                                 {formatDuration(task.startTime, task.endTime)}
                               </span>
@@ -657,14 +659,7 @@ export const TerminalTaskView = React.forwardRef<TerminalTaskHandle, TerminalTas
                             {task.status === 'running' && (
                               <button
                                 type="button"
-                                onClick={() => {
-                                  const confirmed = window.confirm(
-                                    t('tasks.killConfirm', '确定要向该任务发送终止信号吗？')
-                                  );
-                                  if (confirmed) {
-                                    handleKillTask(task.taskId);
-                                  }
-                                }}
+                                onClick={() => setKillConfirmTaskId(task.taskId)}
                                 className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[var(--status-danger-bg)] hover:opacity-90 text-[var(--status-danger-text)] border border-[var(--status-danger-border)] text-xs font-medium transition-all flex items-center space-x-1.5"
                               >
                                 <Square className="w-3.5 h-3.5" />
@@ -812,14 +807,7 @@ export const TerminalTaskView = React.forwardRef<TerminalTaskHandle, TerminalTas
                                     {task.status === 'running' && (
                                       <button
                                         type="button"
-                                        onClick={() => {
-                                          const confirmed = window.confirm(
-                                            t('tasks.killConfirm', '确定要向该任务发送终止信号吗？')
-                                          );
-                                          if (confirmed) {
-                                            handleKillTask(task.taskId);
-                                          }
-                                        }}
+                                        onClick={() => setKillConfirmTaskId(task.taskId)}
                                         className="px-2.5 py-1 rounded-lg bg-[var(--status-danger-bg)] hover:opacity-90 text-[var(--status-danger-text)] border border-[var(--status-danger-border)] text-xs font-medium transition-all flex items-center space-x-1"
                                       >
                                         <Square className="w-3 h-3" />
@@ -865,34 +853,30 @@ export const TerminalTaskView = React.forwardRef<TerminalTaskHandle, TerminalTas
           }}
         />
 
+        {/* Confirm Kill Task Dialog */}
+        <ConfirmDialog
+          isOpen={Boolean(killConfirmTaskId)}
+          onClose={() => setKillConfirmTaskId(null)}
+          onConfirm={async () => {
+            if (!killConfirmTaskId) return;
+            setIsKillingTask(true);
+            try {
+              const ok = await handleKillTask(killConfirmTaskId);
+              if (ok) {
+                setKillConfirmTaskId(null);
+              }
+            } finally {
+              setIsKillingTask(false);
+            }
+          }}
+          isLoading={isKillingTask}
+          title={t('tasks.killTask', '终止任务')}
+          description={t('tasks.killConfirm', '确定要向该任务发送终止信号吗？')}
+          confirmText={t('tasks.killTask', '终止任务')}
+        />
+
         {/* Toast Container */}
-        {toasts.length > 0 && (
-          <div className="absolute bottom-4 right-4 z-50 flex flex-col space-y-2 pointer-events-none">
-            {toasts.map((toast) => (
-              <div
-                key={toast.id}
-                className={`ui-elevated-glass pointer-events-auto px-4 py-2.5 rounded-xl border text-xs shadow-[var(--shadow-popover)] flex items-center space-x-2 ${
-                  toast.type === 'error'
-                    ? 'border-[var(--status-danger-border)] text-[var(--status-danger-text)]'
-                    : toast.type === 'success'
-                    ? 'border-[var(--status-success-border)] text-[var(--status-success-text)]'
-                    : 'border-[var(--border-default)] text-[var(--text-primary)]'
-                }`}
-              >
-                {toast.type === 'error' && <AlertCircle className="w-3.5 h-3.5 shrink-0" />}
-                {toast.type === 'success' && <Check className="w-3.5 h-3.5 shrink-0" />}
-                <span>{toast.message}</span>
-                <button
-                  type="button"
-                  onClick={() => removeToast(toast.id)}
-                  className="ml-2 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
+        <ToastPortal toasts={toasts} onDismiss={removeToast} position="bottom-right" />
       </div>
     );
   }

@@ -8,7 +8,6 @@ import {
   Trash2,
   Edit2,
   FileText,
-  AlertCircle,
   CheckCircle2,
   XCircle,
   AlertTriangle,
@@ -17,14 +16,14 @@ import {
   Search,
   Terminal,
   FileCode,
-  X,
-  Info
+  X
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/LanguageContext';
 import { apiFetch, getStoredAdminKey } from '../../utils/apiClient';
 import { CronJobSummary, CronJobConfig } from './types/cron';
 import { CronJobModal } from './components/CronJobModal';
 import { CronLogModal } from './components/CronLogModal';
+import { ToastPortal } from '../ui/ToastPortal';
 
 export interface ToastMessage {
   id: string;
@@ -356,17 +355,17 @@ export const TerminalCronView = React.forwardRef<TerminalCronHandle, TerminalCro
             )}
           </div>
 
-          <div className="flex items-center space-x-2">
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 w-full sm:w-auto">
             {/* Search Input */}
             {jobs.length > 0 && (
-              <div className="relative">
+              <div className="relative flex-1 min-w-[140px] sm:flex-none">
                 <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder={isZh ? '过滤任务...' : 'Filter jobs...'}
-                  className="ui-input pl-8 pr-3 py-1.5 w-24 focus:w-36 sm:w-48 transition-all"
+                  className="ui-input pl-8 pr-3 py-1.5 w-full sm:w-48 transition-all"
                 />
               </div>
             )}
@@ -519,35 +518,35 @@ export const TerminalCronView = React.forwardRef<TerminalCronHandle, TerminalCro
 
                             <div className="shrink-0">
                               {isPaused ? (
-                                <span className="ui-badge-neutral text-[10px] px-1.5 py-0.5">
+                                <span className="ui-badge-neutral text-[11px] px-1.5 py-0.5">
                                   {t('cron.statusPaused', '已暂停')}
                                 </span>
                               ) : !lastExec ? (
-                                <span className="ui-badge-neutral text-[10px] px-1.5 py-0.5">
+                                <span className="ui-badge-neutral text-[11px] px-1.5 py-0.5">
                                   {t('cron.statusActive', '运行中')}
                                 </span>
                               ) : lastExec.status === 'completed' ? (
-                                <span className="ui-badge-success inline-flex items-center space-x-1 px-1.5 py-0.5 text-[10px] font-medium">
+                                <span className="ui-badge-success inline-flex items-center space-x-1 px-1.5 py-0.5 text-[11px] font-medium">
                                   <CheckCircle2 className="w-2.5 h-2.5" />
                                   <span>{t('cron.statusCompleted', '成功')}</span>
                                 </span>
                               ) : lastExec.status === 'failed' ? (
-                                <span className="ui-badge-danger inline-flex items-center space-x-1 px-1.5 py-0.5 text-[10px] font-medium">
+                                <span className="ui-badge-danger inline-flex items-center space-x-1 px-1.5 py-0.5 text-[11px] font-medium">
                                   <XCircle className="w-2.5 h-2.5" />
                                   <span>{t('cron.statusFailed', '失败')}</span>
                                 </span>
                               ) : lastExec.status === 'skipped' ? (
-                                <span className="ui-badge-warning inline-flex items-center space-x-1 px-1.5 py-0.5 text-[10px] font-medium">
+                                <span className="ui-badge-warning inline-flex items-center space-x-1 px-1.5 py-0.5 text-[11px] font-medium">
                                   <AlertTriangle className="w-2.5 h-2.5" />
                                   <span>{t('cron.statusSkipped', '跳过')}</span>
                                 </span>
                               ) : lastExec.status === 'running' ? (
-                                <span className="ui-badge-info inline-flex items-center space-x-1 px-1.5 py-0.5 text-[10px] font-medium">
+                                <span className="ui-badge-info inline-flex items-center space-x-1 px-1.5 py-0.5 text-[11px] font-medium">
                                   <Loader2 className="w-2.5 h-2.5 animate-spin" />
                                   <span>{t('cron.statusRunning', '运行中')}</span>
                                 </span>
                               ) : (
-                                <span className="text-[var(--text-secondary)] text-[10px]">{lastExec.status}</span>
+                                <span className="text-[var(--text-secondary)] text-[11px]">{lastExec.status}</span>
                               )}
                             </div>
                           </div>
@@ -570,14 +569,14 @@ export const TerminalCronView = React.forwardRef<TerminalCronHandle, TerminalCro
                           {/* Card Meta: Cron + Next Run + Duration */}
                           <div className="grid grid-cols-2 gap-2 text-xs">
                             <div className="flex flex-col space-y-0.5">
-                              <span className="text-[10px] text-[var(--text-muted)]">{t('cron.modal.cronLabel', 'Cron 表达式')}</span>
+                              <span className="text-[11px] text-[var(--text-muted)]">{t('cron.modal.cronLabel', 'Cron 表达式')}</span>
                               <span className="font-mono tabular-nums text-[var(--accent-text)] bg-[var(--bg-surface-sub)] px-1.5 py-0.5 rounded-md border border-[var(--border-subtle)] text-[11px] inline-block w-fit">
                                 {job.cron}
                               </span>
                             </div>
 
                             <div className="flex flex-col space-y-0.5">
-                              <span className="text-[10px] text-[var(--text-muted)]">{t('cron.nextRun', '下次运行')}</span>
+                              <span className="text-[11px] text-[var(--text-muted)]">{t('cron.nextRun', '下次运行')}</span>
                               <span className={`font-mono tabular-nums text-[11px] truncate ${isPaused ? 'text-[var(--text-muted)]' : 'text-[var(--text-primary)]'}`}>
                                 {isPaused ? (isZh ? '已挂起' : 'Paused') : formatNextRun(job.nextRunTime)}
                               </span>
@@ -585,7 +584,7 @@ export const TerminalCronView = React.forwardRef<TerminalCronHandle, TerminalCro
 
                             {lastExec?.durationMs !== undefined && (
                               <div className="flex flex-col space-y-0.5 col-span-2">
-                                <span className="text-[10px] text-[var(--text-muted)]">{t('cron.duration', '耗时')}</span>
+                                <span className="text-[11px] text-[var(--text-muted)]">{t('cron.duration', '耗时')}</span>
                                 <span className="font-mono tabular-nums text-[var(--text-secondary)] text-[11px]">
                                   {formatDuration(lastExec.durationMs)}
                                 </span>
@@ -656,7 +655,7 @@ export const TerminalCronView = React.forwardRef<TerminalCronHandle, TerminalCro
                                   <button
                                     type="button"
                                     onClick={() => handleDeleteJob(job.id)}
-                                    className="min-h-[36px] px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium transition-all"
+                                    className="ui-btn-danger min-h-[36px] px-3 py-1.5"
                                   >
                                     {isZh ? '确认删除' : 'Confirm'}
                                   </button>
@@ -734,7 +733,7 @@ export const TerminalCronView = React.forwardRef<TerminalCronHandle, TerminalCro
                                         {job.name}
                                       </span>
                                       {isPaused && (
-                                        <span className="ui-badge-neutral text-[10px] px-1.5 py-0.2">
+                                        <span className="ui-badge-neutral text-[11px] px-1.5 py-0.5">
                                           {t('cron.statusPaused', '已暂停')}
                                         </span>
                                       )}
@@ -874,7 +873,7 @@ export const TerminalCronView = React.forwardRef<TerminalCronHandle, TerminalCro
                                       <button
                                         type="button"
                                         onClick={() => handleDeleteJob(job.id)}
-                                        className="px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-medium transition-all"
+                                        className="ui-btn-danger px-2.5 py-1 text-xs"
                                       >
                                         {isZh ? '确认删除' : 'Confirm'}
                                       </button>
@@ -933,32 +932,7 @@ export const TerminalCronView = React.forwardRef<TerminalCronHandle, TerminalCro
         />
 
         {/* Floating Toast Notifications */}
-        <div className="fixed top-4 right-4 z-50 flex flex-col space-y-2 pointer-events-none">
-          {toasts.map((toast) => (
-            <div
-              key={toast.id}
-              className={`ui-elevated-glass pointer-events-auto flex items-center space-x-2.5 px-4 py-2.5 rounded-xl border shadow-[var(--shadow-popover)] text-xs ${
-                toast.type === 'error'
-                  ? 'border-[var(--status-danger-border)] text-[var(--status-danger-text)]'
-                  : toast.type === 'success'
-                  ? 'border-[var(--status-success-border)] text-[var(--status-success-text)]'
-                  : 'border-[var(--border-default)] text-[var(--text-primary)]'
-              }`}
-            >
-              {toast.type === 'error' && <AlertCircle className="w-4 h-4 shrink-0" />}
-              {toast.type === 'success' && <CheckCircle2 className="w-4 h-4 shrink-0" />}
-              {toast.type === 'info' && <Info className="w-4 h-4 text-[var(--accent-text)] shrink-0" />}
-              <span>{toast.message}</span>
-              <button
-                type="button"
-                onClick={() => removeToast(toast.id)}
-                className="p-1 rounded hover:bg-[var(--bg-control-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-all ml-1"
-              >
-                <X className="w-3 h-3" />
-              </button>
-            </div>
-          ))}
-        </div>
+        <ToastPortal toasts={toasts} onDismiss={removeToast} position="top-right" />
       </div>
     );
   }

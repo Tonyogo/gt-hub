@@ -39,7 +39,8 @@ describe('UnifiedTerminalView SubTab Integration with Tasks & Timezone', () => {
     expect(taskContent).toContain('tabular-nums');
     expect(taskContent).toContain('ui-ambient-stage');
     expect(taskContent).toContain('ui-btn-primary');
-    expect(taskContent).toContain('ui-elevated-glass');
+    expect(taskContent).toContain('ToastPortal');
+    expect(taskContent).toContain('ConfirmDialog');
     expect(taskContent).not.toMatch(/\bindigo-\d+/);
     expect(taskContent).not.toMatch(/\bslate-\d+/);
     expect(taskContent).not.toContain('bg-[var(--bg-elevated)]/95');
