@@ -72,6 +72,7 @@ export const TaskLogModal: React.FC<TaskLogModalProps> = ({
   const [autoScroll, setAutoScroll] = useState<boolean>(true);
   const [isKilling, setIsKilling] = useState<boolean>(false);
   const [isKillConfirmOpen, setIsKillConfirmOpen] = useState<boolean>(false);
+  const [killError, setKillError] = useState<string | null>(null);
   const [showAllSegments, setShowAllSegments] = useState<boolean>(false);
 
   const ansiCacheRef = useRef<{
@@ -83,6 +84,7 @@ export const TaskLogModal: React.FC<TaskLogModalProps> = ({
   useEffect(() => {
     setShowAllSegments(false);
     setIsKillConfirmOpen(false);
+    setKillError(null);
   }, [task?.taskId, isOpen]);
 
   const logSegments = useMemo<AnsiLogSegment[]>(() => {
@@ -326,6 +328,7 @@ export const TaskLogModal: React.FC<TaskLogModalProps> = ({
 
   const handleKill = () => {
     if (currentStatus !== 'running' || isKilling) return;
+    setKillError(null);
     setIsKillConfirmOpen(true);
   };
 
@@ -334,6 +337,7 @@ export const TaskLogModal: React.FC<TaskLogModalProps> = ({
 
     try {
       setIsKilling(true);
+      setKillError(null);
       clearTimer();
 
       if (onKillTask) {
@@ -341,6 +345,8 @@ export const TaskLogModal: React.FC<TaskLogModalProps> = ({
         if (ok !== false) {
           setCurrentStatus('killed');
           setIsKillConfirmOpen(false);
+        } else {
+          setKillError('Failed to kill task');
         }
       } else {
         const res = await apiFetch(
@@ -365,7 +371,9 @@ export const TaskLogModal: React.FC<TaskLogModalProps> = ({
         setIsKillConfirmOpen(false);
       }
     } catch (err: any) {
-      setErrorMessage(err.message || 'Failed to kill task');
+      const msg = err.message || 'Failed to kill task';
+      setKillError(msg);
+      setErrorMessage(msg);
     } finally {
       setIsKilling(false);
     }
@@ -602,9 +610,13 @@ export const TaskLogModal: React.FC<TaskLogModalProps> = ({
 
     <ConfirmDialog
       isOpen={isKillConfirmOpen}
-      onClose={() => setIsKillConfirmOpen(false)}
+      onClose={() => {
+        setIsKillConfirmOpen(false);
+        setKillError(null);
+      }}
       onConfirm={executeKill}
       isLoading={isKilling}
+      errorMessage={killError}
       title={t('tasks.killTask', '终止任务')}
       description={t('tasks.killConfirm', '确定要向该任务发送终止信号吗？')}
       confirmText={t('tasks.killTask', '终止任务')}

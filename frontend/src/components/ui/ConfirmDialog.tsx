@@ -1,7 +1,7 @@
 import React from 'react';
-import { AlertTriangle, Info, Loader2 } from 'lucide-react';
+import { AlertCircle, AlertTriangle, Info, Loader2 } from 'lucide-react';
 import { ModalShell } from './ModalShell';
-import { useTranslation } from '../../i18n/LanguageContext';
+import { useOptionalTranslation } from '../../i18n/LanguageContext';
 
 export interface ConfirmDialogProps {
   isOpen: boolean;
@@ -13,6 +13,7 @@ export interface ConfirmDialogProps {
   cancelText?: string;
   tone?: 'danger' | 'warning' | 'primary';
   isLoading?: boolean;
+  errorMessage?: string | null;
 }
 
 export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
@@ -25,11 +26,12 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   cancelText,
   tone = 'danger',
   isLoading = false,
+  errorMessage,
 }) => {
-  const { t } = useTranslation();
+  const { t } = useOptionalTranslation();
 
-  const resolvedCancelText = cancelText || t('common.cancel', '取消');
-  const resolvedConfirmText = confirmText || t('common.confirm', '确认');
+  const resolvedCancelText = cancelText || t('common.cancel', 'Cancel');
+  const resolvedConfirmText = confirmText || t('common.confirm', 'Confirm');
 
   const iconNode =
     tone === 'primary' ? (
@@ -80,8 +82,17 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
         </div>
       }
     >
-      <div className="text-xs text-[var(--text-secondary)] leading-relaxed">
-        {description}
+      <div className="space-y-3 text-xs text-[var(--text-secondary)] leading-relaxed">
+        <div>{description}</div>
+        {errorMessage && (
+          <div
+            role="alert"
+            className="p-2.5 rounded-lg bg-[var(--status-danger-bg)] border border-[var(--status-danger-border)] text-[var(--status-danger-text)] text-xs flex items-start space-x-2"
+          >
+            <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span className="break-words">{errorMessage}</span>
+          </div>
+        )}
       </div>
     </ModalShell>
   );

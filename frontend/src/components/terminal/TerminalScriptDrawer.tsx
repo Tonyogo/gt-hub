@@ -58,6 +58,7 @@ export const TerminalScriptDrawer: React.FC<TerminalScriptDrawerProps> = ({
   const [statusMessage, setStatusMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
   const [isDeleteConfirmOpen, setIsDeleteConfirmOpen] = useState<boolean>(false);
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const authHeaders = useMemo(() => {
     const headers: Record<string, string> = {};
@@ -90,6 +91,7 @@ export const TerminalScriptDrawer: React.FC<TerminalScriptDrawerProps> = ({
       loadScripts();
     } else {
       setIsDeleteConfirmOpen(false);
+      setDeleteError(null);
     }
   }, [isOpen, loadScripts]);
 
@@ -186,6 +188,7 @@ export const TerminalScriptDrawer: React.FC<TerminalScriptDrawerProps> = ({
 
   const handleDelete = () => {
     if (!selectedScriptName) return;
+    setDeleteError(null);
     setIsDeleteConfirmOpen(true);
   };
 
@@ -193,6 +196,7 @@ export const TerminalScriptDrawer: React.FC<TerminalScriptDrawerProps> = ({
     if (!selectedScriptName) return;
     try {
       setIsDeleting(true);
+      setDeleteError(null);
       const res = await apiFetch(`/api/admin/scripts/${encodeURIComponent(selectedScriptName)}`, {
         method: 'DELETE',
         headers: authHeaders,
@@ -204,10 +208,14 @@ export const TerminalScriptDrawer: React.FC<TerminalScriptDrawerProps> = ({
         setCurrentContent('');
         await loadScripts();
       } else {
-        setStatusMessage({ text: json.error || '删除失败', type: 'error' });
+        const errMsg = json.error || '删除失败';
+        setDeleteError(errMsg);
+        setStatusMessage({ text: errMsg, type: 'error' });
       }
-    } catch {
-      setStatusMessage({ text: '删除失败', type: 'error' });
+    } catch (err: any) {
+      const errMsg = err?.message || '删除失败';
+      setDeleteError(errMsg);
+      setStatusMessage({ text: errMsg, type: 'error' });
     } finally {
       setIsDeleting(false);
     }
@@ -431,9 +439,13 @@ export const TerminalScriptDrawer: React.FC<TerminalScriptDrawerProps> = ({
 
     <ConfirmDialog
       isOpen={isDeleteConfirmOpen}
-      onClose={() => setIsDeleteConfirmOpen(false)}
+      onClose={() => {
+        setIsDeleteConfirmOpen(false);
+        setDeleteError(null);
+      }}
       onConfirm={confirmDelete}
       isLoading={isDeleting}
+      errorMessage={deleteError}
       title={t('files.delete', '删除')}
       description={t('scripts.deleteConfirm', '确定要删除该脚本吗？')}
       confirmText={t('files.delete', '删除')}

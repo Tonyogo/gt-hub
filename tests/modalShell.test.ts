@@ -146,4 +146,143 @@ describe('ModalShell Portal Primitive & Accessibility', () => {
       expect((locale.cron.modal as any).selectScriptPlaceholder).toBeTruthy();
     }
   });
+
+  test('ModalShell keeps nested Escape priority after parent modal re-renders with new onClose callback', () => {
+    jest.isolateModules(() => {
+      type EffectCleanup = () => void;
+      type EffectRecord = { deps: unknown[] | undefined; run: () => void | EffectCleanup; cleanup?: EffectCleanup };
+      const instanceHooks = new Map<string, { refs: any[]; effects: EffectRecord[]; refIdx: number; effIdx: number; id: string }>();
+      let activeInstanceKey = '';
+
+      const getInst = () => {
+        if (!instanceHooks.has(activeInstanceKey)) {
+          instanceHooks.set(activeInstanceKey, { refs: [], effects: [], refIdx: 0, effIdx: 0, id: activeInstanceKey });
+        }
+        return instanceHooks.get(activeInstanceKey)!;
+      };
+
+      jest.doMock('../frontend/node_modules/react', () => {
+        const actual = jest.requireActual('../frontend/node_modules/react');
+        return {
+          ...actual,
+          useId: () => getInst().id,
+          useRef: (init: any) => {
+            const inst = getInst();
+            const idx = inst.refIdx++;
+            if (!(idx in inst.refs)) inst.refs[idx] = { current: init };
+            return inst.refs[idx];
+          },
+          useEffect: (fn: () => void | EffectCleanup, deps?: unknown[]) => {
+            const inst = getInst();
+            const idx = inst.effIdx++;
+            const prev = inst.effects[idx];
+            const changed = !prev || !deps || !prev.deps || deps.some((d, i) => !Object.is(d, prev.deps![i]));
+            if (changed) {
+              if (prev?.cleanup) prev.cleanup();
+              const cleanup = fn();
+              inst.effects[idx] = { deps, run: fn, cleanup: typeof cleanup === 'function' ? cleanup : undefined };
+            }
+          },
+        };
+      });
+
+      jest.doMock('../frontend/node_modules/react-dom', () => ({
+        createPortal: (node: any) => node,
+      }));
+
+      const listeners: Array<(e: any) => void> = [];
+      (global as any).window = {
+        addEventListener: (ev: string, fn: any) => {
+          if (ev === 'keydown') listeners.push(fn);
+        },
+        removeEventListener: (ev: string, fn: any) => {
+          if (ev === 'keydown') {
+            const i = listeners.indexOf(fn);
+            if (i !== -1) listeners.splice(i, 1);
+          }
+        },
+      };
+      (global as any).document = { body: {} };
+
+      try {
+        const { ModalShell } = require('../frontend/src/components/ui/ModalShell');
+        const renderModal = (key: string, props: any) => {
+          activeInstanceKey = key;
+          const inst = getInst();
+          inst.refIdx = 0;
+          inst.effIdx = 0;
+          ModalShell(props);
+        };
+
+        const baseClose1 = jest.fn();
+        const baseClose2 = jest.fn();
+        const nestedClose = jest.fn();
+
+        // 1. Base z-50 modal opens
+        renderModal('base', { isOpen: true, onClose: baseClose1, zIndex: 'base', children: null });
+        // 2. Nested ConfirmDialog z-[60] opens on top
+        renderModal('nested', { isOpen: true, onClose: nestedClose, zIndex: 'nested', children: null });
+        // 3. Parent polls and re-renders base modal with a fresh inline onClose identity
+        renderModal('base', { isOpen: true, onClose: baseClose2, zIndex: 'base', children: null });
+
+        // 4. User presses Escape -> only nested modal should close
+        const fakeEvent = { key: 'Escape', stopPropagation: jest.fn() };
+        for (const fn of [...listeners]) {
+          fn(fakeEvent);
+        }
+
+        expect(nestedClose).toHaveBeenCalledTimes(1);
+        expect(baseClose1).not.toHaveBeenCalled();
+        expect(baseClose2).not.toHaveBeenCalled();
+      } finally {
+        delete (global as any).window;
+        delete (global as any).document;
+        jest.dontMock('../frontend/node_modules/react');
+        jest.dontMock('../frontend/node_modules/react-dom');
+      }
+    });
+  });
+
+  test('ConfirmDialog renders safely without LanguageProvider and displays errorMessage visibly', () => {
+    jest.isolateModules(() => {
+      jest.doMock('../frontend/node_modules/react-dom', () => ({
+        ...jest.requireActual('../frontend/node_modules/react-dom'),
+        createPortal: (node: any) => node,
+      }));
+      (global as any).document = { body: {} };
+      try {
+        const React = require('../frontend/node_modules/react');
+        const { renderToStaticMarkup } = require('../frontend/node_modules/react-dom/server');
+        const { ConfirmDialog } = require('../frontend/src/components/ui/ConfirmDialog');
+
+        const html = renderToStaticMarkup(
+          React.createElement(ConfirmDialog, {
+            isOpen: true,
+            onClose: () => {},
+            onConfirm: () => {},
+            title: 'Delete Script',
+            description: 'Are you sure?',
+            errorMessage: 'Delete failed: 500',
+          })
+        );
+        expect(html).toContain('Delete Script');
+        expect(html).toContain('Cancel');
+        expect(html).toContain('Confirm');
+        expect(html).toContain('role="alert"');
+        expect(html).toContain('Delete failed: 500');
+      } finally {
+        delete (global as any).document;
+        jest.dontMock('../frontend/node_modules/react-dom');
+      }
+    });
+
+    for (const relPath of [
+      '../frontend/src/components/terminal/TerminalHostSelector.tsx',
+      '../frontend/src/components/terminal/TerminalScriptDrawer.tsx',
+      '../frontend/src/components/terminal/components/TaskLogModal.tsx',
+    ]) {
+      const content = fs.readFileSync(path.resolve(__dirname, relPath), 'utf-8');
+      expect(content).toContain('errorMessage={');
+    }
+  });
 });

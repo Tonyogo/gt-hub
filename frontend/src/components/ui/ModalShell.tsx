@@ -102,6 +102,10 @@ export const ModalShell: React.FC<ModalShellProps> = ({
   if (!modalIdRef.current) {
     modalIdRef.current = Symbol('ModalShell');
   }
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const disableCloseRef = useRef(disableClose);
+  disableCloseRef.current = disableClose;
 
   useEffect(() => {
     if (!isOpen || typeof window === 'undefined') return;
@@ -110,9 +114,9 @@ export const ModalShell: React.FC<ModalShellProps> = ({
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!isTopMostModal(openModalStack, modalId)) return;
-      if (shouldCloseOnModalKeyDown(e.key, disableClose)) {
+      if (shouldCloseOnModalKeyDown(e.key, disableCloseRef.current)) {
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -123,7 +127,7 @@ export const ModalShell: React.FC<ModalShellProps> = ({
         openModalStack.splice(idx, 1);
       }
     };
-  }, [isOpen, onClose, disableClose]);
+  }, [isOpen]);
 
   if (!isOpen || typeof document === 'undefined') {
     return null;

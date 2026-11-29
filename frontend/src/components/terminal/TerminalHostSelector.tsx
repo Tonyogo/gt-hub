@@ -108,6 +108,7 @@ export function TerminalHostSelector({
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isClearingOffline, setIsClearingOffline] = useState<boolean>(false);
   const [isClearOfflineConfirmOpen, setIsClearOfflineConfirmOpen] = useState<boolean>(false);
+  const [clearOfflineError, setClearOfflineError] = useState<string | null>(null);
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -182,23 +183,28 @@ export function TerminalHostSelector({
   const handleClearOfflineHosts = (e: React.MouseEvent) => {
     e.stopPropagation();
     setIsOpen(false);
+    setClearOfflineError(null);
     setIsClearOfflineConfirmOpen(true);
   };
 
   const confirmClearOfflineHosts = async () => {
     try {
       setIsClearingOffline(true);
+      setClearOfflineError(null);
       const effectiveKey = adminKey || getStoredAdminKey();
       const res = await apiFetch('/api/terminal/hosts/offline', {
         method: 'DELETE',
         headers: effectiveKey ? { 'x-admin-key': effectiveKey } : {},
       });
-      if (res.ok) {
-        await fetchHosts();
-        setIsClearOfflineConfirmOpen(false);
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setClearOfflineError(data?.error || `HTTP ${res.status}`);
+        return;
       }
-    } catch {
-      // Ignore error
+      await fetchHosts();
+      setIsClearOfflineConfirmOpen(false);
+    } catch (err: any) {
+      setClearOfflineError(err?.message || 'Failed to clear offline hosts');
     } finally {
       setIsClearingOffline(false);
     }
@@ -757,9 +763,13 @@ export function TerminalHostSelector({
 
       <ConfirmDialog
         isOpen={isClearOfflineConfirmOpen}
-        onClose={() => setIsClearOfflineConfirmOpen(false)}
+        onClose={() => {
+          setIsClearOfflineConfirmOpen(false);
+          setClearOfflineError(null);
+        }}
         onConfirm={confirmClearOfflineHosts}
         isLoading={isClearingOffline}
+        errorMessage={clearOfflineError}
         title={t('webTerminal.hostSelector.clearOffline', '清理离线')}
         description={t('webTerminal.hostSelector.clearOfflineConfirm', '确定清除所有离线节点吗？')}
         confirmText={t('webTerminal.hostSelector.clearOffline', '清理离线')}

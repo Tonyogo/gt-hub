@@ -66,3 +66,15 @@ export const useTranslation = (): LanguageContextType => {
   }
   return context;
 };
+
+const fallbackTranslationContext: LanguageContextType = {
+  lang: 'en',
+  setLang: () => {},
+  language: 'en',
+  setLanguage: () => {},
+  t: (path, fallbackOrParams) => (typeof fallbackOrParams === 'string' ? fallbackOrParams : path),
+};
+
+export const useOptionalTranslation = (): LanguageContextType => {
+  return useContext(LanguageContext) ?? fallbackTranslationContext;
+};

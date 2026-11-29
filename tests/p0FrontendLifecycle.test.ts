@@ -125,8 +125,14 @@ describe('P0 Frontend Lifecycle & Memory Leak Fixes', () => {
     });
 
     it('delegates kill action exclusively to onKillTask without secondary apiFetch', () => {
-      // In TaskLogModal.tsx handleKill, if onKillTask is provided, it must not call apiFetch(.../kill)
-      const killFunctionMatch = taskLogModalContent.match(/const handleKill\s*=\s*async\s*\(\)\s*=>\s*\{([\s\S]*?)\n\s*\};/);
+      // handleKill opens ConfirmDialog without calling apiFetch directly
+      const handleKillMatch = taskLogModalContent.match(/const handleKill\s*=\s*\(\)\s*=>\s*\{([\s\S]*?)\n\s*\};/);
+      expect(handleKillMatch).toBeTruthy();
+      expect(handleKillMatch![1]).toContain('setIsKillConfirmOpen(true)');
+      expect(handleKillMatch![1]).not.toContain('apiFetch');
+
+      // In TaskLogModal.tsx executeKill, if onKillTask is provided, it must not call apiFetch(.../kill)
+      const killFunctionMatch = taskLogModalContent.match(/const executeKill\s*=\s*async\s*\(\)\s*=>\s*\{([\s\S]*?)\n\s*\};/);
       expect(killFunctionMatch).toBeTruthy();
       const killBody = killFunctionMatch![1];
 

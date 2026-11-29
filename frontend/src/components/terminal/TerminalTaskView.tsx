@@ -156,6 +156,8 @@ export const TerminalTaskView = React.forwardRef<TerminalTaskHandle, TerminalTas
       setIsCreating(false);
       setSelectedTaskForLogs(null);
       setIsLogModalOpen(false);
+      setKillConfirmTaskId(null);
+      setIsKillingTask(false);
     }, [activeHostId]);
 
     // Fetch when active or activeHostId change while active
