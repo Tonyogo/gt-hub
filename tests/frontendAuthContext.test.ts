@@ -303,6 +303,38 @@ describe('SSO Helpers in AuthContext', () => {
     };
     expect(requestParentAuth(throwingWin)).toBe(false);
   });
+
+  it('requestParentAuth targets related-site document.referrer origin when embedded cross-subdomain without explicit allowedOrigins', () => {
+    const sent: Array<{ msg: unknown; origin: string }> = [];
+    const mockParent = {
+      postMessage: (msg: unknown, origin: string) => {
+        sent.push({ msg, origin });
+      },
+    };
+
+    const crossSubdomainWin: MinimalHistoryWindowLike & { document?: { referrer?: string } } = {
+      parent: mockParent,
+      location: { origin: 'https://gt.yatao.cc.cd' },
+      document: { referrer: 'https://app.yatao.cc.cd/discover' },
+    };
+
+    expect(requestParentAuth(crossSubdomainWin)).toBe(true);
+    expect(sent).toEqual([
+      { msg: { type: 'app-hub:auth-request' }, origin: 'https://app.yatao.cc.cd' },
+    ]);
+
+    // Unrelated referrer must NOT be targeted
+    sent.length = 0;
+    const unrelatedReferrerWin: MinimalHistoryWindowLike & { document?: { referrer?: string } } = {
+      parent: mockParent,
+      location: { origin: 'https://gt.yatao.cc.cd' },
+      document: { referrer: 'https://evil.com/phish' },
+    };
+    expect(requestParentAuth(unrelatedReferrerWin)).toBe(true);
+    expect(sent).toEqual([
+      { msg: { type: 'app-hub:auth-request' }, origin: 'https://gt.yatao.cc.cd' },
+    ]);
+  });
 });
 
 describe('Cross-Subdomain Trust & Effective Base Domain Helpers', () => {
@@ -527,6 +559,536 @@ describe('Frontend apiClient storage helpers', () => {
     clearStoredAdminKey(true);
     expect(localStorage.getItem('adminKey')).toBeNull();
     expect(localStorage.getItem(ADMIN_LOGGED_OUT_STORAGE_KEY)).toBe('true');
+  });
+});
+
+describe('AuthProvider Session Stability & Embedded SSO Lifecycle', () => {
+  const flushAsync = async (rounds = 8) => {
+    for (let i = 0; i < rounds; i++) {
+      await Promise.resolve();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let i = 0; i < rounds; i++) {
+      await Promise.resolve();
+    }
+  };
+
+  function setupAuthHarness(options: {
+    initialHash?: string;
+    initialStorage?: Record<string, string>;
+    storageOverride?: any;
+    parentOrigin?: string;
+    selfOrigin?: string;
+    onParentMessage?: (msg: unknown, targetOrigin: string) => void;
+    fetchMock: jest.Mock;
+  }) {
+    let contextValue: any = null;
+    let renderCount = 0;
+    let isMounted = true;
+    const stateSlots: any[] = [];
+    const refSlots: Array<{ current: any }> = [];
+    const callbackSlots: Array<{ fn: any; deps: unknown[] | undefined }> = [];
+    const effectSlots: Array<{
+      deps: unknown[] | undefined;
+      cleanup?: () => void;
+    }> = [];
+    let stateIdx = 0;
+    let refIdx = 0;
+    let cbIdx = 0;
+    let effIdx = 0;
+    let pendingRerender = false;
+    let flushingRender = false;
+    const messageListeners: Array<(event: any) => void> = [];
+    const windowListeners = new Map<string, Set<(event: any) => void>>();
+    const storage = options.storageOverride || new MockLocalStorage();
+    if (!options.storageOverride && options.initialStorage) {
+      for (const [k, v] of Object.entries(options.initialStorage)) {
+        storage.setItem(k, v);
+      }
+    }
+
+    const parentPostMessage = jest.fn((msg: unknown, targetOrigin: string) => {
+      options.onParentMessage?.(msg, targetOrigin);
+    });
+    const mockParent = { postMessage: parentPostMessage };
+
+    const mockWindow: any = {
+      location: {
+        pathname: '/',
+        search: '',
+        hash: options.initialHash || '',
+        origin: options.selfOrigin || 'https://gt.example.com',
+      },
+      history: {
+        replaceState: (_d: unknown, _u: string, url?: string) => {
+          if (typeof url === 'string') {
+            const hashIdx = url.indexOf('#');
+            mockWindow.location.hash = hashIdx >= 0 ? url.slice(hashIdx) : '';
+          }
+        },
+      },
+      parent: mockParent,
+      localStorage: storage,
+      document: {
+        referrer: options.parentOrigin ? `${options.parentOrigin}/` : '',
+        visibilityState: 'visible',
+        addEventListener: jest.fn(),
+        removeEventListener: jest.fn(),
+      },
+      addEventListener: (type: string, fn: (event: any) => void) => {
+        if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+        windowListeners.get(type)!.add(fn);
+        if (type === 'message') messageListeners.push(fn);
+      },
+      removeEventListener: (type: string, fn: (event: any) => void) => {
+        windowListeners.get(type)?.delete(fn);
+        if (type === 'message') {
+          const idx = messageListeners.indexOf(fn);
+          if (idx >= 0) messageListeners.splice(idx, 1);
+        }
+      },
+    };
+
+    const originalFetch = global.fetch;
+    const originalWindow = (global as any).window;
+    const originalLocalStorage = (global as any).localStorage;
+    const originalDocument = (global as any).document;
+    const originalSessionStorage = (global as any).sessionStorage;
+    const sessionStorageMock = new MockLocalStorage();
+
+    (global as any).window = mockWindow;
+    (global as any).localStorage = storage;
+    (global as any).sessionStorage = sessionStorageMock;
+    (global as any).document = mockWindow.document;
+    global.fetch = options.fetchMock;
+
+    let AuthProviderComp: any;
+
+    const scheduleRender = () => {
+      if (!isMounted) return;
+      if (flushingRender) {
+        pendingRerender = true;
+        return;
+      }
+      runRenderLoop();
+    };
+
+    const runRenderLoop = () => {
+      let guard = 0;
+      do {
+        pendingRerender = false;
+        if (!isMounted) break;
+        if (++guard > 25) {
+          break;
+        }
+        flushingRender = true;
+        try {
+          renderCount += 1;
+          stateIdx = 0;
+          refIdx = 0;
+          cbIdx = 0;
+          effIdx = 0;
+          const pendingEffects: Array<() => void> = [];
+          (global as any).__authPendingEffects = pendingEffects;
+          const element = AuthProviderComp({ children: null });
+          contextValue = element?.props?.value;
+          for (const eff of pendingEffects) {
+            eff();
+          }
+        } finally {
+          flushingRender = false;
+        }
+      } while (pendingRerender);
+    };
+
+    jest.isolateModules(() => {
+      jest.doMock('../frontend/node_modules/react', () => {
+        const actual = jest.requireActual('../frontend/node_modules/react');
+        const mocked: any = {
+          ...actual,
+          useState: (initial: any) => {
+            const idx = stateIdx++;
+            if (!(idx in stateSlots)) {
+              stateSlots[idx] = typeof initial === 'function' ? initial() : initial;
+            }
+            const setState = (updater: any) => {
+              const prev = stateSlots[idx];
+              const next = typeof updater === 'function' ? updater(prev) : updater;
+              if (!Object.is(prev, next)) {
+                stateSlots[idx] = next;
+                scheduleRender();
+              }
+            };
+            return [stateSlots[idx], setState];
+          },
+          useRef: (initial: any) => {
+            const idx = refIdx++;
+            if (!(idx in refSlots)) {
+              refSlots[idx] = { current: initial };
+            }
+            return refSlots[idx];
+          },
+          useCallback: (fn: any, deps?: unknown[]) => {
+            const idx = cbIdx++;
+            const prev = callbackSlots[idx];
+            const changed =
+              !prev ||
+              !deps ||
+              !prev.deps ||
+              deps.length !== prev.deps.length ||
+              deps.some((d, i) => !Object.is(d, prev.deps![i]));
+            if (changed) {
+              callbackSlots[idx] = { fn, deps };
+            }
+            return callbackSlots[idx].fn;
+          },
+          useEffect: (fn: () => void | (() => void), deps?: unknown[]) => {
+            const idx = effIdx++;
+            const prev = effectSlots[idx];
+            const changed =
+              !prev ||
+              !deps ||
+              !prev.deps ||
+              deps.length !== prev.deps.length ||
+              deps.some((d, i) => !Object.is(d, prev.deps![i]));
+            if (changed) {
+              ((global as any).__authPendingEffects as Array<() => void>).push(() => {
+                if (prev?.cleanup) prev.cleanup();
+                const cleanup = fn();
+                effectSlots[idx] = {
+                  deps,
+                  cleanup: typeof cleanup === 'function' ? cleanup : undefined,
+                };
+              });
+            }
+          },
+        };
+        mocked.default = mocked;
+        return { __esModule: true, ...mocked, default: mocked };
+      });
+
+      const mod = require('../frontend/src/auth/AuthContext');
+      AuthProviderComp = mod.AuthProvider;
+      runRenderLoop();
+    });
+
+    return {
+      getContext: () => contextValue,
+      getRenderCount: () => renderCount,
+      parentPostMessage,
+      mockParent,
+      storage,
+      dispatchMessage: (data: unknown, origin = options.parentOrigin || 'https://app.example.com', source: unknown = mockParent) => {
+        for (const fn of [...messageListeners]) {
+          fn({ data, origin, source });
+        }
+      },
+      dispatchWindowEvent: (type: string) => {
+        for (const fn of [...(windowListeners.get(type) || [])]) {
+          fn({ type });
+        }
+      },
+      cleanup: () => {
+        isMounted = false;
+        for (const slot of effectSlots) {
+          slot?.cleanup?.();
+        }
+        delete (global as any).__authPendingEffects;
+        global.fetch = originalFetch;
+        if (originalWindow === undefined) delete (global as any).window;
+        else (global as any).window = originalWindow;
+        if (originalLocalStorage === undefined) delete (global as any).localStorage;
+        else (global as any).localStorage = originalLocalStorage;
+        if (originalDocument === undefined) delete (global as any).document;
+        else (global as any).document = originalDocument;
+        if (originalSessionStorage === undefined) delete (global as any).sessionStorage;
+        else (global as any).sessionStorage = originalSessionStorage;
+        jest.dontMock('../frontend/node_modules/react');
+      },
+    };
+  }
+
+  it('does not loop /api/auth/status or app-hub:auth-request when allowedParentOrigins is returned', async () => {
+    const fetchMock = jest.fn().mockImplementation(async () => {
+      return new Response(
+        JSON.stringify({
+          authRequired: true,
+          authenticated: true,
+          allowedParentOrigins: ['https://app.example.com'],
+        }),
+        { status: 200 }
+      );
+    });
+
+    let harness: ReturnType<typeof setupAuthHarness> | null = null;
+    try {
+      harness = setupAuthHarness({
+        initialHash: '#admin_key=valid-secret',
+        selfOrigin: 'https://gt.example.com',
+        parentOrigin: 'https://app.example.com',
+        onParentMessage: (msg, targetOrigin) => {
+          if ((msg as any)?.type === 'app-hub:auth-request') {
+            harness?.dispatchMessage(
+              { type: 'app-hub:auth-init', adminKey: 'valid-secret' },
+              targetOrigin
+            );
+          }
+        },
+        fetchMock,
+      });
+
+      await flushAsync(20);
+
+      expect(harness.getContext().status).toBe('authenticated');
+      expect(harness.getContext().adminKey).toBe('valid-secret');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(harness.parentPostMessage).not.toHaveBeenCalled();
+    } finally {
+      harness?.cleanup();
+    }
+  });
+
+  it('ignores repeated app-hub:auth-init messages with identical key (e.g. theme toggles)', async () => {
+    const fetchMock = jest.fn().mockImplementation(async () => {
+      return new Response(
+        JSON.stringify({
+          authRequired: true,
+          authenticated: true,
+          allowedParentOrigins: ['https://app.example.com'],
+        }),
+        { status: 200 }
+      );
+    });
+
+    const harness = setupAuthHarness({
+      initialHash: '#admin_key=valid-secret',
+      selfOrigin: 'https://gt.example.com',
+      parentOrigin: 'https://app.example.com',
+      fetchMock,
+    });
+
+    try {
+      await flushAsync(10);
+      expect(harness.getContext().status).toBe('authenticated');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      harness.dispatchMessage({ type: 'app-hub:auth-init', adminKey: 'valid-secret', theme: 'light' });
+      harness.dispatchMessage({ type: 'app-hub:auth-init', adminKey: 'valid-secret', theme: 'dark' });
+      await flushAsync(10);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(harness.getContext().status).toBe('authenticated');
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it('preserves active authenticated session when parent pushes an invalid mismatched SSO key or checkAuth hits transient 502/network error', async () => {
+    let mode: 'ok' | 'bad-sso' | '502' | 'network-error' = 'ok';
+    const fetchMock = jest.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const headers = (init?.headers || {}) as Record<string, string>;
+      const sentKey = headers['x-admin-key'];
+      if (mode === '502') {
+        return new Response('Bad Gateway', { status: 502 });
+      }
+      if (mode === 'network-error') {
+        throw new TypeError('Failed to fetch');
+      }
+      const authenticated = sentKey === 'gt-valid-key';
+      return new Response(
+        JSON.stringify({
+          authRequired: true,
+          authenticated,
+          allowedParentOrigins: ['https://app.example.com'],
+        }),
+        { status: 200 }
+      );
+    });
+
+    const harness = setupAuthHarness({
+      initialStorage: { adminKey: 'gt-valid-key' },
+      selfOrigin: 'https://gt.example.com',
+      parentOrigin: 'https://app.example.com',
+      fetchMock,
+    });
+
+    try {
+      await flushAsync(10);
+      expect(harness.getContext().status).toBe('authenticated');
+      expect(harness.getContext().adminKey).toBe('gt-valid-key');
+
+      // 1. Parent pushes a mismatched key (e.g., app-hub's own key differs from gt-hub)
+      mode = 'bad-sso';
+      harness.dispatchMessage({ type: 'app-hub:auth-init', adminKey: 'wrong-parent-key' });
+      await flushAsync(10);
+      expect(harness.getContext().status).toBe('authenticated');
+      expect(harness.getContext().adminKey).toBe('gt-valid-key');
+      expect(harness.storage.getItem('adminKey')).toBe('gt-valid-key');
+
+      // 2. Transient 502 during checkAuth must NOT invalidate active session
+      mode = '502';
+      await harness.getContext().checkAuth();
+      await flushAsync(10);
+      expect(harness.getContext().status).toBe('authenticated');
+
+      // 3. Transient network error during checkAuth must NOT invalidate active session
+      mode = 'network-error';
+      await harness.getContext().checkAuth();
+      await flushAsync(10);
+      expect(harness.getContext().status).toBe('authenticated');
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it('requests parent auth once when unauthenticated and does not ping-pong if parent returns invalid SSO key', async () => {
+    const fetchMock = jest.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const headers = (init?.headers || {}) as Record<string, string>;
+      const sentKey = headers['x-admin-key'];
+      return new Response(
+        JSON.stringify({
+          authRequired: true,
+          authenticated: sentKey === 'good-sso-key',
+          allowedParentOrigins: ['https://portal.other.com'],
+        }),
+        { status: 200 }
+      );
+    });
+
+    let harness: ReturnType<typeof setupAuthHarness> | null = null;
+    try {
+      let replyCount = 0;
+      harness = setupAuthHarness({
+        initialStorage: { adminKey: 'stale-key' },
+        selfOrigin: 'https://gt.example.com',
+        parentOrigin: 'https://portal.other.com',
+        onParentMessage: (msg, targetOrigin) => {
+          if ((msg as any)?.type === 'app-hub:auth-request' && targetOrigin === 'https://portal.other.com') {
+            replyCount += 1;
+            if (replyCount <= 5) {
+              harness?.dispatchMessage(
+                { type: 'app-hub:auth-init', adminKey: 'bad-sso-key' },
+                'https://portal.other.com'
+              );
+            }
+          }
+        },
+        fetchMock,
+      });
+
+      await flushAsync(20);
+
+      // Should ask portal.other.com exactly once and stop without ping-ponging
+      const runtimeRequests = harness.parentPostMessage.mock.calls.filter(
+        ([, origin]) => origin === 'https://portal.other.com'
+      );
+      expect(runtimeRequests).toHaveLength(1);
+      expect(harness.getContext().status).toBe('unauthenticated');
+
+      // When parent later pushes a valid key, it completes SSO cleanly
+      harness.dispatchMessage(
+        { type: 'app-hub:auth-init', adminKey: 'good-sso-key' },
+        'https://portal.other.com'
+      );
+      await flushAsync(15);
+
+      expect(harness.getContext().status).toBe('authenticated');
+      expect(harness.getContext().adminKey).toBe('good-sso-key');
+      expect(harness.getContext().isSsoAuthenticated).toBe(true);
+    } finally {
+      harness?.cleanup();
+    }
+  });
+
+  it('recovers from initial transient 502 failure on online event, but stays logged out after explicit logout', async () => {
+    let return502 = true;
+    const fetchMock = jest.fn().mockImplementation(async () => {
+      if (return502) {
+        return new Response('Bad Gateway', { status: 502 });
+      }
+      return new Response(
+        JSON.stringify({ authRequired: true, authenticated: true, allowedParentOrigins: [] }),
+        { status: 200 }
+      );
+    });
+
+    const harness = setupAuthHarness({
+      initialStorage: { adminKey: 'gt-valid-key' },
+      fetchMock,
+    });
+
+    try {
+      await flushAsync(10);
+      expect(harness.getContext().status).toBe('unauthenticated');
+
+      return502 = false;
+      harness.dispatchWindowEvent('online');
+      await flushAsync(10);
+      expect(harness.getContext().status).toBe('authenticated');
+
+      // Explicit logout must not auto-recover on online
+      harness.getContext().logout();
+      expect(harness.getContext().status).toBe('unauthenticated');
+      harness.dispatchWindowEvent('online');
+      await flushAsync(10);
+      expect(harness.getContext().status).toBe('unauthenticated');
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it('still completes parent SSO handshake when localStorage throws SecurityError in sandboxed iframe', async () => {
+    const throwingStorage = {
+      getItem: () => {
+        throw new Error('SecurityError');
+      },
+      setItem: () => {
+        throw new Error('SecurityError');
+      },
+      removeItem: () => {
+        throw new Error('SecurityError');
+      },
+    };
+
+    const fetchMock = jest.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const headers = (init?.headers || {}) as Record<string, string>;
+      return new Response(
+        JSON.stringify({
+          authRequired: true,
+          authenticated: headers['x-admin-key'] === 'sandbox-sso-key',
+          allowedParentOrigins: ['https://app.example.com'],
+        }),
+        { status: 200 }
+      );
+    });
+
+    let harness: ReturnType<typeof setupAuthHarness> | null = null;
+    try {
+      harness = setupAuthHarness({
+        storageOverride: throwingStorage,
+        selfOrigin: 'https://gt.example.com',
+        parentOrigin: 'https://app.example.com',
+        onParentMessage: (msg, targetOrigin) => {
+          if ((msg as any)?.type === 'app-hub:auth-request') {
+            Promise.resolve().then(() => {
+              harness?.dispatchMessage(
+                { type: 'app-hub:auth-init', adminKey: 'sandbox-sso-key' },
+                targetOrigin
+              );
+            });
+          }
+        },
+        fetchMock,
+      });
+
+      await flushAsync(20);
+
+      expect(harness.getContext().status).toBe('authenticated');
+      expect(harness.getContext().adminKey).toBe('sandbox-sso-key');
+      expect(harness.getContext().isSsoAuthenticated).toBe(true);
+    } finally {
+      harness?.cleanup();
+    }
   });
 });
 

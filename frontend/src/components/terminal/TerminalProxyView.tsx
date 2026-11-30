@@ -610,7 +610,7 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
           fetchOptions.body = requestBody;
         }
 
-        const res = await apiFetch(`/api/proxy/${encodeURIComponent(activeHostId)}/request`, fetchOptions);
+        const res = await fetch(`/api/proxy/${encodeURIComponent(activeHostId)}/request`, fetchOptions);
         const latency = Date.now() - startTime;
         const resHeaders: Record<string, string> = {};
         res.headers.forEach((v, k) => {

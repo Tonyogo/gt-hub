@@ -37,6 +37,9 @@ export interface MinimalHistoryWindowLike {
   parent?: {
     postMessage?: (message: unknown, targetOrigin: string) => void;
   } | null;
+  document?: {
+    referrer?: string;
+  };
 }
 
 export interface StorageLike {
@@ -305,7 +308,24 @@ export function requestParentAuth(
         return true;
       }
       if (w.location?.origin && w.location.origin !== 'null') {
-        w.parent.postMessage({ type: 'app-hub:auth-request' }, w.location.origin);
+        let targetOrigin = w.location.origin;
+        const referrer = w.document?.referrer;
+        if (typeof referrer === 'string' && referrer) {
+          try {
+            const refOrigin = new URL(referrer).origin;
+            if (
+              refOrigin &&
+              refOrigin !== 'null' &&
+              refOrigin !== w.location.origin &&
+              isRelatedSiteOrigin(w.location.origin, refOrigin)
+            ) {
+              targetOrigin = refOrigin;
+            }
+          } catch {
+            // Ignore invalid referrer URL
+          }
+        }
+        w.parent.postMessage({ type: 'app-hub:auth-request' }, targetOrigin);
         return true;
       }
       w.parent.postMessage({ type: 'app-hub:auth-request' }, '*');
@@ -319,8 +339,20 @@ export function requestParentAuth(
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
+function isLoggedOutFlagSet(): boolean {
+  try {
+    return (
+      typeof localStorage !== 'undefined' &&
+      localStorage.getItem(ADMIN_LOGGED_OUT_STORAGE_KEY) === 'true'
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [status, setStatus] = useState<AuthStatus>('checking');
+  const statusRef = React.useRef<AuthStatus>('checking');
   const [authRequired, setAuthRequired] = useState<boolean>(true);
   const initialHashSsoRef = React.useRef<boolean>(false);
   const [adminKey, setAdminKey] = useState<string>(() => {
@@ -331,56 +363,84 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     return getStoredAdminKey();
   });
+  const adminKeyRef = React.useRef<string>(adminKey);
   const [isSsoAuthenticated, setIsSsoAuthenticated] = useState<boolean>(() => initialHashSsoRef.current);
+  const isSsoAuthenticatedRef = React.useRef<boolean>(initialHashSsoRef.current);
   const [error, setError] = useState<string | null>(null);
-  const [runtimeAllowedOrigins, setRuntimeAllowedOrigins] = useState<string[]>([]);
   const allowedOriginsRef = React.useRef<string[]>([]);
+  const authEpochRef = React.useRef<number>(0);
+  const inFlightKeyRef = React.useRef<string | null>(null);
+  const inFlightSsoKeyRef = React.useRef<string | null>(null);
+  const pendingSsoMatchKeyRef = React.useRef<string | null>(null);
+  const hasRequestedParentAuthRef = React.useRef<boolean>(false);
+  const lastTransientFailureRef = React.useRef<boolean>(false);
 
   const checkAuth = useCallback(async () => {
+    const epoch = ++authEpochRef.current;
+    let storedKey = '';
     try {
       const hashKey = consumeHashAdminKey();
       if (hashKey) {
+        isSsoAuthenticatedRef.current = true;
         setIsSsoAuthenticated(true);
       }
-      const storedKey = getStoredAdminKey();
+      storedKey = hashKey || getStoredAdminKey() || adminKeyRef.current;
+      inFlightKeyRef.current = storedKey;
       const headers: HeadersInit = storedKey ? { 'x-admin-key': storedKey } : {};
       const res = await fetch('/api/auth/status', { headers });
+      if (epoch !== authEpochRef.current) {
+        return;
+      }
 
       if (res.ok) {
         const data = await res.json();
+        if (epoch !== authEpochRef.current) {
+          return;
+        }
         setAuthRequired(Boolean(data.authRequired));
 
         if (Array.isArray(data.allowedParentOrigins)) {
-          setRuntimeAllowedOrigins(data.allowedParentOrigins);
           allowedOriginsRef.current = data.allowedParentOrigins;
-          if (typeof window !== 'undefined') {
-            requestParentAuth(window, data.allowedParentOrigins);
-          }
         }
 
         if (!data.authRequired || data.authenticated) {
+          lastTransientFailureRef.current = false;
           if (storedKey) {
             setStoredAdminKey(storedKey);
           }
+          adminKeyRef.current = storedKey;
           setAdminKey(storedKey);
+          if (pendingSsoMatchKeyRef.current && pendingSsoMatchKeyRef.current === storedKey) {
+            isSsoAuthenticatedRef.current = true;
+            setIsSsoAuthenticated(true);
+          }
+          pendingSsoMatchKeyRef.current = null;
+          statusRef.current = 'authenticated';
           setStatus('authenticated');
         } else {
           // If candidate failed, and storedKey !== DEFAULT_ADMIN_KEY and not explicitly logged out,
           // try fallback to DEFAULT_ADMIN_KEY ('gt-hub')
-          const isExplicitlyLoggedOut =
-            typeof localStorage !== 'undefined' &&
-            localStorage.getItem(ADMIN_LOGGED_OUT_STORAGE_KEY) === 'true';
+          const isExplicitlyLoggedOut = isLoggedOutFlagSet();
 
           if (storedKey !== DEFAULT_ADMIN_KEY && !isExplicitlyLoggedOut) {
             try {
               const fallbackRes = await fetch('/api/auth/status', {
                 headers: { 'x-admin-key': DEFAULT_ADMIN_KEY },
               });
+              if (epoch !== authEpochRef.current) {
+                return;
+              }
               if (fallbackRes.ok) {
                 const fallbackData = await fallbackRes.json();
+                if (epoch !== authEpochRef.current) {
+                  return;
+                }
                 if (!fallbackData.authRequired || fallbackData.authenticated) {
+                  lastTransientFailureRef.current = false;
                   setStoredAdminKey(DEFAULT_ADMIN_KEY);
+                  adminKeyRef.current = DEFAULT_ADMIN_KEY;
                   setAdminKey(DEFAULT_ADMIN_KEY);
+                  statusRef.current = 'authenticated';
                   setStatus('authenticated');
                   return;
                 }
@@ -389,50 +449,145 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               // Fallback failed
             }
           }
+
+          lastTransientFailureRef.current = false;
+          statusRef.current = 'unauthenticated';
           setStatus('unauthenticated');
+
+          if (!hasRequestedParentAuthRef.current) {
+            hasRequestedParentAuthRef.current = true;
+            if (allowedOriginsRef.current.length > 0 && typeof window !== 'undefined') {
+              requestParentAuth(window, allowedOriginsRef.current);
+            } else {
+              requestParentAuth();
+            }
+          }
         }
-      } else {
+      } else if (statusRef.current !== 'authenticated') {
+        lastTransientFailureRef.current = true;
+        statusRef.current = 'unauthenticated';
         setStatus('unauthenticated');
       }
     } catch {
-      setStatus('unauthenticated');
+      if (epoch !== authEpochRef.current) {
+        return;
+      }
+      if (statusRef.current !== 'authenticated') {
+        lastTransientFailureRef.current = true;
+        statusRef.current = 'unauthenticated';
+        setStatus('unauthenticated');
+      }
+    } finally {
+      if (epoch === authEpochRef.current && inFlightKeyRef.current === storedKey) {
+        inFlightKeyRef.current = null;
+      }
+    }
+  }, []);
+
+  const verifySsoKey = useCallback(async (ssoKey: string) => {
+    if (statusRef.current === 'authenticated' && adminKeyRef.current === ssoKey) {
+      if (!isSsoAuthenticatedRef.current) {
+        isSsoAuthenticatedRef.current = true;
+        setIsSsoAuthenticated(true);
+      }
+      return;
+    }
+
+    if (inFlightKeyRef.current === ssoKey || inFlightSsoKeyRef.current === ssoKey) {
+      if (inFlightKeyRef.current === ssoKey) {
+        pendingSsoMatchKeyRef.current = ssoKey;
+      }
+      return;
+    }
+
+    const baseEpoch = authEpochRef.current;
+    inFlightSsoKeyRef.current = ssoKey;
+    try {
+      const res = await fetch('/api/auth/status', {
+        headers: { 'x-admin-key': ssoKey },
+      });
+      if (baseEpoch !== authEpochRef.current || !res.ok) {
+        return;
+      }
+      const data = await res.json();
+      if (baseEpoch !== authEpochRef.current) {
+        return;
+      }
+      if (Array.isArray(data.allowedParentOrigins)) {
+        allowedOriginsRef.current = data.allowedParentOrigins;
+      }
+      if (!data.authRequired || data.authenticated) {
+        lastTransientFailureRef.current = false;
+        authEpochRef.current += 1;
+        setAuthRequired(Boolean(data.authRequired));
+        setStoredAdminKey(ssoKey);
+        adminKeyRef.current = ssoKey;
+        setAdminKey(ssoKey);
+        isSsoAuthenticatedRef.current = true;
+        setIsSsoAuthenticated(true);
+        statusRef.current = 'authenticated';
+        setStatus('authenticated');
+      }
+    } catch {
+      // Preserve current auth state on transient errors during SSO verification
+    } finally {
+      if (inFlightSsoKeyRef.current === ssoKey) {
+        inFlightSsoKeyRef.current = null;
+      }
     }
   }, []);
 
   useEffect(() => {
-    checkAuth();
+    void checkAuth();
 
     const handleMessage = (event: MessageEvent) => {
       const activeOrigins =
-        allowedOriginsRef.current.length > 0
-          ? allowedOriginsRef.current
-          : runtimeAllowedOrigins.length > 0
-          ? runtimeAllowedOrigins
-          : undefined;
+        allowedOriginsRef.current.length > 0 ? allowedOriginsRef.current : undefined;
 
       if (!isTrustedAuthEvent(event, window, activeOrigins)) {
         return;
       }
       const ssoKey = parseAuthMessage(event.data);
       if (ssoKey) {
-        setStoredAdminKey(ssoKey);
-        setAdminKey(ssoKey);
-        setIsSsoAuthenticated(true);
-        void checkAuth();
+        void verifySsoKey(ssoKey);
       }
     };
 
-    if (typeof window !== 'undefined') {
+    const handleTransientRecovery = () => {
+      if (
+        statusRef.current === 'unauthenticated' &&
+        lastTransientFailureRef.current &&
+        (typeof document === 'undefined' || document.visibilityState !== 'hidden')
+      ) {
+        if (!isLoggedOutFlagSet()) {
+          void checkAuth();
+        }
+      }
+    };
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('message', handleMessage);
-      requestParentAuth();
+      window.addEventListener('online', handleTransientRecovery);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', handleTransientRecovery);
     }
 
     return () => {
-      if (typeof window !== 'undefined') {
+      authEpochRef.current += 1;
+      inFlightKeyRef.current = null;
+      inFlightSsoKeyRef.current = null;
+      pendingSsoMatchKeyRef.current = null;
+      hasRequestedParentAuthRef.current = false;
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
         window.removeEventListener('message', handleMessage);
+        window.removeEventListener('online', handleTransientRecovery);
+      }
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', handleTransientRecovery);
       }
     };
-  }, [checkAuth, runtimeAllowedOrigins]);
+  }, [checkAuth, verifySsoKey]);
 
   const login = useCallback(async (key: string): Promise<boolean> => {
     setError(null);
@@ -444,9 +599,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       });
 
       if (res.ok) {
+        authEpochRef.current += 1;
+        lastTransientFailureRef.current = false;
         setStoredAdminKey(key);
+        adminKeyRef.current = key;
         setAdminKey(key);
+        isSsoAuthenticatedRef.current = false;
         setIsSsoAuthenticated(false);
+        statusRef.current = 'authenticated';
         setStatus('authenticated');
         return true;
       } else {
@@ -461,13 +621,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const logout = useCallback(() => {
+    authEpochRef.current += 1;
+    lastTransientFailureRef.current = false;
+    hasRequestedParentAuthRef.current = false;
     clearStoredAdminKey(true);
     if (typeof window !== 'undefined') {
-      sessionStorage.removeItem('cached_terminal_hosts');
+      try {
+        sessionStorage.removeItem('cached_terminal_hosts');
+      } catch {
+        // Ignore storage errors in restricted contexts
+      }
     }
+    adminKeyRef.current = '';
     setAdminKey('');
+    isSsoAuthenticatedRef.current = false;
     setIsSsoAuthenticated(false);
     setError(null);
+    statusRef.current = 'unauthenticated';
     setStatus('unauthenticated');
   }, []);
 

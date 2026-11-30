@@ -11,10 +11,13 @@ export const DEFAULT_ADMIN_KEY = 'gt-hub';
  * Defaults to DEFAULT_ADMIN_KEY ('gt-hub') unless explicitly logged out.
  */
 export function getStoredAdminKey(): string {
-  if (typeof window === 'undefined' || !window.localStorage) {
+  if (typeof window === 'undefined') {
     return '';
   }
   try {
+    if (!window.localStorage) {
+      return '';
+    }
     const key =
       localStorage.getItem('adminKey') ||
       localStorage.getItem('admin_secret_key') ||
@@ -35,10 +38,13 @@ export function getStoredAdminKey(): string {
  * Persist admin secret key to localStorage and clean up legacy keys.
  */
 export function setStoredAdminKey(key: string): void {
-  if (typeof window === 'undefined' || !window.localStorage) {
+  if (typeof window === 'undefined') {
     return;
   }
   try {
+    if (!window.localStorage) {
+      return;
+    }
     localStorage.setItem(ADMIN_KEY_STORAGE_KEY, key);
     localStorage.removeItem('admin_secret_key');
     localStorage.removeItem('gt_admin_key');
@@ -50,10 +56,13 @@ export function setStoredAdminKey(key: string): void {
  * Remove stored admin secret key and legacy keys from localStorage.
  */
 export function clearStoredAdminKey(markLoggedOut = false): void {
-  if (typeof window === 'undefined' || !window.localStorage) {
+  if (typeof window === 'undefined') {
     return;
   }
   try {
+    if (!window.localStorage) {
+      return;
+    }
     localStorage.removeItem(ADMIN_KEY_STORAGE_KEY);
     localStorage.removeItem('admin_secret_key');
     localStorage.removeItem('gt_admin_key');
@@ -143,8 +152,18 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Pr
       ? input
       : (input instanceof Request ? input.url : input.toString());
 
-    // Do not trigger global logout on login attempts or initial status check
-    if (!url.includes('/api/auth/login') && !url.includes('/api/auth/status')) {
+    let pathname = url;
+    try {
+      pathname = new URL(url, 'http://localhost').pathname;
+    } catch {}
+
+    // Do not trigger global logout on auth endpoints or proxied upstream target requests
+    const isAuthEndpoint =
+      pathname.includes('/api/auth/login') || pathname.includes('/api/auth/status');
+    const isProxiedUpstreamEndpoint =
+      /^\/api\/(?:admin\/)?proxy\/[^/]+\/(?:request(?:\/|$)|port(?:\/|$))/.test(pathname);
+
+    if (!isAuthEndpoint && !isProxiedUpstreamEndpoint) {
       notifyUnauthorized();
     }
   }
