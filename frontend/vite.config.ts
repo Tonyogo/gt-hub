@@ -1,11 +1,33 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
+import fs from 'fs';
+import crypto from 'crypto';
+
+function getFaviconHash(): string {
+  try {
+    const buf = fs.readFileSync(path.resolve(__dirname, 'public/favicon.svg'));
+    return crypto.createHash('sha256').update(buf).digest('hex').slice(0, 8);
+  } catch {
+    return 'dev';
+  }
+}
+
+const faviconHash = getFaviconHash();
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [
+    react(),
+    {
+      name: 'favicon-cache-bust',
+      transformIndexHtml(html) {
+        return html.replace(/href="\/favicon\.svg(?:\?[^"]*)?"/, `href="/favicon.svg?v=${faviconHash}"`);
+      },
+    },
+  ],
   define: {
     __GT_ALLOWED_PARENT_ORIGINS__: JSON.stringify(process.env.VITE_ALLOWED_PARENT_ORIGINS || ''),
+    __GT_FAVICON_HASH__: JSON.stringify(faviconHash),
   },
   base: '/',
   build: {

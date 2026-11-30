@@ -38,7 +38,18 @@ describe('LoginView Component Architecture', () => {
     expect(content).toContain('ui-btn-primary');
     expect(content).toContain('getEmbeddedShellVisibility');
     expect(content).toContain('/favicon.svg');
+    expect(content).toContain('__GT_FAVICON_HASH__');
     expect(content).not.toMatch(/\bindigo-\d+/);
     expect(content).not.toMatch(/\bslate-\d+/);
+  });
+
+  it('vite.config.ts injects content-hashed favicon cache-busting query string into index.html and define', () => {
+    const viteConfig = fs.readFileSync(
+      path.resolve(__dirname, '../frontend/vite.config.ts'),
+      'utf-8'
+    );
+    expect(viteConfig).toContain('__GT_FAVICON_HASH__');
+    expect(viteConfig).toContain('transformIndexHtml');
+    expect(viteConfig).toContain('/favicon.svg?v=');
   });
 });

@@ -57,7 +57,8 @@ function resolveDefaultFrontendDist(): string | null {
 }
 
 function getCacheControlForAsset(relPath: string, filePath: string, forceNoCache: boolean = false): string {
-  if (forceNoCache || path.basename(filePath) === 'index.html') {
+  const baseName = path.basename(filePath).toLowerCase();
+  if (forceNoCache || baseName === 'index.html' || baseName === 'favicon.svg' || baseName === 'favicon.ico') {
     return 'no-cache';
   }
   const normalizedRel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');

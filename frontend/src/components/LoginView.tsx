@@ -4,6 +4,8 @@ import { useTranslation } from '../i18n/LanguageContext';
 import { useTheme, getEmbeddedShellVisibility } from '../theme/ThemeContext';
 import { KeyRound, Lock, Eye, EyeOff, Languages, Sun, Moon, ArrowRight, Loader2, Github } from 'lucide-react';
 
+declare const __GT_FAVICON_HASH__: string | undefined;
+
 export default function LoginView() {
   const { login, error, setError } = useAuth();
   const { t, language, setLanguage } = useTranslation();
@@ -17,6 +19,11 @@ export default function LoginView() {
   const [keyInput, setKeyInput] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const faviconSrc =
+    typeof __GT_FAVICON_HASH__ !== 'undefined' && __GT_FAVICON_HASH__
+      ? `/favicon.svg?v=${__GT_FAVICON_HASH__}`
+      : '/favicon.svg';
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -73,7 +80,7 @@ export default function LoginView() {
           {/* Logo & Header */}
           <div className="flex flex-col items-center text-center mb-6">
             <img
-              src="/favicon.svg"
+              src={faviconSrc}
               alt="gt-hub"
               draggable={false}
               className="w-12 h-12 rounded-xl mb-3 dark:shadow-[0_0_24px_rgba(59,130,246,0.18)] select-none"

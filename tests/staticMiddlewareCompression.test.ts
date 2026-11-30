@@ -23,6 +23,7 @@ describe('Static Frontend Asset Compression & Cache-Control', () => {
     tempDistDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-static-test-'));
     fs.mkdirSync(path.join(tempDistDir, 'assets'), { recursive: true });
     fs.writeFileSync(path.join(tempDistDir, 'index.html'), sampleHtml, 'utf-8');
+    fs.writeFileSync(path.join(tempDistDir, 'favicon.svg'), '<svg xmlns="http://www.w3.org/2000/svg"></svg>', 'utf-8');
     fs.writeFileSync(path.join(tempDistDir, 'assets', 'vendor-xterm-abc123.js'), sampleJs, 'utf-8');
     fs.writeFileSync(path.join(tempDistDir, 'assets', 'index-xyz789.css'), sampleCss, 'utf-8');
     fs.writeFileSync(path.join(tempDistDir, 'assets', 'huge-chunk.js'), largeJs, 'utf-8');
@@ -116,5 +117,15 @@ describe('Static Frontend Asset Compression & Cache-Control', () => {
     expect(pngRes.status).toBe(200);
     expect(pngRes.headers['content-encoding']).toBeUndefined();
     expect(pngRes.headers['cache-control']).toBe('public, max-age=31536000, immutable');
+  });
+
+  it('serves /favicon.svg with Cache-Control: no-cache instead of 1-hour stale cache', async () => {
+    const res = await request(app).get('/favicon.svg');
+    expect(res.status).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-cache');
+
+    const versionedRes = await request(app).get('/favicon.svg?v=deadbeef');
+    expect(versionedRes.status).toBe(200);
+    expect(versionedRes.headers['cache-control']).toBe('no-cache');
   });
 });
