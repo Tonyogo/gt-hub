@@ -603,6 +603,10 @@ describe('Auto System & Embedded Host Theme Sync Engine', () => {
     expect(fs.existsSync(faviconPath)).toBe(true);
     const faviconSvg = fs.readFileSync(faviconPath, 'utf-8');
     expect(faviconSvg).toContain('<svg');
+    expect(faviconSvg).toContain('viewBox="0 0 64 64"');
+    expect(faviconSvg).toContain('<title>gt-hub</title>');
+    expect(faviconSvg).toContain('<path');
+    expect(faviconSvg).not.toContain('<text');
     expect(faviconSvg).toContain('gt');
 
     const scriptMatch = indexHtml.match(/<script>\s*([\s\S]*?)\s*<\/script>/);

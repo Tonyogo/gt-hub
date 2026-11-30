@@ -1,14 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
-  <rect x="1.5" y="1.5" width="29" height="29" rx="7.5" fill="#0b0d11" stroke="#3b82f6" stroke-opacity="0.35" stroke-width="1" />
-  <rect x="2.5" y="2.5" width="27" height="27" rx="6.5" fill="#3b82f6" fill-opacity="0.12" />
-  <text
-    x="16"
-    y="21"
-    text-anchor="middle"
-    fill="#60a5fa"
-    font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
-    font-size="14"
-    font-weight="700"
-    letter-spacing="-0.5"
-  >gt</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <title>gt-hub</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#151923" />
+      <stop offset="100%" stop-color="#07080a" />
+    </linearGradient>
+    <linearGradient id="border" x1="0" y1="0" x2="0" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.55" />
+      <stop offset="35%" stop-color="#3b82f6" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.08" />
+    </linearGradient>
+    <linearGradient id="chevron" x1="16" y1="20" x2="34" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f8fafc" />
+      <stop offset="100%" stop-color="#bae6fd" />
+    </linearGradient>
+    <linearGradient id="cursor" x1="34" y1="42" x2="50" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#3b82f6" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)" stroke="url(#border)" stroke-width="2" />
+  <path d="M17 3.2 H47" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1.2" stroke-linecap="round" />
+  <path d="M17 21 L31 32 L17 43" stroke="url(#chevron)" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round" />
+  <rect x="34" y="39.5" width="15" height="5.5" rx="2.75" fill="url(#cursor)" />
 </svg>

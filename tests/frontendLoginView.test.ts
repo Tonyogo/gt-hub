@@ -37,6 +37,7 @@ describe('LoginView Component Architecture', () => {
     expect(content).toContain('ui-card');
     expect(content).toContain('ui-btn-primary');
     expect(content).toContain('getEmbeddedShellVisibility');
+    expect(content).toContain('/favicon.svg');
     expect(content).not.toMatch(/\bindigo-\d+/);
     expect(content).not.toMatch(/\bslate-\d+/);
   });

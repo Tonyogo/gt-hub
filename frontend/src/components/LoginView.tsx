@@ -72,9 +72,12 @@ export default function LoginView() {
         <div className="w-full max-w-sm ui-card p-6 sm:p-8 relative">
           {/* Logo & Header */}
           <div className="flex flex-col items-center text-center mb-6">
-            <div className="w-12 h-12 rounded-xl bg-[var(--accent-soft-bg)] border border-[var(--accent-soft-border)] text-[var(--accent-text)] flex items-center justify-center font-mono font-bold text-lg mb-3 dark:shadow-[0_0_24px_rgba(59,130,246,0.18)]">
-              gt
-            </div>
+            <img
+              src="/favicon.svg"
+              alt="gt-hub"
+              draggable={false}
+              className="w-12 h-12 rounded-xl mb-3 dark:shadow-[0_0_24px_rgba(59,130,246,0.18)] select-none"
+            />
             <h1 className="text-xl font-bold tracking-tight text-[var(--text-primary)]">gt-hub</h1>
             <p className="text-xs text-[var(--text-secondary)] mt-1">
               {t('webTerminal.loginSubtitle', '请输入管理员密钥以访问控制台与终端')}
