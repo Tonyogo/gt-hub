@@ -21,6 +21,7 @@ GT_INSTALL_DIR="${GT_INSTALL_DIR:-}"
 GT_DOWNLOAD_URL="${GT_DOWNLOAD_URL:-}"
 GT_SERVER_URL="${GT_SERVER_URL:-}"
 GT_SHA256="${GT_SHA256:-}"
+GT_NO_MODIFY_PATH="${GT_NO_MODIFY_PATH:-0}"
 
 HUB_URL="${INJECTED_HUB_URL:-$GT_SERVER_URL}"
 HUB_URL="${HUB_URL%/}"
@@ -91,9 +92,9 @@ http_get() {
   local target_url="$1"
   local dest="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$target_url" -o "$dest" 2>/dev/null || return 1
+    curl -fsSL --connect-timeout=10 --max-time=60 "$target_url" -o "$dest" 2>/dev/null || return 1
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$dest" "$target_url" 2>/dev/null || return 1
+    wget -q -T 60 -O "$dest" "$target_url" 2>/dev/null || return 1
   else
     echo -e "${RED}[Error] Neither curl nor wget was found.${NC}" >&2
     return 1
@@ -190,7 +191,7 @@ resolve_latest_tag() {
   # 2. Fallback to GitHub Releases redirect or REST API
   if command -v curl >/dev/null 2>&1; then
     local effective_url
-    effective_url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${GT_REPO}/releases/latest" 2>/dev/null || true)
+    effective_url=$(curl -fsSL --connect-timeout=10 --max-time=15 -o /dev/null -w '%{url_effective}' "https://github.com/${GT_REPO}/releases/latest" 2>/dev/null || true)
     if [[ "$effective_url" =~ /releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+[^/?#]*) ]]; then
       printf '%s' "${BASH_REMATCH[1]}"
       return 0
@@ -414,7 +415,7 @@ else
 fi
 
 # Ensure target directory is in PATH (prepended so it takes precedence)
-if [[ ":$PATH:" != *":$TARGET_DIR:"* ]]; then
+if [ "$GT_NO_MODIFY_PATH" != "1" ] && [[ ":$PATH:" != *":$TARGET_DIR:"* ]]; then
   SHELL_PROFILE=""
   CURRENT_SHELL=$(basename "${SHELL:-bash}")
   if [ "$CURRENT_SHELL" = "zsh" ]; then
@@ -464,10 +465,12 @@ echo ""
 
 "$TARGET_BIN" -v || true
 
-RESOLVED_GT=$(command -v gt 2>/dev/null || true)
-if [ -n "$RESOLVED_GT" ] && [ "$RESOLVED_GT" != "$TARGET_BIN" ]; then
-  echo -e "${YELLOW}[Warning] 'gt' in PATH currently resolves to $RESOLVED_GT instead of $TARGET_BIN.${NC}"
-  echo -e "${YELLOW}          Prepend $TARGET_DIR to your PATH or remove the older binary.${NC}"
+if [ "$GT_NO_MODIFY_PATH" != "1" ]; then
+  RESOLVED_GT=$(command -v gt 2>/dev/null || true)
+  if [ -n "$RESOLVED_GT" ] && [ "$RESOLVED_GT" != "$TARGET_BIN" ]; then
+    echo -e "${YELLOW}[Warning] 'gt' in PATH currently resolves to $RESOLVED_GT instead of $TARGET_BIN.${NC}"
+    echo -e "${YELLOW}          Prepend $TARGET_DIR to your PATH or remove the older binary.${NC}"
+  fi
 fi
 
 # If agent daemon is already running, restart it to apply updated binary

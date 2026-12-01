@@ -320,6 +320,7 @@ describe('Public gt CLI and installer download endpoints', () => {
           HOME: homeDir,
           INJECTED_HUB_URL: 'http://mock-hub.local:8000',
           GT_INSTALL_DIR: installDir,
+          GT_NO_MODIFY_PATH: '1',
           SHELL: '/bin/bash',
         },
         encoding: 'utf8',
@@ -327,6 +328,8 @@ describe('Public gt CLI and installer download endpoints', () => {
 
       expect(res.status).toBe(0);
       expect(fs.existsSync(existingGt)).toBe(true);
+      expect(fs.existsSync(path.join(homeDir, '.bashrc'))).toBe(false);
+      expect(fs.existsSync(path.join(homeDir, '.zshrc'))).toBe(false);
       const stat = fs.statSync(existingGt);
       expect(stat.mode & 0o755).toBe(0o755);
       expect(fs.readFileSync(existingGt, 'utf8')).toContain('gt 0.1.0 (rust-mock)');

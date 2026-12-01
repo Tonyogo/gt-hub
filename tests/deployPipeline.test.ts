@@ -262,7 +262,7 @@ describe('GitHub Actions CI/CD Workflows', () => {
   const ciYmlPath = path.join(ROOT_DIR, '.github/workflows/ci.yml');
 
   describe('deploy.yml', () => {
-    it('implements 3-tier Rust-first gt acquisition with SHA-256 verification and local Node build fallback', () => {
+    it('reuses scripts/install-gt.sh for pure-Rust gt acquisition without Setup Node.js or duplicated fetch/build logic', () => {
       expect(fs.existsSync(deployYmlPath)).toBe(true);
       const content = fs.readFileSync(deployYmlPath, 'utf8');
 
@@ -278,31 +278,21 @@ describe('GitHub Actions CI/CD Workflows', () => {
       expect(content).toContain("DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '~/gt-hub' }}");
       expect(content).toContain("TARGET_HOST: ${{ secrets.GT_HOST || 'gt-hub' }}");
 
-      // No unconditional install step
-      expect(content).not.toContain('Install dependencies & Build local gt CLI');
+      // Streamlined pure-Rust runner: no Node setup or duplicated gt.cjs build logic
+      expect(content).not.toContain('actions/setup-node');
+      expect(content).not.toContain('npm run build:gt');
+      expect(content).not.toContain('./gt.cjs');
+      expect(content).not.toContain('fetch_and_verify_rust');
 
-      // Tier 1: Hub Rust release proxy
-      expect(content).toContain('${GT_SERVER%/}/gt/latest');
-      expect(content).toContain('${GT_SERVER%/}/gt/releases/${TAG}');
-      expect(content).toContain('gt-${ver}-linux-x64.tar.gz');
-      expect(content).toContain('SHA256SUMS.txt');
-      expect(content).toContain('sha256sum');
-      expect(content).toContain('./gt -v');
+      // Delegates Hub + GitHub Release acquisition & SHA-256 verification to scripts/install-gt.sh
+      expect(content).toContain('GT_SERVER_URL="${GT_SERVER}"');
+      expect(content).toContain('GT_INSTALL_DIR="$PWD"');
+      expect(content).toContain('GT_RUNTIME=rust');
+      expect(content).toContain('GT_NO_MODIFY_PATH=1');
+      expect(content).toContain('bash ./scripts/install-gt.sh');
 
-      // Tier 2: GitHub Release Tonyogo/gt-client fallback
-      expect(content).toContain('Tonyogo/gt-client');
-      expect(content).toContain('https://github.com/Tonyogo/gt-client/releases/download/${TAG}');
-
-      // Tier 3: Local Node build fallback
-      expect(content).toContain('npm install --no-audit --no-fund --prefer-offline');
-      expect(content).toContain('npm run build:gt');
-      expect(content).toContain('cp ./dist/gt.js ./gt.cjs');
-      expect(content).toContain("grep -q 'gt (Gemini Terminal)' ./gt.cjs");
-
-      // Execution via GT_BIN (./gt or node ./gt.cjs)
-      expect(content).toContain('GT_BIN=./gt');
-      expect(content).toContain('GT_BIN=node ./gt.cjs');
-      expect(content).toContain('${GT_BIN:-./gt} exec');
+      // Execution directly via ./gt exec
+      expect(content).toContain('./gt exec');
       expect(content).toContain('--poll');
       expect(content).toContain('--verbose');
       expect(content).toContain('npm run deploy');
