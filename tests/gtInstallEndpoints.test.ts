@@ -139,4 +139,22 @@ describe('Public gt CLI and installer download endpoints', () => {
     expect(res2.status).toBe(200);
     expect(res2.text).toContain('gt (Gemini Terminal)');
   });
+
+  it('honors valid X-Forwarded-Prefix and strips malicious prefix on /install.sh', async () => {
+    const resValid = await request(app)
+      .get('/install.sh')
+      .set('X-Forwarded-Proto', 'https')
+      .set('X-Forwarded-Host', 'terminal.example.com')
+      .set('X-Forwarded-Prefix', '/gt-hub/');
+    expect(resValid.status).toBe(200);
+    expect(resValid.text).toContain('INJECTED_HUB_URL="https://terminal.example.com/gt-hub"');
+
+    const resEvil = await request(app)
+      .get('/install.sh')
+      .set('X-Forwarded-Proto', 'https')
+      .set('X-Forwarded-Host', 'terminal.example.com')
+      .set('X-Forwarded-Prefix', '/bad$(id)');
+    expect(resEvil.status).toBe(200);
+    expect(resEvil.text).toContain('INJECTED_HUB_URL="https://terminal.example.com"');
+  });
 });

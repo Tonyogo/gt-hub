@@ -2,6 +2,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
+import express from 'express';
+import request from 'supertest';
 import {
   GtReleaseService,
   GtReleaseError,
@@ -12,6 +14,11 @@ import {
   isAllowedUpstreamUrl,
   parseChecksumForAsset,
 } from '../src/server/modules/download/gtReleaseService';
+import {
+  createDownloadController,
+  sanitizePrefix,
+} from '../src/server/modules/download/downloadController';
+import { createStaticMiddleware } from '../src/server/modules/static/staticMiddleware';
 
 function sha256(buf: Buffer | string): string {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -368,5 +375,191 @@ describe('GtReleaseService unit tests', () => {
       const remainingAfterMissing = fs.readdirSync(path.join(tempDir, 'v0.1.0'));
       expect(remainingAfterMissing).toEqual(['SHA256SUMS.txt']);
     });
+  });
+});
+
+describe('DownloadController HTTP integration & static bypass', () => {
+  let tempDir: string;
+  let cacheDir: string;
+  let staticDir: string;
+  let scriptsDir: string;
+  let testApp: express.Express;
+
+  beforeEach(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-dl-int-'));
+    cacheDir = path.join(tempDir, 'cache');
+    staticDir = path.join(tempDir, 'frontend');
+    scriptsDir = path.join(tempDir, 'scripts');
+    fs.mkdirSync(path.join(cacheDir, 'v0.1.0'), { recursive: true });
+    fs.mkdirSync(staticDir, { recursive: true });
+    fs.mkdirSync(scriptsDir, { recursive: true });
+
+    fs.writeFileSync(path.join(staticDir, 'index.html'), '<html><body>SPA</body></html>');
+    fs.writeFileSync(
+      path.join(scriptsDir, 'install-gt.sh'),
+      [
+        '#!/usr/bin/env bash',
+        'INJECTED_HUB_URL="${INJECTED_HUB_URL:-}"',
+        'INJECTED_GT_REPO="${INJECTED_GT_REPO:-Tonyogo/gt-client}"',
+        'INJECTED_GT_VERSION="${INJECTED_GT_VERSION:-latest}"',
+        'echo "$INJECTED_HUB_URL $INJECTED_GT_REPO $INJECTED_GT_VERSION"',
+      ].join('\n')
+    );
+    fs.writeFileSync(
+      path.join(scriptsDir, 'install-gt.ps1'),
+      [
+        "$InjectedHubUrl = ''",
+        "$InjectedGtRepo = 'Tonyogo/gt-client'",
+        "$InjectedGtVersion = 'latest'",
+        'Write-Host "$InjectedHubUrl $InjectedGtRepo $InjectedGtVersion"',
+      ].join('\n')
+    );
+
+    const payload = Buffer.from('mock-tarball-v0.1.0');
+    const digest = sha256(payload);
+    fs.writeFileSync(path.join(cacheDir, 'v0.1.0', 'gt-0.1.0-linux-x64.tar.gz'), payload);
+    fs.writeFileSync(
+      path.join(cacheDir, 'v0.1.0', 'SHA256SUMS.txt'),
+      `${digest}  gt-0.1.0-linux-x64.tar.gz\n`
+    );
+
+    const releaseService = new GtReleaseService({
+      repo: 'Tonyogo/gt-client',
+      pinnedVersion: 'v0.1.0',
+      cacheDir,
+    });
+
+    const controller = createDownloadController({
+      releaseService,
+      resolveScriptPath: (filename: string) => {
+        const p = path.join(scriptsDir, filename);
+        return fs.existsSync(p) ? p : null;
+      },
+      resolveGtBundlePath: () => null,
+    });
+
+    testApp = express();
+    testApp.get(['/install.sh', '/api/terminal/install'], controller.getInstallScript);
+    testApp.get(['/install.ps1', '/api/terminal/install.ps1'], controller.getInstallPowerShellScript);
+    testApp.get(['/gt/latest', '/api/terminal/gt/latest'], controller.getLatestManifest);
+    testApp.get(['/gt/releases/:version/:asset', '/api/terminal/gt/releases/:version/:asset'], controller.getReleaseAsset);
+    testApp.get(['/gt', '/api/terminal/gt'], controller.getGtBundle);
+    testApp.use(createStaticMiddleware(staticDir));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('sanitizePrefix keeps safe URL paths and rejects injection or traversal', () => {
+    expect(sanitizePrefix('/gt-hub/')).toBe('/gt-hub');
+    expect(sanitizePrefix('/gt-hub')).toBe('/gt-hub');
+    expect(sanitizePrefix('sub/path/')).toBe('/sub/path');
+    expect(sanitizePrefix('/')).toBe('');
+    expect(sanitizePrefix('')).toBe('');
+    expect(sanitizePrefix("/evil'; rm -rf /")).toBe('');
+    expect(sanitizePrefix('/bad$(id)')).toBe('');
+    expect(sanitizePrefix('/a/../b')).toBe('');
+    expect(sanitizePrefix('/has space')).toBe('');
+  });
+
+  it('serves manifest JSON on GET /gt/latest and /api/terminal/gt/latest with Cache-Control: no-store', async () => {
+    const res1 = await request(testApp).get('/gt/latest');
+    expect(res1.status).toBe(200);
+    expect(res1.headers['cache-control']).toBe('no-store');
+    expect(res1.body).toEqual({
+      repo: 'Tonyogo/gt-client',
+      tag: 'v0.1.0',
+      version: '0.1.0',
+      platforms: [...SUPPORTED_RELEASE_PLATFORMS],
+      cached: ['SHA256SUMS.txt', 'gt-0.1.0-linux-x64.tar.gz'],
+    });
+
+    const res2 = await request(testApp).get('/api/terminal/gt/latest');
+    expect(res2.status).toBe(200);
+    expect(res2.body.tag).toBe('v0.1.0');
+  });
+
+  it('serves cached release assets with proper Cache-Control and rejects traversal with 400', async () => {
+    const resTar = await request(testApp).get('/gt/releases/v0.1.0/gt-0.1.0-linux-x64.tar.gz');
+    expect(resTar.status).toBe(200);
+    expect(resTar.headers['cache-control']).toBe('public, max-age=31536000, immutable');
+
+    const resSums = await request(testApp).get('/api/terminal/gt/releases/latest/SHA256SUMS.txt');
+    expect(resSums.status).toBe(200);
+    expect(resSums.headers['cache-control']).toBe('no-cache');
+    expect(resSums.text).toContain('gt-0.1.0-linux-x64.tar.gz');
+
+    const resTrav = await request(testApp).get('/gt/releases/%2e%2e/secret');
+    expect(resTrav.status).toBe(400);
+
+    const resBadAsset = await request(testApp).get('/gt/releases/v0.1.0/gt-0.2.0-linux-x64.tar.gz');
+    expect(resBadAsset.status).toBe(400);
+  });
+
+  it('returns 503 on GET /gt when dist/gt.js bundle is absent instead of leaking scripts/gt.js', async () => {
+    const res = await request(testApp).get('/gt');
+    expect(res.status).toBe(503);
+    expect(res.text).toContain('npm run build:gt');
+  });
+
+  it('serves /install.ps1 and /api/terminal/install.ps1 with injected variables and sanitized prefix', async () => {
+    const res1 = await request(testApp)
+      .get('/install.ps1')
+      .set('X-Forwarded-Proto', 'https')
+      .set('X-Forwarded-Host', 'terminal.example.com')
+      .set('X-Forwarded-Prefix', '/gt-hub/');
+    expect(res1.status).toBe(200);
+    expect(res1.headers['content-type']).toContain('text/plain');
+    expect(res1.text).toContain("$InjectedHubUrl = 'https://terminal.example.com/gt-hub'");
+    expect(res1.text).toContain("$InjectedGtRepo = 'Tonyogo/gt-client'");
+    expect(res1.text).toContain("$InjectedGtVersion = 'v0.1.0'");
+
+    const res2 = await request(testApp)
+      .get('/api/terminal/install.ps1')
+      .set('X-Forwarded-Proto', 'https')
+      .set('X-Forwarded-Host', 'terminal.example.com')
+      .set('X-Forwarded-Prefix', "/evil'; rm -rf /");
+    expect(res2.status).toBe(200);
+    expect(res2.text).toContain("$InjectedHubUrl = 'https://terminal.example.com'");
+    expect(res2.text).not.toContain('rm -rf');
+  });
+
+  it('serves /install.sh with valid X-Forwarded-Prefix and drops malicious prefix', async () => {
+    const resValid = await request(testApp)
+      .get('/install.sh')
+      .set('X-Forwarded-Proto', 'https')
+      .set('X-Forwarded-Host', 'terminal.example.com')
+      .set('X-Forwarded-Prefix', '/gt-hub');
+    expect(resValid.status).toBe(200);
+    expect(resValid.text).toContain('INJECTED_HUB_URL="https://terminal.example.com/gt-hub"');
+
+    const resEvil = await request(testApp)
+      .get('/install.sh')
+      .set('X-Forwarded-Proto', 'https')
+      .set('X-Forwarded-Host', 'terminal.example.com')
+      .set('X-Forwarded-Prefix', '/bad$(id)');
+    expect(resEvil.status).toBe(200);
+    expect(resEvil.text).toContain('INJECTED_HUB_URL="https://terminal.example.com"');
+  });
+
+  it('staticMiddleware does not swallow /install.ps1 or /gt/latest into index.html', async () => {
+    const bareApp = express();
+    bareApp.use(createStaticMiddleware(staticDir));
+    bareApp.use((_req, res) => {
+      res.status(418).send('fell-through');
+    });
+
+    const psRes = await request(bareApp).get('/install.ps1');
+    expect(psRes.status).toBe(418);
+    expect(psRes.text).toBe('fell-through');
+
+    const latestRes = await request(bareApp).get('/gt/latest');
+    expect(latestRes.status).toBe(418);
+    expect(latestRes.text).toBe('fell-through');
+
+    const spaRes = await request(bareApp).get('/some-ui-page');
+    expect(spaRes.status).toBe(200);
+    expect(spaRes.text).toContain('SPA');
   });
 });

@@ -303,7 +303,9 @@ export function createStaticMiddleware(customDistDir?: string): Router {
         req.path.startsWith('/api') ||
         req.path === '/health' ||
         req.path === '/install.sh' ||
-        req.path === '/gt'
+        req.path === '/install.ps1' ||
+        req.path === '/gt' ||
+        req.path.startsWith('/gt/')
       ) {
         return next();
       }
@@ -349,9 +351,13 @@ export function createStaticMiddleware(customDistDir?: string): Router {
         req.path.startsWith('/api') ||
         req.path === '/health' ||
         req.path === '/install.sh' ||
+        req.path === '/install.ps1' ||
         req.path === '/gt' ||
+        req.path.startsWith('/gt/') ||
         req.path === '/api/terminal/install' ||
-        req.path === '/api/terminal/gt'
+        req.path === '/api/terminal/install.ps1' ||
+        req.path === '/api/terminal/gt' ||
+        req.path.startsWith('/api/terminal/gt/')
       ) {
         return next();
       }
