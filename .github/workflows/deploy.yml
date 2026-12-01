@@ -29,20 +29,78 @@ jobs:
         env:
           GT_SERVER: ${{ secrets.GT_SERVER }}
         run: |
-          DOWNLOAD_SUCCESS=0
+          ACQUIRE_OK=0
+          TMP_DL=$(mktemp -d)
+          trap 'rm -rf "$TMP_DL"' EXIT
+
+          fetch_and_verify_rust() {
+            local base_url="$1"
+            local ver="$2"
+            local asset="gt-${ver}-linux-x64.tar.gz"
+            if curl -fsSL -m 15 "${base_url}/SHA256SUMS.txt" -o "$TMP_DL/SHA256SUMS.txt" 2>/dev/null \
+              && curl -fsSL -m 30 "${base_url}/${asset}" -o "$TMP_DL/${asset}" 2>/dev/null; then
+              local expected
+              expected=$(awk -v f="$asset" '$2 == f || $2 == "./"f || $2 == "*"f {print tolower($1); exit}' "$TMP_DL/SHA256SUMS.txt")
+              if [ -n "$expected" ] && printf '%s  %s\n' "$expected" "$TMP_DL/${asset}" | sha256sum -c - >/dev/null 2>&1; then
+                rm -rf "$TMP_DL/unpack"
+                mkdir -p "$TMP_DL/unpack"
+                if tar -xzf "$TMP_DL/${asset}" -C "$TMP_DL/unpack"; then
+                  local extracted
+                  extracted=$(find "$TMP_DL/unpack" -maxdepth 3 -type f -name gt | head -n 1 || true)
+                  if [ -n "$extracted" ]; then
+                    cp "$extracted" ./gt
+                    chmod +x ./gt
+                    if ./gt -v >/dev/null 2>&1; then
+                      return 0
+                    fi
+                    rm -f ./gt
+                  fi
+                fi
+              fi
+            fi
+            return 1
+          }
+
+          # Tier 1: Hub Rust release proxy
           if [ -n "$GT_SERVER" ]; then
-            echo "Attempting fast-path download of gt CLI from ${GT_SERVER%/}/gt..."
-            if curl -fsSL -m 15 "${GT_SERVER%/}/gt" -o ./gt.cjs 2>/dev/null && grep -q 'gt (Gemini Terminal)' ./gt.cjs; then
-              chmod +x ./gt.cjs
-              echo "✓ Fast-path download succeeded and signature verified."
-              DOWNLOAD_SUCCESS=1
-            else
-              echo "⚠️ Fast-path download failed or signature invalid. Falling back to local build..."
+            echo "Tier 1: Probing Hub Rust release manifest at ${GT_SERVER%/}/gt/latest..."
+            if curl -fsSL -m 10 "${GT_SERVER%/}/gt/latest" -o "$TMP_DL/latest.json" 2>/dev/null; then
+              TAG=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("tag",""))' < "$TMP_DL/latest.json" 2>/dev/null || true)
+              VER="${TAG#v}"
+              if [ -n "$TAG" ] && [ -n "$VER" ]; then
+                if fetch_and_verify_rust "${GT_SERVER%/}/gt/releases/${TAG}" "$VER"; then
+                  echo "✓ Tier 1 succeeded: acquired Rust gt ${TAG} from Hub."
+                  echo "GT_BIN=./gt" >> "$GITHUB_ENV"
+                  ACQUIRE_OK=1
+                fi
+              fi
+            fi
+            if [ "$ACQUIRE_OK" != "1" ]; then
+              echo "⚠️ Tier 1 (Hub Rust) unavailable or failed verification. Trying Tier 2 (GitHub Release)..."
             fi
           fi
 
-          if [ "$DOWNLOAD_SUCCESS" != "1" ]; then
-            echo "Building gt CLI locally..."
+          # Tier 2: GitHub Release (Tonyogo/gt-client)
+          if [ "$ACQUIRE_OK" != "1" ]; then
+            echo "Tier 2: Resolving Tonyogo/gt-client latest GitHub Release..."
+            EFFECTIVE_URL=$(curl -fsSL -m 10 -o /dev/null -w '%{url_effective}' "https://github.com/Tonyogo/gt-client/releases/latest" 2>/dev/null || true)
+            TAG=$(printf '%s' "$EFFECTIVE_URL" | sed -n 's#.*/releases/tag/\(v[0-9][^/?#]*\).*#\1#p')
+            if [ -z "$TAG" ] && curl -fsSL -m 10 "https://api.github.com/repos/Tonyogo/gt-client/releases/latest" -o "$TMP_DL/gh_latest.json" 2>/dev/null; then
+              TAG=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("tag_name",""))' < "$TMP_DL/gh_latest.json" 2>/dev/null || true)
+            fi
+            VER="${TAG#v}"
+            if [ -n "$TAG" ] && [ -n "$VER" ]; then
+              if fetch_and_verify_rust "https://github.com/Tonyogo/gt-client/releases/download/${TAG}" "$VER"; then
+                echo "✓ Tier 2 succeeded: acquired Rust gt ${TAG} from GitHub Releases."
+                echo "GT_BIN=./gt" >> "$GITHUB_ENV"
+                ACQUIRE_OK=1
+              fi
+            fi
+          fi
+
+          # Tier 3: Local Node build fallback
+          if [ "$ACQUIRE_OK" != "1" ]; then
+            echo "⚠️ Tier 2 failed. Falling back to Tier 3: local Node CLI build..."
             npm install --no-audit --no-fund --prefer-offline
             npm run build:gt
             cp ./dist/gt.js ./gt.cjs
@@ -51,7 +109,8 @@ jobs:
               echo "::error::Built gt CLI signature check failed."
               exit 1
             fi
-            echo "✓ Local build completed and signature verified."
+            echo "GT_BIN=node ./gt.cjs" >> "$GITHUB_ENV"
+            echo "✓ Tier 3 succeeded: local Node build completed and signature verified."
           fi
 
       - name: Validate configuration & Deploy via gt
@@ -81,7 +140,7 @@ jobs:
           echo "=========================================="
 
           # 2. Trigger deployment command via gt CLI
-          node ./gt.cjs exec \
+          ${GT_BIN:-./gt} exec \
             --poll \
             --verbose \
             -e DEPLOY_PATH="$DEPLOY_PATH" \

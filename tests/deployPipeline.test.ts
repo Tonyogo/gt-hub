@@ -262,7 +262,7 @@ describe('GitHub Actions CI/CD Workflows', () => {
   const ciYmlPath = path.join(ROOT_DIR, '.github/workflows/ci.yml');
 
   describe('deploy.yml', () => {
-    it('implements fast gt download with local fallback, proper triggers, and valid remote bash script', () => {
+    it('implements 3-tier Rust-first gt acquisition with SHA-256 verification and local Node build fallback', () => {
       expect(fs.existsSync(deployYmlPath)).toBe(true);
       const content = fs.readFileSync(deployYmlPath, 'utf8');
 
@@ -281,19 +281,36 @@ describe('GitHub Actions CI/CD Workflows', () => {
       // No unconditional install step
       expect(content).not.toContain('Install dependencies & Build local gt CLI');
 
-      // Fast-path download and verification
-      expect(content).toContain('${GT_SERVER%/}/gt');
-      expect(content).toContain('./gt.cjs');
-      expect(content).toContain("grep -q 'gt (Gemini Terminal)' ./gt.cjs");
+      // Tier 1: Hub Rust release proxy
+      expect(content).toContain('${GT_SERVER%/}/gt/latest');
+      expect(content).toContain('${GT_SERVER%/}/gt/releases/${TAG}');
+      expect(content).toContain('gt-${ver}-linux-x64.tar.gz');
+      expect(content).toContain('SHA256SUMS.txt');
+      expect(content).toContain('sha256sum');
+      expect(content).toContain('./gt -v');
 
-      // Local build fallback
+      // Tier 2: GitHub Release Tonyogo/gt-client fallback
+      expect(content).toContain('Tonyogo/gt-client');
+      expect(content).toContain('https://github.com/Tonyogo/gt-client/releases/download/${TAG}');
+
+      // Tier 3: Local Node build fallback
       expect(content).toContain('npm install --no-audit --no-fund --prefer-offline');
       expect(content).toContain('npm run build:gt');
       expect(content).toContain('cp ./dist/gt.js ./gt.cjs');
+      expect(content).toContain("grep -q 'gt (Gemini Terminal)' ./gt.cjs");
 
-      // Execution via node ./gt.cjs exec
-      expect(content).toContain('node ./gt.cjs exec');
+      // Execution via GT_BIN (./gt or node ./gt.cjs)
+      expect(content).toContain('GT_BIN=./gt');
+      expect(content).toContain('GT_BIN=node ./gt.cjs');
+      expect(content).toContain('${GT_BIN:-./gt} exec');
+      expect(content).toContain('--poll');
+      expect(content).toContain('--verbose');
       expect(content).toContain('npm run deploy');
+
+      // Acquire gt CLI bash script syntax check
+      const acquireMatch = content.match(/- name: Acquire gt CLI[\s\S]*?run: \|\n([\s\S]*?)\n\s*- name: Validate configuration/);
+      expect(acquireMatch).toBeTruthy();
+      execFileSync('bash', ['-n', '-c', acquireMatch![1]]);
 
       // Remote bash script syntax check
       const bashMatch = content.match(/bash -c '([\s\S]*?)'\s*(\n|$)/);
