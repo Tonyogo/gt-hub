@@ -9,11 +9,14 @@ describe('UnifiedTerminalView Micro Top Bar Integrated Controls', () => {
     content = fs.readFileSync(unifiedPath, 'utf-8');
   });
 
-  it('UnifiedTerminalView imports and uses Github, Languages, Sun, Moon icons', () => {
+  it('UnifiedTerminalView imports Github, Sun, Moon icons and uses a compact 中/EN language badge instead of Languages to avoid conflicting with app-hub translate icon', () => {
     expect(content).toMatch(/import\s*\{[^}]*\bGithub\b[^}]*\}\s*from\s*'lucide-react'/);
-    expect(content).toMatch(/import\s*\{[^}]*\bLanguages\b[^}]*\}\s*from\s*'lucide-react'/);
     expect(content).toMatch(/import\s*\{[^}]*\bSun\b[^}]*\}\s*from\s*'lucide-react'/);
     expect(content).toMatch(/import\s*\{[^}]*\bMoon\b[^}]*\}\s*from\s*'lucide-react'/);
+    expect(content).not.toMatch(/\bLanguages\b/);
+    expect(content).toContain('data-testid="language-toggle-btn"');
+    expect(content).toContain('data-testid="mobile-language-toggle-btn"');
+    expect(content).toContain("language === 'zh' ? '中' : 'EN'");
   });
 
   it('UnifiedTerminalView imports and uses useTheme hook', () => {

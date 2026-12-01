@@ -20,10 +20,12 @@ describe('LoginView Component Architecture', () => {
     expect(content).toContain('password');
   });
 
-  it('integrates language and theme toggles in the login header', () => {
+  it('integrates language and theme toggles in the login header without conflicting Languages icon', () => {
     expect(content).toContain('useTheme');
     expect(content).toContain('useTranslation');
-    expect(content).toContain('Languages');
+    expect(content).toContain('data-testid="login-language-toggle-btn"');
+    expect(content).toContain("language === 'zh' ? '中' : 'EN'");
+    expect(content).not.toMatch(/\bLanguages\b/);
     expect(content).toMatch(/Sun|Moon/);
   });
 

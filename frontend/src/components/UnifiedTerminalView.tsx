@@ -22,7 +22,6 @@ import {
   ClipboardPaste,
   ArrowLeft,
   Github,
-  Languages,
   Sun,
   Moon,
   LogOut,
@@ -1002,13 +1001,19 @@ export default function UnifiedTerminalView({
                   {shellVisibility.showLanguage && (
                     <button
                       type="button"
+                      data-testid="mobile-language-toggle-btn"
                       onClick={() => {
                         setLanguage(language === 'zh' ? 'en' : 'zh');
                         setIsMoreMenuOpen(false);
                       }}
                       className="w-full px-3 py-2 flex items-center space-x-2.5 hover:bg-[var(--bg-control-hover)] text-left transition-colors"
                     >
-                      <Languages className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                      <span
+                        aria-hidden="true"
+                        className="inline-flex items-center justify-center w-3.5 h-3.5 text-[10px] font-semibold leading-none tracking-tight text-[var(--text-secondary)] shrink-0"
+                      >
+                        {language === 'zh' ? '中' : 'EN'}
+                      </span>
                       <span>{language === 'zh' ? 'English' : '简体中文'}</span>
                     </button>
                   )}
@@ -1080,11 +1085,15 @@ export default function UnifiedTerminalView({
           {shellVisibility.showLanguage && (
             <button
               type="button"
+              data-testid="language-toggle-btn"
               onClick={() => setLanguage(language === 'zh' ? 'en' : 'zh')}
-              className="hidden sm:inline-flex p-1 sm:p-1.5 rounded-lg bg-[var(--bg-control)] hover:bg-[var(--bg-control-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-[var(--border-subtle)] transition-all"
-              title="Toggle Language"
+              className="hidden sm:inline-flex items-center justify-center p-1 sm:p-1.5 rounded-lg bg-[var(--bg-control)] hover:bg-[var(--bg-control-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-[var(--border-subtle)] transition-all"
+              title={language === 'zh' ? 'Switch to English' : '切换至简体中文'}
+              aria-label={language === 'zh' ? 'Switch to English' : '切换至简体中文'}
             >
-              <Languages className="w-3.5 h-3.5" />
+              <span className="inline-flex items-center justify-center min-w-[14px] h-3.5 text-[11px] font-semibold leading-none tracking-tight">
+                {language === 'zh' ? '中' : 'EN'}
+              </span>
             </button>
           )}
 

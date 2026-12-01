@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { useAuth } from '../auth/AuthContext';
 import { useTranslation } from '../i18n/LanguageContext';
 import { useTheme, getEmbeddedShellVisibility } from '../theme/ThemeContext';
-import { KeyRound, Lock, Eye, EyeOff, Languages, Sun, Moon, ArrowRight, Loader2, Github } from 'lucide-react';
+import { KeyRound, Lock, Eye, EyeOff, Sun, Moon, ArrowRight, Loader2, Github } from 'lucide-react';
 
 declare const __GT_FAVICON_HASH__: string | undefined;
 
@@ -55,11 +55,15 @@ export default function LoginView() {
         {shellVisibility.showLanguage && (
           <button
             type="button"
+            data-testid="login-language-toggle-btn"
             onClick={() => setLanguage(language === 'zh' ? 'en' : 'zh')}
-            className="ui-icon-btn p-2"
-            title="Toggle Language"
+            className="ui-icon-btn p-2 flex items-center justify-center"
+            title={language === 'zh' ? 'Switch to English' : '切换至简体中文'}
+            aria-label={language === 'zh' ? 'Switch to English' : '切换至简体中文'}
           >
-            <Languages className="w-4 h-4" />
+            <span className="inline-flex items-center justify-center min-w-[16px] h-4 text-[11px] font-semibold leading-none tracking-tight">
+              {language === 'zh' ? '中' : 'EN'}
+            </span>
           </button>
         )}
         {shellVisibility.showThemeToggle && (
