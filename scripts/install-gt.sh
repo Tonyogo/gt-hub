@@ -92,7 +92,7 @@ http_get() {
   local target_url="$1"
   local dest="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --connect-timeout=10 --max-time=60 "$target_url" -o "$dest" 2>/dev/null || return 1
+    curl -fsSL --connect-timeout 10 --max-time 60 "$target_url" -o "$dest" 2>/dev/null || return 1
   elif command -v wget >/dev/null 2>&1; then
     wget -q -T 60 -O "$dest" "$target_url" 2>/dev/null || return 1
   else
@@ -191,7 +191,7 @@ resolve_latest_tag() {
   # 2. Fallback to GitHub Releases redirect or REST API
   if command -v curl >/dev/null 2>&1; then
     local effective_url
-    effective_url=$(curl -fsSL --connect-timeout=10 --max-time=15 -o /dev/null -w '%{url_effective}' "https://github.com/${GT_REPO}/releases/latest" 2>/dev/null || true)
+    effective_url=$(curl -fsSL --connect-timeout 10 --max-time 15 -o /dev/null -w '%{url_effective}' "https://github.com/${GT_REPO}/releases/latest" 2>/dev/null || true)
     if [[ "$effective_url" =~ /releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+[^/?#]*) ]]; then
       printf '%s' "${BASH_REMATCH[1]}"
       return 0

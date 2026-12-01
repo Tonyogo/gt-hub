@@ -211,8 +211,14 @@ describe('Public gt CLI and installer download endpoints', () => {
     expect(res.text).toContain('https://rpm.nodesource.com/setup_20.x');
   });
 
-  it('passes bash -n syntax check on scripts/install-gt.sh', () => {
+  it('passes bash -n syntax check on scripts/install-gt.sh and uses portable space-separated curl flags', () => {
     execFileSync('bash', ['-n', INSTALL_SH_PATH]);
+    const shSource = fs.readFileSync(INSTALL_SH_PATH, 'utf8');
+    // curl < 8.8 (including macOS curl 8.7.1) rejects --opt=val syntax with exit code 2
+    expect(shSource).not.toContain('--connect-timeout=');
+    expect(shSource).not.toContain('--max-time=');
+    expect(shSource).toContain('--connect-timeout 10');
+    expect(shSource).toContain('--max-time 60');
   });
 
   it('serves install.ps1 on GET /install.ps1 and /api/terminal/install.ps1 with injected config', async () => {
@@ -300,6 +306,7 @@ describe('Public gt CLI and installer download endpoints', () => {
         'while [ "$#" -gt 0 ]; do',
         '  case "$1" in',
         '    -o) OUT="$2"; shift 2 ;;',
+        '    --connect-timeout|--max-time|-m|-w) shift 2 ;;',
         '    -*) shift ;;',
         '    *) URL="$1"; shift ;;',
         '  esac',
@@ -387,6 +394,7 @@ describe('Public gt CLI and installer download endpoints', () => {
         'while [ "$#" -gt 0 ]; do',
         '  case "$1" in',
         '    -o) OUT="$2"; shift 2 ;;',
+        '    --connect-timeout|--max-time|-m|-w) shift 2 ;;',
         '    -*) shift ;;',
         '    *) URL="$1"; shift ;;',
         '  esac',
