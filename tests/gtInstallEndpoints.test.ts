@@ -446,6 +446,91 @@ describe('Public gt CLI and installer download endpoints', () => {
     }
   });
 
+  it('auto-fallbacks to /gt Node JS bundle when Rust release acquisition fails in GT_RUNTIME=auto, while staying strict in GT_RUNTIME=rust', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-auto-js-fallback-'));
+    try {
+      const mockBin = path.join(tmpRoot, 'mock-bin');
+      const installDir = path.join(tmpRoot, 'install-target');
+      const homeDir = path.join(tmpRoot, 'home');
+      const bundleFile = path.join(tmpRoot, 'gt.js');
+
+      fs.mkdirSync(mockBin, { recursive: true });
+      fs.mkdirSync(installDir, { recursive: true });
+      fs.mkdirSync(homeDir, { recursive: true });
+
+      fs.writeFileSync(
+        bundleFile,
+        [
+          '#!/bin/sh',
+          '# gt (Gemini Terminal)',
+          'if [ "$1" = "-v" ]; then echo "gt 1.3.2 (node-fallback)"; exit 0; fi',
+          'exit 0',
+        ].join('\n'),
+        { mode: 0o755 }
+      );
+
+      // Mock curl: fail all Rust endpoints (/gt/latest, GitHub), succeed ONLY on Hub /gt JS bundle
+      const mockCurl = [
+        '#!/bin/sh',
+        'OUT=""',
+        'URL=""',
+        'while [ "$#" -gt 0 ]; do',
+        '  case "$1" in',
+        '    -o) OUT="$2"; shift 2 ;;',
+        '    --connect-timeout|--max-time|-m|-w) shift 2 ;;',
+        '    -*) shift ;;',
+        '    *) URL="$1"; shift ;;',
+        '  esac',
+        'done',
+        `case "$URL" in */gt) cp "${bundleFile}" "$OUT" ;; *) exit 22 ;; esac`,
+      ].join('\n');
+      fs.writeFileSync(path.join(mockBin, 'curl'), mockCurl, { mode: 0o755 });
+      fs.writeFileSync(
+        path.join(mockBin, 'node'),
+        '#!/bin/sh\nif [ "$1" = "-v" ]; then echo "v20.11.0"; exit 0; fi\n',
+        { mode: 0o755 }
+      );
+
+      const sandboxPath = buildSandboxPathWithoutNode(mockBin);
+
+      // 1. GT_RUNTIME=rust must NOT fall back to JS bundle
+      const strictRustRes = spawnSync('bash', [INSTALL_SH_PATH], {
+        env: {
+          PATH: sandboxPath,
+          HOME: homeDir,
+          GT_RUNTIME: 'rust',
+          INJECTED_HUB_URL: 'http://mock-hub.local:8000',
+          GT_INSTALL_DIR: installDir,
+          GT_NO_MODIFY_PATH: '1',
+          SHELL: '/bin/bash',
+        },
+        encoding: 'utf8',
+      });
+      expect(strictRustRes.status).not.toBe(0);
+      expect(fs.existsSync(path.join(installDir, 'gt'))).toBe(false);
+
+      // 2. Default GT_RUNTIME=auto falls back to Hub /gt JS bundle when Rust fails
+      const autoFallbackRes = spawnSync('bash', [INSTALL_SH_PATH], {
+        env: {
+          PATH: sandboxPath,
+          HOME: homeDir,
+          INJECTED_HUB_URL: 'http://mock-hub.local:8000',
+          GT_INSTALL_DIR: installDir,
+          GT_NO_MODIFY_PATH: '1',
+          SHELL: '/bin/bash',
+        },
+        encoding: 'utf8',
+      });
+      expect(autoFallbackRes.status).toBe(0);
+      expect(autoFallbackRes.stdout + autoFallbackRes.stderr).toContain('Falling back to');
+      const installed = path.join(installDir, 'gt');
+      expect(fs.existsSync(installed)).toBe(true);
+      expect(fs.readFileSync(installed, 'utf8')).toContain('gt (Gemini Terminal)');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   it('serves gt.js on GET /gt and /api/terminal/gt', async () => {
     const res1 = await request(app).get('/gt');
     expect(res1.status).toBe(200);

@@ -13,6 +13,7 @@ export const SUPPORTED_RELEASE_PLATFORMS = [
 export const DEFAULT_CLIENT_REPO = 'Tonyogo/gt-client';
 export const MAX_ASSET_BYTES = 100 * 1024 * 1024; // 100 MiB
 export const UPSTREAM_TIMEOUT_MS = 60_000;
+export const DEFAULT_MANIFEST_TIMEOUT_MS = 8_000;
 export const MAX_REDIRECTS = 5;
 export const DEFAULT_MANIFEST_TTL_MS = 300_000;
 
@@ -34,6 +35,7 @@ export interface GtReleaseServiceOptions {
   pinnedVersion?: string;
   cacheDir?: string;
   manifestTtlMs?: number;
+  manifestTimeoutMs?: number;
   githubToken?: string;
   fetchImpl?: typeof fetch;
 }
@@ -181,6 +183,7 @@ export class GtReleaseService {
   private readonly configuredVersion: string;
   private readonly cacheDir: string;
   private readonly manifestTtlMs: number;
+  private readonly manifestTimeoutMs: number;
   private readonly githubToken?: string;
   private readonly fetchImpl: typeof fetch;
 
@@ -220,6 +223,14 @@ export class GtReleaseService {
         : Number.isFinite(envTtl) && envTtl >= 0
           ? envTtl
           : DEFAULT_MANIFEST_TTL_MS;
+
+    const envManifestTimeout = Number(process.env.GT_CLIENT_MANIFEST_TIMEOUT_MS);
+    this.manifestTimeoutMs =
+      options.manifestTimeoutMs !== undefined
+        ? options.manifestTimeoutMs
+        : Number.isFinite(envManifestTimeout) && envManifestTimeout > 0
+          ? envManifestTimeout
+          : DEFAULT_MANIFEST_TIMEOUT_MS;
 
     const rawToken = options.githubToken !== undefined ? options.githubToken : process.env.GT_GITHUB_TOKEN;
     this.githubToken = rawToken && rawToken.trim() ? rawToken.trim() : undefined;
@@ -330,9 +341,13 @@ export class GtReleaseService {
     return headers;
   }
 
-  private async fetchWithTimeout(rawUrl: string, init: RequestInit): Promise<Response> {
+  private async fetchWithTimeout(
+    rawUrl: string,
+    init: RequestInit,
+    timeoutMs: number = UPSTREAM_TIMEOUT_MS
+  ): Promise<Response> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       return await this.fetchImpl(rawUrl, {
         ...init,
@@ -404,11 +419,15 @@ export class GtReleaseService {
     const releaseLatestUrl = `https://github.com/${this.repo}/releases/latest`;
     if (isAllowedUpstreamUrl(releaseLatestUrl)) {
       try {
-        const res = await this.fetchWithTimeout(releaseLatestUrl, {
-          method: 'GET',
-          redirect: 'manual',
-          headers: this.buildHeadersForUrl(releaseLatestUrl),
-        });
+        const res = await this.fetchWithTimeout(
+          releaseLatestUrl,
+          {
+            method: 'GET',
+            redirect: 'manual',
+            headers: this.buildHeadersForUrl(releaseLatestUrl),
+          },
+          this.manifestTimeoutMs
+        );
         try {
           await res.body?.cancel?.();
         } catch {
@@ -429,11 +448,15 @@ export class GtReleaseService {
     // Strategy 2: GitHub REST API /repos/:repo/releases/latest
     const apiUrl = `https://api.github.com/repos/${this.repo}/releases/latest`;
     try {
-      const res = await this.fetchWithTimeout(apiUrl, {
-        method: 'GET',
-        redirect: 'manual',
-        headers: this.buildHeadersForUrl(apiUrl, { Accept: 'application/vnd.github+json' }),
-      });
+      const res = await this.fetchWithTimeout(
+        apiUrl,
+        {
+          method: 'GET',
+          redirect: 'manual',
+          headers: this.buildHeadersForUrl(apiUrl, { Accept: 'application/vnd.github+json' }),
+        },
+        this.manifestTimeoutMs
+      );
       if (res.ok) {
         const data = (await res.json()) as { tag_name?: unknown };
         if (typeof data?.tag_name === 'string') {

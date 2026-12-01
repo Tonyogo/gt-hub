@@ -223,6 +223,33 @@ describe('GtReleaseService unit tests', () => {
       expect(manifest.version).toBe('0.1.5');
       expect(manifest.cached).toEqual(['gt-0.1.5-linux-x64.tar.gz']);
     });
+
+    it('aborts hung upstream manifest probes at manifestTimeoutMs and falls back to cached offline tag', async () => {
+      fs.mkdirSync(path.join(tempDir, 'v0.1.2'), { recursive: true });
+      fs.writeFileSync(path.join(tempDir, 'v0.1.2', 'gt-0.1.2-linux-x64.tar.gz'), Buffer.from('cached'));
+
+      const fetchMock = jest.fn((_url: string, init?: RequestInit) => {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new Error('Aborted due to manifestTimeoutMs'));
+          });
+        });
+      });
+
+      const service = new GtReleaseService({
+        cacheDir: tempDir,
+        manifestTimeoutMs: 50,
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      });
+
+      const start = Date.now();
+      const manifest = await service.resolveLatestManifest();
+      const elapsed = Date.now() - start;
+
+      expect(manifest.tag).toBe('v0.1.2');
+      expect(elapsed).toBeLessThan(1000);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
   });
 
   describe('ensureReleaseAsset', () => {

@@ -91,10 +91,17 @@ print_node_guide() {
 http_get() {
   local target_url="$1"
   local dest="$2"
+  local mode="${3:-default}"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --connect-timeout 10 --max-time 60 "$target_url" -o "$dest" 2>/dev/null || return 1
+    if [ "$mode" = "fast" ]; then
+      curl -fsSL --connect-timeout 5 --max-time 12 "$target_url" -o "$dest" 2>/dev/null || return 1
+    else
+      curl -fsSL --connect-timeout 10 --max-time 60 "$target_url" -o "$dest" 2>/dev/null || return 1
+    fi
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -T 60 -O "$dest" "$target_url" 2>/dev/null || return 1
+    local timeout=60
+    [ "$mode" = "fast" ] && timeout=12
+    wget -q -T "$timeout" -O "$dest" "$target_url" 2>/dev/null || return 1
   else
     echo -e "${RED}[Error] Neither curl nor wget was found.${NC}" >&2
     return 1
@@ -179,7 +186,7 @@ resolve_latest_tag() {
 
   # 1. Try Hub /gt/latest first
   if [ -n "$HUB_URL" ]; then
-    if http_get "${HUB_URL}/gt/latest" "$TMP_DIR/latest.json"; then
+    if http_get "${HUB_URL}/gt/latest" "$TMP_DIR/latest.json" fast; then
       tag=$(parse_json_field "$TMP_DIR/latest.json" "tag")
       if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
         printf '%s' "$tag"
@@ -191,14 +198,14 @@ resolve_latest_tag() {
   # 2. Fallback to GitHub Releases redirect or REST API
   if command -v curl >/dev/null 2>&1; then
     local effective_url
-    effective_url=$(curl -fsSL --connect-timeout 10 --max-time 15 -o /dev/null -w '%{url_effective}' "https://github.com/${GT_REPO}/releases/latest" 2>/dev/null || true)
+    effective_url=$(curl -fsSL --connect-timeout 5 --max-time 12 -o /dev/null -w '%{url_effective}' "https://github.com/${GT_REPO}/releases/latest" 2>/dev/null || true)
     if [[ "$effective_url" =~ /releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+[^/?#]*) ]]; then
       printf '%s' "${BASH_REMATCH[1]}"
       return 0
     fi
   fi
 
-  if http_get "https://api.github.com/repos/${GT_REPO}/releases/latest" "$TMP_DIR/gh_latest.json"; then
+  if http_get "https://api.github.com/repos/${GT_REPO}/releases/latest" "$TMP_DIR/gh_latest.json" fast; then
     tag=$(parse_json_field "$TMP_DIR/gh_latest.json" "tag_name")
     if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
       printf '%s' "$tag"
@@ -231,31 +238,10 @@ download_release_file() {
   return 1
 }
 
-PLATFORM=$(detect_platform)
-
-case "$GT_RUNTIME" in
-  auto)
-    if [ -n "$GT_DOWNLOAD_URL" ] || [ -n "$PLATFORM" ]; then
-      RUNTIME="rust"
-    else
-      echo -e "${YELLOW}[Warning] No prebuilt native binary for $(uname -s)/$(uname -m). Falling back to Node.js bundle...${NC}"
-      RUNTIME="node"
-    fi
-    ;;
-  rust|node)
-    RUNTIME="$GT_RUNTIME"
-    ;;
-  *)
-    echo -e "${RED}[Error] Invalid GT_RUNTIME='$GT_RUNTIME'. Expected auto, rust, or node.${NC}" >&2
-    exit 1
-    ;;
-esac
-
-if [ "$RUNTIME" = "rust" ]; then
+try_install_rust() {
   if [ -z "$PLATFORM" ] && [ -z "$GT_DOWNLOAD_URL" ]; then
-    echo -e "${RED}[Error] Unsupported OS/architecture for Rust gt binary: $(uname -s)/$(uname -m).${NC}" >&2
-    echo -e "Try setting GT_RUNTIME=node if Node.js 18+ is available." >&2
-    exit 1
+    echo -e "${YELLOW}[Warning] Unsupported OS/architecture for Rust gt binary: $(uname -s)/$(uname -m).${NC}" >&2
+    return 1
   fi
 
   if [ -n "$PLATFORM" ]; then
@@ -264,110 +250,133 @@ if [ "$RUNTIME" = "rust" ]; then
 
   if [ -n "$GT_DOWNLOAD_URL" ]; then
     echo -e "Downloading gt CLI from ${BLUE}$GT_DOWNLOAD_URL${NC}..."
-    PAYLOAD_PATH="$TMP_DIR/download_payload"
-    if ! http_get "$GT_DOWNLOAD_URL" "$PAYLOAD_PATH"; then
-      echo -e "${RED}[Error] Failed to download gt CLI from $GT_DOWNLOAD_URL.${NC}" >&2
-      exit 1
+    local payload_path="$TMP_DIR/download_payload"
+    if ! http_get "$GT_DOWNLOAD_URL" "$payload_path"; then
+      echo -e "${YELLOW}[Warning] Failed to download gt CLI from $GT_DOWNLOAD_URL.${NC}" >&2
+      return 1
     fi
     if [ -n "$GT_SHA256" ]; then
-      verify_sha256 "$PAYLOAD_PATH" "$GT_SHA256" || exit 1
+      verify_sha256 "$payload_path" "$GT_SHA256" || exit 1
     fi
     case "$GT_DOWNLOAD_URL" in
       *.tar.gz|*.tgz)
+        rm -rf "$TMP_DIR/unpack"
         mkdir -p "$TMP_DIR/unpack"
-        tar -xzf "$PAYLOAD_PATH" -C "$TMP_DIR/unpack"
-        EXTRACTED_BIN=$(find "$TMP_DIR/unpack" -maxdepth 3 -type f -name gt | head -n 1 || true)
-        if [ -z "$EXTRACTED_BIN" ]; then
-          echo -e "${RED}[Error] Could not locate 'gt' binary inside downloaded archive.${NC}" >&2
-          exit 1
+        if ! tar -xzf "$payload_path" -C "$TMP_DIR/unpack"; then
+          echo -e "${YELLOW}[Warning] Failed to extract archive from $GT_DOWNLOAD_URL.${NC}" >&2
+          return 1
         fi
-        cp "$EXTRACTED_BIN" "$TMP_DIR/gt"
+        local extracted_bin
+        extracted_bin=$(find "$TMP_DIR/unpack" -maxdepth 3 -type f -name gt | head -n 1 || true)
+        if [ -z "$extracted_bin" ]; then
+          echo -e "${YELLOW}[Warning] Could not locate 'gt' binary inside downloaded archive.${NC}" >&2
+          return 1
+        fi
+        cp "$extracted_bin" "$TMP_DIR/gt" || return 1
         ;;
       *)
-        cp "$PAYLOAD_PATH" "$TMP_DIR/gt"
+        cp "$payload_path" "$TMP_DIR/gt" || return 1
         ;;
     esac
   else
+    local tag=""
     if [ "$GT_VERSION" = "latest" ]; then
-      TAG=$(resolve_latest_tag || true)
-      if [ -z "$TAG" ]; then
-        echo -e "${RED}[Error] Failed to resolve latest gt release version from Hub or GitHub.${NC}" >&2
-        exit 1
+      tag=$(resolve_latest_tag || true)
+      if [ -z "$tag" ]; then
+        echo -e "${YELLOW}[Warning] Failed to resolve latest gt release version from Hub or GitHub.${NC}" >&2
+        return 1
       fi
     else
       case "$GT_VERSION" in
-        v*) TAG="$GT_VERSION" ;;
-        *) TAG="v$GT_VERSION" ;;
+        v*) tag="$GT_VERSION" ;;
+        *) tag="v$GT_VERSION" ;;
       esac
     fi
 
-    VER="${TAG#v}"
-    ASSET="gt-${VER}-${PLATFORM}.tar.gz"
-    echo -e "${GREEN}✓ Target release: $TAG ($ASSET)${NC}"
+    local ver="${tag#v}"
+    local asset="gt-${ver}-${PLATFORM}.tar.gz"
+    echo -e "${GREEN}✓ Target release: $tag ($asset)${NC}"
 
-    SUMS_PATH="$TMP_DIR/SHA256SUMS.txt"
-    ASSET_PATH="$TMP_DIR/$ASSET"
+    local sums_path="$TMP_DIR/SHA256SUMS.txt"
+    local asset_path="$TMP_DIR/$asset"
 
-    if ! download_release_file "$TAG" "SHA256SUMS.txt" "$SUMS_PATH"; then
-      echo -e "${RED}[Error] Failed to download SHA256SUMS.txt for $TAG.${NC}" >&2
-      exit 1
+    if ! download_release_file "$tag" "SHA256SUMS.txt" "$sums_path"; then
+      echo -e "${YELLOW}[Warning] Failed to download SHA256SUMS.txt for $tag.${NC}" >&2
+      return 1
     fi
 
-    EXPECTED_SHA=$(awk -v f="$ASSET" '$2 == f || $2 == "./"f || $2 == "*"f {print $1; exit}' "$SUMS_PATH" || true)
-    if [ -z "$EXPECTED_SHA" ]; then
-      echo -e "${RED}[Error] Missing checksum entry for $ASSET in SHA256SUMS.txt.${NC}" >&2
-      exit 1
+    local expected_sha
+    expected_sha=$(awk -v f="$asset" '$2 == f || $2 == "./"f || $2 == "*"f {print $1; exit}' "$sums_path" || true)
+    if [ -z "$expected_sha" ]; then
+      echo -e "${YELLOW}[Warning] Missing checksum entry for $asset in SHA256SUMS.txt.${NC}" >&2
+      return 1
     fi
 
-    if ! download_release_file "$TAG" "$ASSET" "$ASSET_PATH"; then
-      echo -e "${RED}[Error] Failed to download $ASSET for $TAG.${NC}" >&2
-      exit 1
+    if ! download_release_file "$tag" "$asset" "$asset_path"; then
+      echo -e "${YELLOW}[Warning] Failed to download $asset for $tag.${NC}" >&2
+      return 1
     fi
 
-    verify_sha256 "$ASSET_PATH" "$EXPECTED_SHA" || exit 1
+    verify_sha256 "$asset_path" "$expected_sha" || exit 1
 
+    rm -rf "$TMP_DIR/unpack"
     mkdir -p "$TMP_DIR/unpack"
-    tar -xzf "$ASSET_PATH" -C "$TMP_DIR/unpack"
-    EXTRACTED_BIN=$(find "$TMP_DIR/unpack" -maxdepth 3 -type f -name gt | head -n 1 || true)
-    if [ -z "$EXTRACTED_BIN" ]; then
-      echo -e "${RED}[Error] Could not locate 'gt' binary inside $ASSET.${NC}" >&2
-      exit 1
+    if ! tar -xzf "$asset_path" -C "$TMP_DIR/unpack"; then
+      echo -e "${YELLOW}[Warning] Failed to extract $asset.${NC}" >&2
+      return 1
     fi
-    cp "$EXTRACTED_BIN" "$TMP_DIR/gt"
+    local extracted_bin
+    extracted_bin=$(find "$TMP_DIR/unpack" -maxdepth 3 -type f -name gt | head -n 1 || true)
+    if [ -z "$extracted_bin" ]; then
+      echo -e "${YELLOW}[Warning] Could not locate 'gt' binary inside $asset.${NC}" >&2
+      return 1
+    fi
+    cp "$extracted_bin" "$TMP_DIR/gt" || return 1
   fi
-else
-  # Node fallback mode
+
+  chmod +x "$TMP_DIR/gt" || return 1
+  if ! "$TMP_DIR/gt" -v >/dev/null 2>&1; then
+    echo -e "${YELLOW}[Warning] Downloaded native gt binary failed self-check ('$TMP_DIR/gt -v').${NC}" >&2
+    return 1
+  fi
+
+  return 0
+}
+
+install_node_bundle() {
   if ! command -v node >/dev/null 2>&1; then
     echo -e "${RED}[Error] Node.js is not found on your system.${NC}" >&2
     print_node_guide
   fi
 
-  NODE_RAW_VER=$(node -v 2>/dev/null || echo "")
-  NODE_MAJOR=$(echo "$NODE_RAW_VER" | sed -E 's/^v//' | cut -d. -f1)
+  local node_raw_ver NODE_MAJOR
+  node_raw_ver=$(node -v 2>/dev/null || echo "")
+  NODE_MAJOR=$(echo "$node_raw_ver" | sed -E 's/^v//' | cut -d. -f1)
 
   if [ -z "$NODE_MAJOR" ] || ! [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] || [ "$NODE_MAJOR" -lt 18 ]; then
-    echo -e "${RED}[Error] Node.js version is $NODE_RAW_VER. gt CLI requires Node.js v18 or later.${NC}" >&2
+    echo -e "${RED}[Error] Node.js version is $node_raw_ver. gt CLI requires Node.js v18 or later.${NC}" >&2
     print_node_guide
   fi
 
-  echo -e "${GREEN}✓ Detected Node.js $NODE_RAW_VER (Node fallback runtime)${NC}"
+  echo -e "${GREEN}✓ Detected Node.js $node_raw_ver (Node fallback runtime)${NC}"
 
   if command -v python3 >/dev/null 2>&1; then
     echo -e "${GREEN}✓ Detected Python 3 runtime (PTY fallback with dynamic resize supported)${NC}"
   fi
 
+  local bundle_url
   if [ -n "$GT_DOWNLOAD_URL" ]; then
-    BUNDLE_URL="$GT_DOWNLOAD_URL"
+    bundle_url="$GT_DOWNLOAD_URL"
   elif [ -n "$HUB_URL" ]; then
-    BUNDLE_URL="${HUB_URL}/gt"
+    bundle_url="${HUB_URL}/gt"
   else
     echo -e "${RED}[Error] Hub URL is required for Node fallback bundle (/gt). Set GT_SERVER_URL or GT_DOWNLOAD_URL.${NC}" >&2
     exit 1
   fi
 
-  echo -e "Downloading gt Node bundle from ${BLUE}$BUNDLE_URL${NC}..."
-  if ! http_get "$BUNDLE_URL" "$TMP_DIR/gt"; then
-    echo -e "${RED}[Error] Failed to download gt bundle from $BUNDLE_URL.${NC}" >&2
+  echo -e "Downloading gt Node bundle from ${BLUE}$bundle_url${NC}..."
+  if ! http_get "$bundle_url" "$TMP_DIR/gt"; then
+    echo -e "${RED}[Error] Failed to download gt bundle from $bundle_url.${NC}" >&2
     exit 1
   fi
 
@@ -379,15 +388,47 @@ else
     echo -e "${RED}[Error] Downloaded bundle failed gt signature verification.${NC}" >&2
     exit 1
   fi
-fi
 
-chmod +x "$TMP_DIR/gt"
+  chmod +x "$TMP_DIR/gt"
+  if ! "$TMP_DIR/gt" -v >/dev/null 2>&1; then
+    echo -e "${RED}[Error] Downloaded gt bundle failed self-check ('$TMP_DIR/gt -v').${NC}" >&2
+    exit 1
+  fi
+}
 
-# Verify downloaded binary executes cleanly on this machine before replacing target
-if ! "$TMP_DIR/gt" -v >/dev/null 2>&1; then
-  echo -e "${RED}[Error] Downloaded gt binary failed self-check ('$TMP_DIR/gt -v').${NC}" >&2
-  exit 1
-fi
+PLATFORM=$(detect_platform)
+
+case "$GT_RUNTIME" in
+  auto)
+    if [ -n "$GT_DOWNLOAD_URL" ] || [ -n "$PLATFORM" ]; then
+      if ! try_install_rust; then
+        if [ -n "$HUB_URL" ] && [ -z "$GT_DOWNLOAD_URL" ]; then
+          echo -e "${YELLOW}[Warning] Failed to acquire native Rust gt binary. Falling back to Node.js JS bundle from ${HUB_URL}/gt...${NC}" >&2
+          install_node_bundle
+        else
+          echo -e "${RED}[Error] Failed to acquire Rust gt binary and no Hub URL is available for Node fallback.${NC}" >&2
+          exit 1
+        fi
+      fi
+    else
+      echo -e "${YELLOW}[Warning] No prebuilt native binary for $(uname -s)/$(uname -m). Falling back to Node.js JS bundle...${NC}" >&2
+      install_node_bundle
+    fi
+    ;;
+  rust)
+    if ! try_install_rust; then
+      echo -e "${RED}[Error] Failed to install Rust gt binary (GT_RUNTIME=rust).${NC}" >&2
+      exit 1
+    fi
+    ;;
+  node)
+    install_node_bundle
+    ;;
+  *)
+    echo -e "${RED}[Error] Invalid GT_RUNTIME='$GT_RUNTIME'. Expected auto, rust, or node.${NC}" >&2
+    exit 1
+    ;;
+esac
 
 # Determine target install directory
 USE_SUDO=0
