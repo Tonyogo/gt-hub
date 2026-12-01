@@ -86,7 +86,7 @@ export const zh: Translations = {
       copyInstallCommand: "复制安装命令",
       step2RunTitle: "步骤 2：连接并启动后台 Agent",
       copyRunCommand: "复制启动命令",
-      installRequirements: "需目标节点具备 Node.js 18+ 环境，支持 Linux & macOS",
+      installRequirements: "零依赖单二进制，支持 Linux & macOS (x64/arm64) 与 Windows (x64)",
       autoConnectTip: "自动建立出站安全长连接，同名节点重启将自动重新上线",
       copyCommand: "复制运行命令",
       commandCopied: "命令已复制！",
@@ -110,14 +110,14 @@ export const zh: Translations = {
       runOnTarget: "在目标节点运行终端 Agent:",
       directTunnelTitle: "反向安全隧道",
       directTunnelDesc: "Agent 启动后会直接与当前代理建立出站 WebSocket 安全长连接，无需公网 IP 和开放端口。连接成功后将立即出现在上方节点列表中。",
-      addNodeTip: "可通过 --name 指定持久化机器标识（如 my-server），同名节点重启时将自动复用并更新状态，避免重复卡片。"
+      addNodeTip: "可通过 gt agent name \"my-server\" 设置持久化机器标识，同名节点重启时将自动复用并更新状态，避免重复卡片。"
     },
     emptyState: {
       title: "当前暂无在线终端节点",
       desc: "系统采用纯反向 Agent 统一架构。请在宿主机或任意远程节点运行反向终端 Agent，建立安全连接后即可在此管理控制台与文件。",
       noOnlineHosts: "暂无在线节点",
       fileManagerDesc: "反向连接终端 Agent 节点后，即可在此实时浏览、编辑、上传和下载远程文件。",
-      requirements: "支持 Linux / macOS / Windows，需要 Node.js 18+"
+      requirements: "零依赖原生二进制，支持 Linux / macOS / Windows"
     }
   },
   files: {

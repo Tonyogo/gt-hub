@@ -105,6 +105,7 @@ export function TerminalHostSelector({
   };
   const [copiedInstall, setCopiedInstall] = useState<boolean>(false);
   const [copied, setCopied] = useState<boolean>(false);
+  const [installPlatform, setInstallPlatform] = useState<'unix' | 'windows'>('unix');
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isClearingOffline, setIsClearingOffline] = useState<boolean>(false);
   const [isClearOfflineConfirmOpen, setIsClearOfflineConfirmOpen] = useState<boolean>(false);
@@ -325,13 +326,15 @@ export function TerminalHostSelector({
 
   const installCommand = useMemo(() => {
     const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
-    return `curl -fsSL "${origin}/install.sh" | bash`;
-  }, []);
+    return installPlatform === 'windows'
+      ? `irm "${origin}/install.ps1" | iex`
+      : `curl -fsSL "${origin}/install.sh" | bash`;
+  }, [installPlatform]);
 
   const agentCommand = useMemo(() => {
     const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
     const effectiveKey = adminKey || (typeof localStorage !== 'undefined' ? localStorage.getItem('adminKey') || '' : '');
-    return `gt login "${origin}" "${effectiveKey}" && gt run -d --name="my-server"`;
+    return `gt login "${origin}" "${effectiveKey}" && gt agent name "my-server" && gt agent start`;
   }, [adminKey]);
 
   const copyToClipboard = (text: string, onSuccess: () => void) => {
@@ -681,12 +684,38 @@ export function TerminalHostSelector({
 
           {/* Step 1: Install gt CLI */}
           <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-[var(--text-muted)]">
-              <span className="font-semibold text-[var(--text-primary)]">
-                {t('webTerminal.hostSelector.step1InstallTitle', '步骤 1：安装 gt 命令行工具')}
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-[var(--text-primary)]">
+                  {t('webTerminal.hostSelector.step1InstallTitle', '步骤 1：安装 gt 命令行工具')}
+                </span>
+                <div className="inline-flex items-center rounded-lg bg-[var(--bg-control)] p-0.5 border border-[var(--border-input)]">
+                  <button
+                    type="button"
+                    onClick={() => setInstallPlatform('unix')}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-medium transition-colors cursor-pointer border ${
+                      installPlatform === 'unix'
+                        ? 'bg-[var(--accent-soft-bg)] text-[var(--accent-text)] border-[var(--accent-soft-border)]'
+                        : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    Linux / macOS
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInstallPlatform('windows')}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-medium transition-colors cursor-pointer border ${
+                      installPlatform === 'windows'
+                        ? 'bg-[var(--accent-soft-bg)] text-[var(--accent-text)] border-[var(--accent-soft-border)]'
+                        : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    Windows
+                  </button>
+                </div>
+              </div>
               <span className="font-mono text-[var(--status-success-text)]">
-                {t('webTerminal.hostSelector.installRequirements', '需目标节点具备 Node.js 18+ 环境，支持 Linux & macOS')}
+                {t('webTerminal.hostSelector.installRequirements', '零依赖单二进制，支持 Linux & macOS (x64/arm64) 与 Windows (x64)')}
               </span>
             </div>
 
@@ -754,7 +783,7 @@ export function TerminalHostSelector({
             <p className="text-[var(--text-secondary)] leading-normal pt-1 border-t border-[var(--accent-soft-border)]">
               {t(
                 'webTerminal.hostSelector.addNodeTip',
-                '可通过 --name 指定持久化机器标识（如 my-server），同名节点重启时将自动复用并更新状态，避免重复卡片。'
+                '可通过 gt agent name "my-server" 设置持久化机器标识，同名节点重启时将自动复用并更新状态，避免重复卡片。'
               )}
             </p>
           </div>

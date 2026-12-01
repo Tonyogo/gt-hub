@@ -84,7 +84,7 @@ export const en = {
       copyInstallCommand: "Copy Install Command",
       step2RunTitle: "Step 2: Connect & Start Agent",
       copyRunCommand: "Copy Run Command",
-      installRequirements: "Node.js 18+ required (Linux & macOS)",
+      installRequirements: "Zero-dependency native binary for Linux, macOS & Windows",
       autoConnectTip: "Establishes secure outbound connection; restarts re-link automatically",
       copyCommand: "Copy Command",
       commandCopied: "Command Copied!",
@@ -108,14 +108,14 @@ export const en = {
       runOnTarget: "Run command on target host:",
       directTunnelTitle: "Direct Intranet Tunnel",
       directTunnelDesc: "The agent establishes an outbound WebSocket connection directly to this proxy without requiring a public IP or port forwarding. Once connected, it will appear in the node selector above instantly.",
-      addNodeTip: "Specify a persistent identifier via --name (e.g., my-server). Reconnecting with the same name automatically updates the existing host without creating duplicates."
+      addNodeTip: "Set a persistent identifier via gt agent name \"my-server\". Reconnecting with the same name automatically updates the existing host without creating duplicates."
     },
     emptyState: {
       title: "No Online Terminal Nodes Available",
       desc: "The system runs on a pure reverse-agent architecture. Start the reverse terminal agent on the host or any remote machine to establish a secure tunnel and manage shells and files here.",
       noOnlineHosts: "No Online Hosts",
       fileManagerDesc: "Connect a reverse terminal agent to browse, edit, upload, and download remote files in real-time.",
-      requirements: "Supports Linux / macOS / Windows, Node.js 18+ required"
+      requirements: "Supports Linux / macOS / Windows with zero runtime dependencies"
     }
   },
   files: {

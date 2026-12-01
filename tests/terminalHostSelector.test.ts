@@ -11,8 +11,11 @@ describe('TerminalHostSelector Pure Agent Tests', () => {
     expect(content).not.toContain('localHostFallback');
   });
 
-  test('uses stable my-server name instead of random worker suffix in agentCommand', () => {
-    expect(content).toContain('--name="my-server"');
+  test('uses stable my-server name via gt agent name and gt agent start in agentCommand', () => {
+    expect(content).toContain('gt agent name "my-server"');
+    expect(content).toContain('gt agent start');
+    expect(content).not.toContain('gt run');
+    expect(content).not.toContain('--name="my-server"');
     expect(content).not.toMatch(/worker-\$\{Math\.floor/);
   });
 
@@ -69,7 +72,7 @@ describe('TerminalHostSelector Pure Agent Tests', () => {
     expect((en as any).webTerminal.hostSelector.showAllHosts).toBeDefined();
   });
 
-  test('modal splits guide into Step 1 (install CLI) and Step 2 (connect & run agent) with distinct copy buttons', () => {
+  test('modal splits guide into Step 1 (install CLI with OS toggle) and Step 2 (connect & run agent) with distinct copy buttons', () => {
     expect(content).toContain('installCommand');
     expect(content).toContain('agentCommand');
     expect(content).toContain('handleCopyInstall');
@@ -77,14 +80,18 @@ describe('TerminalHostSelector Pure Agent Tests', () => {
     expect(content).toContain('copyToClipboard');
     expect(content).toContain('fallbackCopy');
     expect(content).toContain('/install.sh');
+    expect(content).toContain('/install.ps1');
+    expect(content).toContain('irm ');
+    expect(content).toContain('installPlatform');
     expect(content).toContain('gt login');
     expect(content).toContain('step1InstallTitle');
     expect(content).toContain('step2RunTitle');
     expect(content).toContain('installRequirements');
     expect(content).toContain('autoConnectTip');
+    expect(content).not.toContain('Node.js 18+');
   });
 
-  test('i18n locales contain step1, step2, copyInstallCommand and copyRunCommand translations', () => {
+  test('i18n locales contain step1, step2, copyInstallCommand, copyRunCommand, and updated Rust CLI descriptions', () => {
     expect((zh as any).webTerminal.hostSelector.step1InstallTitle).toBeDefined();
     expect((en as any).webTerminal.hostSelector.step1InstallTitle).toBeDefined();
     expect((zh as any).webTerminal.hostSelector.step2RunTitle).toBeDefined();
@@ -95,6 +102,12 @@ describe('TerminalHostSelector Pure Agent Tests', () => {
     expect((en as any).webTerminal.hostSelector.copyRunCommand).toBeDefined();
     expect((zh as any).webTerminal.hostSelector.installRequirements).toBeDefined();
     expect((en as any).webTerminal.hostSelector.installRequirements).toBeDefined();
+    expect((zh as any).webTerminal.hostSelector.installRequirements).not.toContain('Node.js 18+');
+    expect((en as any).webTerminal.hostSelector.installRequirements).not.toContain('Node.js 18+');
+    expect((zh as any).webTerminal.hostSelector.addNodeTip).toContain('gt agent name');
+    expect((en as any).webTerminal.hostSelector.addNodeTip).toContain('gt agent name');
+    expect((zh as any).webTerminal.hostSelector.addNodeTip).not.toContain('--name');
+    expect((en as any).webTerminal.hostSelector.addNodeTip).not.toContain('--name');
     expect((zh as any).webTerminal.hostSelector.autoConnectTip).toBeDefined();
     expect((en as any).webTerminal.hostSelector.autoConnectTip).toBeDefined();
   });
