@@ -39,43 +39,63 @@ describe('Frontend TerminalProxyView & UnifiedTerminalView Integration', () => {
     expect(content).toContain("subTab === 'proxy' ? 'flex' : 'hidden'");
   });
 
-  it('verifies TerminalProxyView.tsx implements unified workbench without iframe preview', () => {
+  it('verifies TerminalProxyView.tsx implements Option A layout without HTTP Request Debugger UI', () => {
     expect(fs.existsSync(proxyViewPath)).toBe(true);
     const content = fs.readFileSync(proxyViewPath, 'utf-8');
 
-    // Handle interface and component export
+    // Preserved public exports
+    expect(content).toContain('export interface ListeningPortInfo');
+    expect(content).toContain('export interface TargetProbeResult');
     expect(content).toContain('export interface TerminalProxyHandle');
+    expect(content).toContain('export interface TerminalProxyViewProps');
     expect(content).toContain('export const TerminalProxyView');
 
-    // Port discovery and CLI copy (no iframe preview)
+    // Port discovery & Option A subcomponent composition
     expect(content).toContain('/api/proxy/');
     expect(content).toContain('/ports');
-    expect(content).toContain('x-gt-target-url');
-    expect(content).not.toContain('data-testid="proxy-preview-iframe"');
-    expect(content).not.toContain('data-testid="proxy-load-preview-btn"');
-    expect(content).not.toContain('data-testid="proxy-open-tab-btn"');
-
-    // Interactive CLI & Debugger & Speedtest testids
-    expect(content).toContain('data-testid="proxy-copy-forward-btn"');
-    expect(content).toContain('data-testid="proxy-copy-proxy-btn"');
-    expect(content).toContain('data-testid="proxy-request-url-input"');
-    expect(content).toContain('data-testid="proxy-send-request-btn"');
-    expect(content).toContain('data-testid="speedtest-size-select"');
-    expect(content).toContain('data-testid="speedtest-start-btn"');
-    expect(content).toContain('/speedtest/ping');
-    expect(content).toContain('/speedtest/download');
-    expect(content).toContain('/speedtest/upload');
-    expect(content).toContain('/speedtest/probe');
-    expect(content).toContain('data-testid="speedtest-custom-probe-input"');
-    expect(content).toContain('data-testid="speedtest-probe-btn"');
-
-    // Responsive mobile section switcher & desktop dual-column grid
-    expect(content).toContain('data-testid="mobile-tab-speedtest"');
-    expect(content).toContain('data-testid="mobile-tab-request"');
+    expect(content).toContain('<DirectProxyHeroCard');
+    expect(content).toContain('<ListeningPortsPanel');
+    expect(content).toContain('<TunnelDiagnosticsPanel');
     expect(content).toContain('lg:grid-cols-12');
+    expect(content).toContain('lg:col-span-7');
+    expect(content).toContain('lg:col-span-5');
+    expect(content).toContain('data-testid="mobile-tab-ports"');
+    expect(content).toContain('data-testid="mobile-tab-diagnostics"');
 
-    // Empty state fallback
+    // Empty state & toast & safe clipboard fallback
     expect(content).toContain('TerminalEmptyState');
+    expect(content).toContain('ToastPortal');
+    expect(content).toContain('navigator.clipboard.writeText');
+    expect(content).toContain('copyFailed');
+    expect(content).toMatch(/try\s*\{[\s\S]*navigator\.clipboard\.writeText[\s\S]*catch/);
+
+    // Removed HTTP Request Debugger UI & legacy iframe preview hooks
+    const proxyDir = path.resolve(__dirname, '../frontend/src/components/terminal/proxy');
+    const proxyFiles = [
+      proxyViewPath,
+      ...fs.readdirSync(proxyDir).map((file) => path.join(proxyDir, file)),
+    ];
+    const forbiddenHooks = [
+      'proxy-request-url-input',
+      'proxy-send-request-btn',
+      'proxy-import-curl-btn',
+      'proxy-curl-input',
+      'proxy-curl-apply-btn',
+      'proxy-preview-iframe',
+      'proxy-load-preview-btn',
+      'proxy-open-tab-btn',
+      'mobile-tab-request',
+      'parseCurlCommand',
+    ];
+    for (const filePath of proxyFiles) {
+      const fileContent = fs.readFileSync(filePath, 'utf-8');
+      for (const hook of forbiddenHooks) {
+        expect(fileContent).not.toContain(hook);
+      }
+      expect(fileContent).not.toMatch(/\bindigo-\d+/);
+      expect(fileContent).not.toMatch(/\bslate-\d+/);
+      expect(fileContent).not.toContain('bg-[var(--bg-elevated)]/95');
+    }
   });
 
   it('verifies i18n locales have proxy translations', () => {
@@ -85,39 +105,22 @@ describe('Frontend TerminalProxyView & UnifiedTerminalView Integration', () => {
     expect(enContent).toContain('proxy:');
     expect(zhContent).toContain('proxy:');
 
-    expect(enContent).toContain('requestMode:');
-    expect(zhContent).toContain('requestMode:');
-
     expect(enContent).toContain('speedtestMode:');
     expect(zhContent).toContain('speedtestMode:');
   });
 
-  it('verifies TerminalProxyView.tsx implements single-row port folding and cURL import in HTTP debugger', () => {
-    const content = fs.readFileSync(proxyViewPath, 'utf-8');
-
-    // Single-row port folding
-    expect(content).toContain('isPortsExpanded');
-    expect(content).toContain('isPortsOverflowing');
-    expect(content).toContain('portsContainerRef');
-    expect(content).toContain('data-testid="proxy-ports-expand-btn"');
-    expect(content).toContain('max-h-[30px]');
-
-    // cURL paste & import in HTTP Request Debugger
-    expect(content).toContain('parseCurlCommand');
-    expect(content).toContain('isCurlCommandText');
-    expect(content).toContain('data-testid="proxy-import-curl-btn"');
-    expect(content).toContain('data-testid="proxy-curl-input"');
-    expect(content).toContain('data-testid="proxy-curl-apply-btn"');
-  });
-
-  it('uses Obsidian Azure primitives, tabular-nums, ToastPortal, and zero legacy indigo/slate/opacity classes', () => {
-    const content = fs.readFileSync(proxyViewPath, 'utf-8');
-    expect(content).toContain('ui-btn-primary');
-    expect(content).toContain('ToastPortal');
-    expect(content).toContain('tabular-nums');
-    expect(content).not.toMatch(/\bindigo-\d+/);
-    expect(content).not.toMatch(/\bslate-\d+/);
-    expect(content).not.toContain('bg-[var(--bg-elevated)]/95');
+  it('uses Obsidian Azure primitives, tabular-nums, ToastPortal, and zero legacy indigo/slate/opacity classes across proxy components', () => {
+    const proxyDir = path.resolve(__dirname, '../frontend/src/components/terminal/proxy');
+    const combined = [
+      fs.readFileSync(proxyViewPath, 'utf-8'),
+      ...fs.readdirSync(proxyDir).map((f) => fs.readFileSync(path.join(proxyDir, f), 'utf-8')),
+    ].join('\n');
+    expect(combined).toContain('ui-btn-primary');
+    expect(combined).toContain('ToastPortal');
+    expect(combined).toContain('tabular-nums');
+    expect(combined).not.toMatch(/\bindigo-\d+/);
+    expect(combined).not.toMatch(/\bslate-\d+/);
+    expect(combined).not.toContain('bg-[var(--bg-elevated)]/95');
   });
 
   it('buildDirectProxyUrl formats LAN passwordless and WAN keyed/masked URLs with proper encoding', () => {
@@ -215,16 +218,18 @@ describe('Frontend TerminalProxyView & UnifiedTerminalView Integration', () => {
     });
   });
 
-  it('verifies TerminalProxyView.tsx integrates buildDirectProxyUrl and direct proxy URL bar', () => {
-    const content = fs.readFileSync(proxyViewPath, 'utf-8');
+  it('verifies DirectProxyHeroCard.tsx integrates buildDirectProxyUrl and direct proxy URL bar', () => {
+    const heroPath = path.resolve(__dirname, '../frontend/src/components/terminal/proxy/DirectProxyHeroCard.tsx');
+    const content = fs.readFileSync(heroPath, 'utf-8');
     const enContent = fs.readFileSync(enLocalePath, 'utf-8');
     const zhContent = fs.readFileSync(zhLocalePath, 'utf-8');
 
     expect(content).toContain('buildDirectProxyUrl');
     expect(content).toContain('buildDirectProxyExportCommand');
+    expect(content).toContain('buildDirectProxyCurlCommand');
+    expect(content).toContain('buildDirectProxyClientFields');
     expect(content).toContain('data-testid="proxy-direct-url-bar"');
     expect(content).toContain('data-testid="proxy-copy-direct-proxy-btn"');
-    expect(content).toContain('data-testid="proxy-copy-direct-export-btn"');
     expect(enContent).toContain('directProxy:');
     expect(zhContent).toContain('directProxy:');
     expect(enContent).toContain('lanNoAuthBadge:');
