@@ -7,5 +7,6 @@ coverage/
 src/shared/version.json
 .idea/
 data/gt-releases/
+.superpowers/
 
 

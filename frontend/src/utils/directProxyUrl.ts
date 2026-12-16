@@ -62,12 +62,28 @@ export function isLanHostname(hostname: string): boolean {
   return false;
 }
 
-export function buildDirectProxyUrl(options: {
+export interface DirectProxyUrlOptions {
   hostId: string;
   host: string;
   hostname: string;
+  protocol?: string;
   adminKey?: string;
-}): { url: string; displayUrl: string; isLan: boolean } {
+}
+
+export interface DirectProxyClientFields {
+  server: string;
+  port: string;
+  username: string;
+  password: string;
+  maskedPassword: string;
+  isLan: boolean;
+}
+
+export function buildDirectProxyUrl(options: DirectProxyUrlOptions): {
+  url: string;
+  displayUrl: string;
+  isLan: boolean;
+} {
   const isLan = isLanHostname(options.hostname);
   const encodedUser = encodeURIComponent(options.hostId);
   const key = options.adminKey;
@@ -82,16 +98,83 @@ export function buildDirectProxyUrl(options: {
   return { url, displayUrl, isLan };
 }
 
-export function buildDirectProxyExportCommand(options: {
-  hostId: string;
-  host: string;
-  hostname: string;
-  adminKey?: string;
-}): { command: string; displayCommand: string; isLan: boolean } {
+export function buildDirectProxyExportCommand(options: DirectProxyUrlOptions): {
+  command: string;
+  displayCommand: string;
+  isLan: boolean;
+} {
   const { url, displayUrl, isLan } = buildDirectProxyUrl(options);
   return {
     command: `export http_proxy="${url}" https_proxy="${url}"`,
     displayCommand: `export http_proxy="${displayUrl}" https_proxy="${displayUrl}"`,
     isLan,
   };
+}
+
+export function buildDirectProxyCurlCommand(options: DirectProxyUrlOptions): {
+  command: string;
+  displayCommand: string;
+  isLan: boolean;
+} {
+  const { url, displayUrl, isLan } = buildDirectProxyUrl(options);
+  return {
+    command: `curl -x "${url}" https://ifconfig.me`,
+    displayCommand: `curl -x "${displayUrl}" https://ifconfig.me`,
+    isLan,
+  };
+}
+
+export function buildDirectProxyClientFields(options: DirectProxyUrlOptions): DirectProxyClientFields {
+  const isLan = isLanHostname(options.hostname);
+  const rawHostname = (options.hostname || '').trim();
+  const ipv6HostnameMatch = /^\[([^\]]+)\]$/.exec(rawHostname);
+  const server = ipv6HostnameMatch ? ipv6HostnameMatch[1] : rawHostname;
+
+  const rawHost = (options.host || '').trim();
+  let port = '';
+  const bracketedHostMatch = /^\[([^\]]+)\](?::(\d+))?$/.exec(rawHost);
+  if (bracketedHostMatch) {
+    port = bracketedHostMatch[2] || '';
+  } else {
+    const firstColon = rawHost.indexOf(':');
+    const lastColon = rawHost.lastIndexOf(':');
+    if (firstColon !== -1 && firstColon === lastColon) {
+      const candidatePort = rawHost.slice(lastColon + 1);
+      if (/^\d+$/.test(candidatePort)) {
+        port = candidatePort;
+      }
+    }
+  }
+
+  if (!port) {
+    port = options.protocol === 'https:' ? '443' : '80';
+  }
+
+  const password = isLan || !options.adminKey ? '' : options.adminKey;
+  const maskedPassword = password === '' ? '' : '***';
+
+  return {
+    server,
+    port,
+    username: options.hostId,
+    password,
+    maskedPassword,
+    isLan,
+  };
+}
+
+export function buildPortForwardCommand(
+  hostId: string,
+  port: number,
+  address?: string
+): string | null {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return null;
+  }
+  const host = (address || '').trim() || '127.0.0.1';
+  const isDefaultHost =
+    host === '127.0.0.1' || host === '0.0.0.0' || host === '::' || host === '::1';
+  return isDefaultHost
+    ? `gt forward ${hostId} ${port}:${port}`
+    : `gt forward ${hostId} ${port}:${host}:${port}`;
 }

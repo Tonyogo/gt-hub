@@ -3,6 +3,9 @@ import * as path from 'path';
 import {
   buildDirectProxyUrl,
   buildDirectProxyExportCommand,
+  buildDirectProxyCurlCommand,
+  buildDirectProxyClientFields,
+  buildPortForwardCommand,
   isLanHostname,
 } from '../frontend/src/utils/directProxyUrl';
 
@@ -232,5 +235,119 @@ describe('Frontend TerminalProxyView & UnifiedTerminalView Integration', () => {
     expect(zhContent).toContain('copyDirectUrl:');
     expect(enContent).toContain('copyDirectExport:');
     expect(zhContent).toContain('copyDirectExport:');
+  });
+
+  it('buildDirectProxyCurlCommand formats LAN passwordless and WAN keyed/masked curl commands', () => {
+    const lanCurl = buildDirectProxyCurlCommand({
+      hostId: 'my-node',
+      host: '192.168.1.10:8000',
+      hostname: '192.168.1.10',
+      adminKey: 'secret',
+    });
+    expect(lanCurl).toEqual({
+      command: 'curl -x "http://my-node@192.168.1.10:8000" https://ifconfig.me',
+      displayCommand: 'curl -x "http://my-node@192.168.1.10:8000" https://ifconfig.me',
+      isLan: true,
+    });
+
+    const wanCurl = buildDirectProxyCurlCommand({
+      hostId: 'my-node',
+      host: 'hub.example.com:8000',
+      hostname: 'hub.example.com',
+      adminKey: 'p@ss:1',
+    });
+    expect(wanCurl).toEqual({
+      command: 'curl -x "http://my-node:p%40ss%3A1@hub.example.com:8000" https://ifconfig.me',
+      displayCommand: 'curl -x "http://my-node:***@hub.example.com:8000" https://ifconfig.me',
+      isLan: false,
+    });
+  });
+
+  it('buildDirectProxyClientFields extracts server/port/raw-username/password across LAN, WAN, implicit ports, and IPv6', () => {
+    const lanFields = buildDirectProxyClientFields({
+      hostId: 'my node/1',
+      host: '192.168.1.10:8000',
+      hostname: '192.168.1.10',
+      adminKey: 'secret',
+    });
+    expect(lanFields).toEqual({
+      server: '192.168.1.10',
+      port: '8000',
+      username: 'my node/1',
+      password: '',
+      maskedPassword: '',
+      isLan: true,
+    });
+
+    const wanHttpsFields = buildDirectProxyClientFields({
+      hostId: 'my-node',
+      host: 'hub.example.com',
+      hostname: 'hub.example.com',
+      protocol: 'https:',
+      adminKey: 'p@ss:1',
+    });
+    expect(wanHttpsFields).toEqual({
+      server: 'hub.example.com',
+      port: '443',
+      username: 'my-node',
+      password: 'p@ss:1',
+      maskedPassword: '***',
+      isLan: false,
+    });
+
+    const wanHttpNoKeyFields = buildDirectProxyClientFields({
+      hostId: 'my-node',
+      host: 'hub.example.com',
+      hostname: 'hub.example.com',
+      protocol: 'http:',
+    });
+    expect(wanHttpNoKeyFields).toEqual({
+      server: 'hub.example.com',
+      port: '80',
+      username: 'my-node',
+      password: '',
+      maskedPassword: '',
+      isLan: false,
+    });
+
+    const ipv6Explicit = buildDirectProxyClientFields({
+      hostId: 'my-node',
+      host: '[::1]:8000',
+      hostname: '[::1]',
+      adminKey: 'secret',
+    });
+    expect(ipv6Explicit).toEqual({
+      server: '::1',
+      port: '8000',
+      username: 'my-node',
+      password: '',
+      maskedPassword: '',
+      isLan: true,
+    });
+
+    const ipv6ImplicitHttps = buildDirectProxyClientFields({
+      hostId: 'my-node',
+      host: '[::1]',
+      hostname: '[::1]',
+      protocol: 'https:',
+      adminKey: 'secret',
+    });
+    expect(ipv6ImplicitHttps).toEqual({
+      server: '::1',
+      port: '443',
+      username: 'my-node',
+      password: '',
+      maskedPassword: '',
+      isLan: true,
+    });
+  });
+
+  it('buildPortForwardCommand formats loopback/wildcard vs non-loopback addresses and rejects invalid ports', () => {
+    expect(buildPortForwardCommand('n1', 3000, '127.0.0.1')).toBe('gt forward n1 3000:3000');
+    expect(buildPortForwardCommand('n1', 5432, '0.0.0.0')).toBe('gt forward n1 5432:5432');
+    expect(buildPortForwardCommand('n1', 8080, '10.0.0.5')).toBe('gt forward n1 8080:10.0.0.5:8080');
+    expect(buildPortForwardCommand('n1', 0, '127.0.0.1')).toBeNull();
+    expect(buildPortForwardCommand('n1', 70000, '127.0.0.1')).toBeNull();
+    expect(buildPortForwardCommand('n1', Number.NaN, '127.0.0.1')).toBeNull();
   });
 });
