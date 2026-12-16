@@ -408,4 +408,26 @@ describe('Frontend TerminalProxyView & UnifiedTerminalView Integration', () => {
       expect(zhContent).toContain(key);
     }
   });
+
+  it('verifies TunnelDiagnosticsPanel.tsx implements speedtest, outbound probe, and host-switch abort/reset guards', () => {
+    const diagPath = path.resolve(__dirname, '../frontend/src/components/terminal/proxy/TunnelDiagnosticsPanel.tsx');
+    expect(fs.existsSync(diagPath)).toBe(true);
+
+    const content = fs.readFileSync(diagPath, 'utf-8');
+    expect(content).toContain('export const TunnelDiagnosticsPanel');
+    expect(content).toContain('data-testid="speedtest-size-select"');
+    expect(content).toContain('data-testid="speedtest-start-btn"');
+    expect(content).toContain('data-testid="speedtest-probe-btn"');
+    expect(content).toContain('data-testid="speedtest-custom-probe-input"');
+    expect(content).toContain('/speedtest/ping');
+    expect(content).toContain('/speedtest/download');
+    expect(content).toContain('/speedtest/upload');
+    expect(content).toContain('/speedtest/probe');
+    expect(content).toContain('AbortController');
+    expect(content).toContain('activeHostIdRef');
+    expect(content).toContain('tabular-nums');
+    expect(content).toContain('ui-btn-primary');
+    expect(content).not.toMatch(/\bindigo-\d+/);
+    expect(content).not.toMatch(/\bslate-\d+/);
+  });
 });
