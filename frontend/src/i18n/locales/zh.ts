@@ -462,6 +462,7 @@ export const zh: Translations = {
     openNewTab: '新窗口打开',
     copyCliForward: '复制 gt forward',
     copyCliProxy: '复制 gt proxy',
+    copyDirectProxy: '复制直连代理',
     copied: '已复制到剪贴板',
     importCurl: '导入 cURL',
     curlPlaceholder: '粘贴复制的 curl 命令 (支持浏览器 DevTools / Postman 多行格式)...',

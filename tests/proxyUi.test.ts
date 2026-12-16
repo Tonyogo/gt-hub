@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { buildDirectProxyUrl, isLanHostname } from '../frontend/src/utils/directProxyUrl';
 
 describe('Frontend TerminalProxyView & UnifiedTerminalView Integration', () => {
   const unifiedPath = path.resolve(__dirname, '../frontend/src/components/UnifiedTerminalView.tsx');
@@ -110,5 +111,83 @@ describe('Frontend TerminalProxyView & UnifiedTerminalView Integration', () => {
     expect(content).not.toMatch(/\bindigo-\d+/);
     expect(content).not.toMatch(/\bslate-\d+/);
     expect(content).not.toContain('bg-[var(--bg-elevated)]/95');
+  });
+
+  it('buildDirectProxyUrl formats LAN passwordless and WAN keyed/masked URLs with proper encoding', () => {
+    for (const lanHost of ['localhost', '127.0.0.1', '192.168.1.10', '10.0.0.5', '172.16.0.2', '100.64.0.1', '[::1]']) {
+      expect(isLanHostname(lanHost)).toBe(true);
+    }
+
+    const lanRes = buildDirectProxyUrl({
+      hostId: 'my-node',
+      host: '192.168.1.10:8000',
+      hostname: '192.168.1.10',
+      adminKey: 'secret-key',
+    });
+    expect(lanRes).toEqual({
+      url: 'http://my-node@192.168.1.10:8000',
+      displayUrl: 'http://my-node@192.168.1.10:8000',
+      isLan: true,
+    });
+
+    const ipv6LanRes = buildDirectProxyUrl({
+      hostId: 'my-node',
+      host: '[::1]:8000',
+      hostname: '[::1]',
+      adminKey: 'secret-key',
+    });
+    expect(ipv6LanRes.isLan).toBe(true);
+    expect(ipv6LanRes.url).toBe('http://my-node@[::1]:8000');
+
+    const wanWithKey = buildDirectProxyUrl({
+      hostId: 'my-node',
+      host: 'hub.example.com:8000',
+      hostname: 'hub.example.com',
+      adminKey: 'p@ss:1',
+    });
+    expect(wanWithKey).toEqual({
+      url: 'http://my-node:p%40ss%3A1@hub.example.com:8000',
+      displayUrl: 'http://my-node:***@hub.example.com:8000',
+      isLan: false,
+    });
+
+    const wanIpWithKey = buildDirectProxyUrl({
+      hostId: 'my-node',
+      host: '203.0.113.5:8000',
+      hostname: '203.0.113.5',
+      adminKey: 'p@ss:1',
+    });
+    expect(wanIpWithKey.isLan).toBe(false);
+    expect(wanIpWithKey.url).toBe('http://my-node:p%40ss%3A1@203.0.113.5:8000');
+    expect(wanIpWithKey.displayUrl).toBe('http://my-node:***@203.0.113.5:8000');
+
+    const wanNoKey = buildDirectProxyUrl({
+      hostId: 'my-node',
+      host: 'hub.example.com:8000',
+      hostname: 'hub.example.com',
+    });
+    expect(wanNoKey).toEqual({
+      url: 'http://my-node@hub.example.com:8000',
+      displayUrl: 'http://my-node@hub.example.com:8000',
+      isLan: false,
+    });
+
+    const specialChars = buildDirectProxyUrl({
+      hostId: 'my node/1',
+      host: '127.0.0.1:8000',
+      hostname: '127.0.0.1',
+    });
+    expect(specialChars.url).toBe('http://my%20node%2F1@127.0.0.1:8000');
+  });
+
+  it('verifies TerminalProxyView.tsx integrates buildDirectProxyUrl and direct proxy copy button', () => {
+    const content = fs.readFileSync(proxyViewPath, 'utf-8');
+    const enContent = fs.readFileSync(enLocalePath, 'utf-8');
+    const zhContent = fs.readFileSync(zhLocalePath, 'utf-8');
+
+    expect(content).toContain('buildDirectProxyUrl');
+    expect(content).toContain('data-testid="proxy-copy-direct-proxy-btn"');
+    expect(enContent).toContain('copyDirectProxy:');
+    expect(zhContent).toContain('copyDirectProxy:');
   });
 });

@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/LanguageContext';
 import { apiFetch, getStoredAdminKey } from '../../utils/apiClient';
+import { buildDirectProxyUrl } from '../../utils/directProxyUrl';
 import { isCurlCommandText, parseCurlCommand } from '../../utils/curlParser';
 import { TerminalEmptyState } from './components/TerminalEmptyState';
 import { ToastPortal } from '../ui/ToastPortal';
@@ -300,6 +301,20 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
       setCopiedCli('proxy');
       setTimeout(() => setCopiedCli(null), 2000);
       showToast(`${t('proxy.copied', '已复制')}: ${cmd}`, 'success');
+    };
+
+    const handleCopyDirectProxy = () => {
+      if (!activeHostId) return;
+      const { url, displayUrl } = buildDirectProxyUrl({
+        hostId: activeHostId,
+        host: window.location.host,
+        hostname: window.location.hostname,
+        adminKey: adminKey || getStoredAdminKey() || undefined,
+      });
+      navigator.clipboard.writeText(url);
+      setCopiedCli('direct-proxy');
+      setTimeout(() => setCopiedCli(null), 2000);
+      showToast(`${t('proxy.copied', '已复制')}: ${displayUrl}`, 'success');
     };
 
     const handleCopySpeedtest = () => {
@@ -733,6 +748,30 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
               >
                 {copiedCli === 'proxy' ? <Check className="w-3 h-3 text-[var(--status-success-text)]" /> : <Copy className="w-3 h-3 text-[var(--accent-text)]" />}
                 <span className="font-mono">{t('proxy.copyCliProxy', '复制 gt proxy')}</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="proxy-copy-direct-proxy-btn"
+                onClick={handleCopyDirectProxy}
+                className="ui-btn-secondary flex items-center space-x-1 px-2 py-1 text-[11px] cursor-pointer"
+                title={
+                  activeHostId
+                    ? buildDirectProxyUrl({
+                        hostId: activeHostId,
+                        host: window.location.host,
+                        hostname: window.location.hostname,
+                        adminKey: adminKey || getStoredAdminKey() || undefined,
+                      }).displayUrl
+                    : ''
+                }
+              >
+                {copiedCli === 'direct-proxy' ? (
+                  <Check className="w-3 h-3 text-[var(--status-success-text)]" />
+                ) : (
+                  <Copy className="w-3 h-3 text-[var(--accent-text)]" />
+                )}
+                <span className="font-mono">{t('proxy.copyDirectProxy', '复制直连代理')}</span>
               </button>
             </div>
           </div>

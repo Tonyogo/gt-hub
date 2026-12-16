@@ -460,6 +460,7 @@ export const en = {
     openNewTab: 'Open in New Tab',
     copyCliForward: 'Copy gt forward',
     copyCliProxy: 'Copy gt proxy',
+    copyDirectProxy: 'Copy Direct Proxy',
     copied: 'Copied to clipboard',
     importCurl: 'Import cURL',
     curlPlaceholder: 'Paste copied curl command here (supports DevTools / Postman multiline format)...',
