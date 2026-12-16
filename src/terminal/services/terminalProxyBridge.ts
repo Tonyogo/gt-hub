@@ -1,6 +1,5 @@
 import http from 'http';
 import { URL } from 'url';
-import { Request, Response } from 'express';
 import { RawData } from 'ws';
 import logger from '../../utils/logger';
 import { terminalHostManager } from './terminalHostManager';
@@ -56,18 +55,44 @@ const HOP_BY_HOP_HEADERS = new Set([
   'proxy-connection',
 ]);
 
+function writeJsonResponse(res: http.ServerResponse, statusCode: number, payload: Record<string, unknown>): void {
+  if (!res || res.headersSent || res.writableEnded) return;
+  try {
+    res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(payload));
+  } catch {}
+}
+
 export interface HttpProxyRequestOptions {
   hostId: string;
   targetUrl: string;
   timeoutMs?: number;
   insecure?: boolean;
+  preserveCustomHeaders?: boolean;
 }
+
+export interface TcpStreamConsumer {
+  onConnected?: () => void;
+  onData: (payload: Buffer, rawBuf?: Buffer) => void;
+  onClose: (error?: string, code?: string) => void;
+}
+
+export interface LocalTcpStreamHandle {
+  streamId: string;
+  write: (chunk: Buffer) => boolean;
+  getBufferedAmount: () => number;
+  close: () => void;
+}
+
+export type OpenLocalTcpStreamResult =
+  | { ok: true; handle: LocalTcpStreamHandle }
+  | { ok: false; status: number; error: string; code: string };
 
 interface ActiveHttpRequestState {
   reqId: string;
   hostId: string;
-  req: Request;
-  res: Response;
+  req: http.IncomingMessage;
+  res: http.ServerResponse;
   agentWs: any;
   dataChannel?: AgentDataChannel;
   downstreamPaused?: boolean;
@@ -77,7 +102,8 @@ interface ActiveHttpRequestState {
 interface ActiveTcpStreamState {
   streamId: string;
   hostId: string;
-  cliWs: any;
+  consumer: TcpStreamConsumer;
+  cliWs?: any;
   agentWs: any;
   dataChannel?: AgentDataChannel;
 }
@@ -366,21 +392,10 @@ export class TerminalProxyBridge {
     for (const streamId of Array.from(channel.tcpStreams)) {
       const state = this.getTcpStream(channel.hostId, streamId);
       if (state && state.dataChannel === channel) {
-        if (state.cliWs && state.cliWs.readyState === 1) {
-          try {
-            sendControlFrame(
-              state.cliWs,
-              {
-                type: 'proxy_tcp_close',
-                streamId,
-                error: 'Proxy data channel disconnected',
-                code: 'ECONNRESET',
-              },
-              channel.hostId
-            );
-          } catch {}
-        }
         this.cleanupTcpStream(state.hostId, streamId);
+        try {
+          state.consumer.onClose('Proxy data channel disconnected', 'ECONNRESET');
+        } catch {}
       }
     }
     channel.tcpStreams.clear();
@@ -390,12 +405,10 @@ export class TerminalProxyBridge {
       if (state && state.dataChannel === channel) {
         this.cleanupHttpRequest(reqId, state);
         if (!state.res.headersSent) {
-          try {
-            state.res.status(502).json({
-              error: 'Proxy data channel disconnected unexpectedly',
-              code: 'ECONNRESET',
-            });
-          } catch {}
+          writeJsonResponse(state.res, 502, {
+            error: 'Proxy data channel disconnected unexpectedly',
+            code: 'ECONNRESET',
+          });
         } else {
           try {
             state.res.destroy();
@@ -445,19 +458,145 @@ export class TerminalProxyBridge {
     }
   }
 
-  public handleHttpProxyRequest(req: Request, res: Response, options: HttpProxyRequestOptions): void {
+  public openLocalTcpStream(
+    hostId: string,
+    targetHost: string,
+    targetPort: number,
+    consumer: TcpStreamConsumer
+  ): OpenLocalTcpStreamResult {
+    const trimmedHost = typeof targetHost === 'string' ? targetHost.trim() : '';
+    if (!trimmedHost || !Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Invalid target host or port',
+        code: 'EINVAL',
+      };
+    }
+
+    const canonicalHostId = terminalHostManager.resolveCanonicalHostId(hostId);
+    const host = canonicalHostId ? terminalHostManager.getHost(canonicalHostId) : null;
+    const session = canonicalHostId ? terminalHostManager.getSession(canonicalHostId) : null;
+    const agentWs = session?.getAgentWs();
+
+    if (!canonicalHostId || !host) {
+      return {
+        ok: false,
+        status: 404,
+        error: `Host '${hostId}' not found`,
+        code: 'ENOENT',
+      };
+    }
+
+    if (host.status !== 'online' || !agentWs || agentWs.readyState !== 1) {
+      return {
+        ok: false,
+        status: 502,
+        error: `Agent '${hostId}' is offline`,
+        code: 'EHOSTUNREACH',
+      };
+    }
+
+    const dataChannel = this.selectAgentChannelForProxy(canonicalHostId);
+    const targetAgentWs = dataChannel ? dataChannel.ws : agentWs;
+
+    let streamId = `lpx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    let streamKey = this.tcpStreamKey(canonicalHostId, streamId);
+    while (this.activeTcpStreams.has(streamKey)) {
+      streamId = `lpx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      streamKey = this.tcpStreamKey(canonicalHostId, streamId);
+    }
+
+    this.activeTcpStreams.set(streamKey, {
+      streamId,
+      hostId: canonicalHostId,
+      consumer,
+      agentWs: targetAgentWs,
+      dataChannel: dataChannel ?? undefined,
+    });
+
+    if (dataChannel) {
+      dataChannel.tcpStreams.add(streamId);
+    }
+
+    if (!this.hostToTcpStreams.has(canonicalHostId)) {
+      this.hostToTcpStreams.set(canonicalHostId, new Set());
+    }
+    this.hostToTcpStreams.get(canonicalHostId)!.add(streamId);
+
+    const sent = sendControlFrame(
+      targetAgentWs,
+      {
+        type: 'proxy_tcp_connect',
+        streamId,
+        host: trimmedHost,
+        port: targetPort,
+      },
+      canonicalHostId
+    );
+
+    if (!sent) {
+      this.cleanupTcpStream(canonicalHostId, streamId);
+      return {
+        ok: false,
+        status: 502,
+        error: `Failed to dispatch proxy connect to agent '${hostId}'`,
+        code: 'ECONNRESET',
+      };
+    }
+
+    let closed = false;
+    const handle: LocalTcpStreamHandle = {
+      streamId,
+      write: (chunk: Buffer): boolean => {
+        if (closed || !this.activeTcpStreams.has(streamKey)) {
+          return false;
+        }
+        if (!targetAgentWs || targetAgentWs.readyState !== 1) {
+          return false;
+        }
+        if (chunk && chunk.length > 0) {
+          this.sendChunked(targetAgentWs, BIN_MSG_TYPE.PROXY_TCP_DATA, streamId, chunk);
+        }
+        const buffered = typeof targetAgentWs.bufferedAmount === 'number' ? targetAgentWs.bufferedAmount : 0;
+        return buffered < 512 * 1024;
+      },
+      getBufferedAmount: (): number => {
+        return typeof targetAgentWs?.bufferedAmount === 'number' ? targetAgentWs.bufferedAmount : 0;
+      },
+      close: (): void => {
+        if (closed) return;
+        closed = true;
+        const stillActive = this.activeTcpStreams.has(streamKey);
+        this.cleanupTcpStream(canonicalHostId, streamId);
+        if (stillActive && targetAgentWs && targetAgentWs.readyState === 1) {
+          try {
+            sendControlFrame(targetAgentWs, { type: 'proxy_tcp_close', streamId }, canonicalHostId);
+          } catch {}
+        }
+      },
+    };
+
+    return { ok: true, handle };
+  }
+
+  public handleHttpProxyRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    options: HttpProxyRequestOptions
+  ): void {
     const canonicalHostId = terminalHostManager.resolveCanonicalHostId(options.hostId);
     const host = canonicalHostId ? terminalHostManager.getHost(canonicalHostId) : null;
     const session = canonicalHostId ? terminalHostManager.getSession(canonicalHostId) : null;
     const agentWs = session?.getAgentWs();
 
     if (!canonicalHostId || !host) {
-      res.status(404).json({ error: `Host '${options.hostId}' not found` });
+      writeJsonResponse(res, 404, { error: `Host '${options.hostId}' not found` });
       return;
     }
 
     if (host.status !== 'online' || !agentWs || agentWs.readyState !== 1) {
-      res.status(502).json({ error: `Agent '${options.hostId}' is offline` });
+      writeJsonResponse(res, 502, { error: `Agent '${options.hostId}' is offline` });
       return;
     }
 
@@ -465,7 +604,7 @@ export class TerminalProxyBridge {
     try {
       parsedUrl = new URL(options.targetUrl);
     } catch (err: any) {
-      res.status(400).json({ error: `Invalid target URL: ${err.message}` });
+      writeJsonResponse(res, 400, { error: `Invalid target URL: ${err.message}` });
       return;
     }
 
@@ -475,7 +614,7 @@ export class TerminalProxyBridge {
     for (const [key, value] of Object.entries(req.headers)) {
       const lowerKey = key.toLowerCase();
       if (HOP_BY_HOP_HEADERS.has(lowerKey)) continue;
-      if (lowerKey === 'x-admin-key' || lowerKey.startsWith('x-gt-')) continue;
+      if (!options.preserveCustomHeaders && (lowerKey === 'x-admin-key' || lowerKey.startsWith('x-gt-'))) continue;
       if (lowerKey === 'cookie') {
         const sanitized = stripProxySessionCookie(value);
         if (sanitized) {
@@ -565,7 +704,7 @@ export class TerminalProxyBridge {
       );
     } catch (err: any) {
       cleanup();
-      res.status(502).json({ error: `Failed to dispatch proxy request to agent: ${err.message}` });
+      writeJsonResponse(res, 502, { error: `Failed to dispatch proxy request to agent: ${err.message}` });
       return;
     }
 
@@ -683,16 +822,9 @@ export class TerminalProxyBridge {
 
     if (decoded.msgType === BIN_MSG_TYPE.PROXY_TCP_DATA) {
       const state = this.getTcpStream(canonicalHostId, decoded.id);
-      if (state && matchesHost(state.hostId) && state.cliWs && state.cliWs.readyState === 1) {
+      if (state && matchesHost(state.hostId)) {
         try {
-          sendWsSafe(
-            state.cliWs,
-            rawBuf ?? encodeBinaryPacket(BIN_MSG_TYPE.PROXY_TCP_DATA, decoded.id, decoded.payload),
-            {
-              binary: true,
-              compress: false,
-            }
-          );
+          state.consumer.onData(decoded.payload, rawBuf);
         } catch {}
       }
       return true;
@@ -756,7 +888,7 @@ export class TerminalProxyBridge {
             let status = 502;
             if (control.code === 'ETIMEDOUT') status = 504;
             else if (control.code === 'EACCES') status = 403;
-            res.status(status).json({ error: control.error, code: control.code });
+            writeJsonResponse(res, status, { error: control.error, code: control.code });
           } else {
             res.destroy();
           }
@@ -769,9 +901,9 @@ export class TerminalProxyBridge {
 
     if (control.type === 'proxy_tcp_connected') {
       const state = typeof control.streamId === 'string' ? this.getTcpStream(canonicalHostId, control.streamId) : undefined;
-      if (state && matchesHost(state.hostId) && state.cliWs && state.cliWs.readyState === 1) {
+      if (state && matchesHost(state.hostId)) {
         try {
-          sendControlFrame(state.cliWs, control, state.hostId);
+          state.consumer.onConnected?.();
         } catch {}
       }
       return true;
@@ -780,12 +912,10 @@ export class TerminalProxyBridge {
     if (control.type === 'proxy_tcp_close') {
       const state = typeof control.streamId === 'string' ? this.getTcpStream(canonicalHostId, control.streamId) : undefined;
       if (state && matchesHost(state.hostId)) {
-        if (state.cliWs && state.cliWs.readyState === 1) {
-          try {
-            sendControlFrame(state.cliWs, control, state.hostId);
-          } catch {}
-        }
         this.cleanupTcpStream(state.hostId, control.streamId);
+        try {
+          state.consumer.onClose(control.error, control.code);
+        } catch {}
       }
       return true;
     }
@@ -996,9 +1126,47 @@ export class TerminalProxyBridge {
           const dataChannel = this.selectAgentChannelForProxy(canonicalHostId);
           const targetAgentWs = dataChannel ? dataChannel.ws : currentAgentWs;
 
+          const consumer: TcpStreamConsumer = {
+            onConnected: () => {
+              if (ws.readyState === 1) {
+                try {
+                  sendControlFrame(ws, { type: 'proxy_tcp_connected', streamId }, canonicalHostId);
+                } catch {}
+              }
+            },
+            onData: (payload: Buffer, rawBuf?: Buffer) => {
+              if (ws.readyState === 1) {
+                try {
+                  sendWsSafe(
+                    ws,
+                    rawBuf ?? encodeBinaryPacket(BIN_MSG_TYPE.PROXY_TCP_DATA, streamId, payload),
+                    {
+                      binary: true,
+                      compress: false,
+                    }
+                  );
+                } catch {}
+              }
+            },
+            onClose: (error?: string, code?: string) => {
+              if (ws.readyState === 1) {
+                const payload: Record<string, any> = {
+                  type: 'proxy_tcp_close',
+                  streamId,
+                };
+                if (error !== undefined) payload.error = error;
+                if (code !== undefined) payload.code = code;
+                try {
+                  sendControlFrame(ws, payload, canonicalHostId);
+                } catch {}
+              }
+            },
+          };
+
           this.activeTcpStreams.set(streamKey, {
             streamId,
             hostId: canonicalHostId,
+            consumer,
             cliWs: ws,
             agentWs: targetAgentWs,
             dataChannel: dataChannel ?? undefined,
@@ -1074,9 +1242,11 @@ export class TerminalProxyBridge {
       if (hostSet.size === 0) this.hostToTcpStreams.delete(state.hostId);
     }
 
-    const cliSet = this.cliToTcpStreams.get(state.cliWs);
-    if (cliSet) {
-      cliSet.delete(streamId);
+    if (state.cliWs) {
+      const cliSet = this.cliToTcpStreams.get(state.cliWs);
+      if (cliSet) {
+        cliSet.delete(streamId);
+      }
     }
   }
 
@@ -1118,7 +1288,7 @@ export class TerminalProxyBridge {
               state.reqPauseTimer = undefined;
             }
             if (!state.res.headersSent) {
-              state.res.status(502).json({
+              writeJsonResponse(state.res, 502, {
                 error: 'Agent disconnected unexpectedly',
                 code: 'ECONNRESET',
               });
@@ -1136,19 +1306,10 @@ export class TerminalProxyBridge {
         for (const streamId of Array.from(streamIds)) {
           const state = this.getTcpStream(targetHostId, streamId);
           if (state) {
-            if (state.cliWs && state.cliWs.readyState === 1) {
-              sendControlFrame(
-                state.cliWs,
-                {
-                  type: 'proxy_tcp_close',
-                  streamId,
-                  error: 'Agent disconnected',
-                  code: 'ECONNRESET',
-                },
-                targetHostId
-              );
-            }
             this.cleanupTcpStream(state.hostId, streamId);
+            try {
+              state.consumer.onClose('Agent disconnected', 'ECONNRESET');
+            } catch {}
           }
         }
         this.hostToTcpStreams.delete(targetHostId);
