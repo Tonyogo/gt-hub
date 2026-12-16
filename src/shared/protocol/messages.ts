@@ -5,6 +5,8 @@ export interface ProtocolCapabilities {
   stdinEof?: boolean;
   binaryStdin?: boolean;
   binaryExec?: boolean;
+  proxyDataChannels?: boolean;
+  maxProxyChunk?: number;
 }
 
 export interface BaseWsMessage {
@@ -71,6 +73,8 @@ export interface WsRegisteredMessage extends BaseWsMessage {
   status?: 'online';
   protocolVersion?: number;
   capabilities?: ProtocolCapabilities;
+  proxyDataSessionId?: string;
+  recommendedDataChannels?: number;
 }
 
 export interface WsRejectedMessage extends BaseWsMessage {

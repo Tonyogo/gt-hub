@@ -70,6 +70,7 @@ export class TerminalProxyBridge {
   private activeTcpStreams = new Map<string, ActiveTcpStreamState>();
   private hostToTcpStreams = new Map<string, Set<string>>();
   private cliToTcpStreams = new Map<any, Set<string>>();
+  private hostProxyDataSession = new Map<string, string>();
 
   private pendingPortListRpcs = new Map<
     string,
@@ -109,6 +110,50 @@ export class TerminalProxyBridge {
       }) => void;
     }
   >();
+
+  public registerAgentSession(hostId: string, sessionId: string | null): void {
+    const canonicalHostId = this.resolveCanonicalHost(hostId);
+    if (sessionId) {
+      this.hostProxyDataSession.set(canonicalHostId, sessionId);
+    } else {
+      this.hostProxyDataSession.delete(canonicalHostId);
+      if (canonicalHostId !== hostId) {
+        this.hostProxyDataSession.delete(hostId);
+      }
+    }
+  }
+
+  public handleAgentDataConnection(ws: any, req: http.IncomingMessage): void {
+    if (req.socket && typeof (req.socket as any).setNoDelay === 'function') {
+      (req.socket as any).setNoDelay(true);
+    }
+    if (req.socket && typeof (req.socket as any).setKeepAlive === 'function') {
+      (req.socket as any).setKeepAlive(true, 10000);
+    }
+
+    const parsedUrl = new URL(req.url || '', `http://${req.headers.host || 'localhost'}`);
+    const rawHostId = (parsedUrl.searchParams.get('hostId') || parsedUrl.searchParams.get('id') || '').trim();
+    const sessionId = (parsedUrl.searchParams.get('sessionId') || '').trim();
+    const canonicalHostId = this.resolveCanonicalHost(rawHostId);
+
+    if (
+      !rawHostId ||
+      !canonicalHostId ||
+      !terminalHostManager.isAgentOnline(canonicalHostId) ||
+      !sessionId ||
+      this.hostProxyDataSession.get(canonicalHostId) !== sessionId
+    ) {
+      try {
+        ws.close(1008, 'Invalid or expired proxy data session');
+      } catch {}
+      return;
+    }
+
+    const binaryControlParam = parsedUrl.searchParams.get('binaryControl');
+    if (binaryControlParam === '1' || binaryControlParam === 'true') {
+      (ws as any)._binaryControl = true;
+    }
+  }
 
   private tcpStreamKey(hostId: string, streamId: string): string {
     return `${hostId}\0${streamId}`;
@@ -754,6 +799,8 @@ export class TerminalProxyBridge {
 
   public handleAgentDisconnected(hostId: string): void {
     const canonicalHostId = this.resolveCanonicalHost(hostId);
+    this.hostProxyDataSession.delete(hostId);
+    this.hostProxyDataSession.delete(canonicalHostId);
     const hostKeys = canonicalHostId !== hostId ? [hostId, canonicalHostId] : [hostId];
 
     for (const targetHostId of hostKeys) {

@@ -84,6 +84,8 @@ describe('gt Protocol Standardization (v2)', () => {
         framedTerminal: false,
         stdinEof: false,
         binaryExec: false,
+        proxyDataChannels: false,
+        maxProxyChunk: 32768,
       });
 
       const v2 = negotiateProtocolCapabilities(
@@ -96,6 +98,8 @@ describe('gt Protocol Standardization (v2)', () => {
         framedTerminal: true,
         stdinEof: true,
         binaryExec: true,
+        proxyDataChannels: false,
+        maxProxyChunk: 32768,
       });
 
       const capped = negotiateProtocolCapabilities(new URLSearchParams('protocolVersion=99'));

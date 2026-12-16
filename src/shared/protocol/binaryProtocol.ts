@@ -290,6 +290,8 @@ export function negotiateProtocolCapabilities(searchParams: URLSearchParams): Pr
   };
   const rawVer = parseInt(searchParams.get('protocolVersion') || '1', 10);
   const protocolVersion = !isNaN(rawVer) && rawVer >= 1 ? Math.min(rawVer, PROTOCOL_VERSION) : 1;
+  const rawChunk = parseInt(searchParams.get('maxProxyChunk') || '', 10);
+  const maxProxyChunk = !isNaN(rawChunk) ? Math.min(65536, Math.max(32768, rawChunk)) : 32768;
   return {
     protocolVersion,
     binaryControl: parseBool('binaryControl'),
@@ -297,5 +299,7 @@ export function negotiateProtocolCapabilities(searchParams: URLSearchParams): Pr
     framedTerminal: parseBool('framedTerminal'),
     stdinEof: protocolVersion >= 2 || parseBool('stdinEof'),
     binaryExec: protocolVersion >= 2 || parseBool('binaryExec'),
+    proxyDataChannels: parseBool('proxyDataChannels'),
+    maxProxyChunk,
   };
 }

@@ -1,4 +1,5 @@
 import http from 'http';
+import crypto from 'crypto';
 import { URL } from 'url';
 import { WebSocketServer, WebSocket, RawData } from 'ws';
 import config from '../../../config/default';
@@ -59,6 +60,7 @@ export function setupTerminalWebSocket(
   const agentHeartbeatTimers = new Set<NodeJS.Timeout>();
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: TERMINAL_WS_DEFLATE_OPTIONS });
   const agentWss = new WebSocketServer({ noServer: true, perMessageDeflate: TERMINAL_WS_DEFLATE_OPTIONS });
+  const agentDataWss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
   const execWss = new WebSocketServer({ noServer: true, perMessageDeflate: TERMINAL_WS_DEFLATE_OPTIONS });
   const proxyWss = new WebSocketServer({ noServer: true, perMessageDeflate: TERMINAL_WS_DEFLATE_OPTIONS });
 
@@ -81,10 +83,11 @@ export function setupTerminalWebSocket(
     const pathname = parsedUrl.pathname.replace(/\/+$/, '');
     const isClientWs = pathname === '/api/terminal/ws' || pathname === '/api/admin/terminal/ws';
     const isAgentWs = pathname === '/api/terminal/agent-ws' || pathname === '/api/admin/terminal/agent-ws';
+    const isAgentDataWs = pathname === '/api/terminal/agent-data-ws' || pathname === '/api/admin/terminal/agent-data-ws';
     const isExecWs = pathname === '/api/terminal/exec-ws' || pathname === '/api/admin/terminal/exec-ws';
     const isProxyWs = pathname === '/api/terminal/proxy-ws' || pathname === '/api/admin/terminal/proxy-ws';
 
-    if (!isClientWs && !isAgentWs && !isExecWs && !isProxyWs) {
+    if (!isClientWs && !isAgentWs && !isAgentDataWs && !isExecWs && !isProxyWs) {
       return;
     }
 
@@ -132,12 +135,19 @@ export function setupTerminalWebSocket(
       agentWss.handleUpgrade(req, socket, head, (ws) => {
         agentWss.emit('connection', ws, req);
       });
+    } else if (isAgentDataWs) {
+      agentDataWss.handleUpgrade(req, socket, head, (ws) => {
+        terminalProxyBridge.handleAgentDataConnection(ws, req);
+      });
     } else if (isExecWs) {
       execWss.handleUpgrade(req, socket, head, (ws) => {
         terminalExecBridge.handleCliConnection(ws, req);
       });
     } else if (isProxyWs) {
       proxyWss.handleUpgrade(req, socket, head, (ws) => {
+        if (req.socket && typeof (req.socket as any).setNoDelay === 'function') {
+          (req.socket as any).setNoDelay(true);
+        }
         terminalProxyBridge.handleCliConnection(ws, req);
       });
     } else {
@@ -154,7 +164,7 @@ export function setupTerminalWebSocket(
       clearInterval(timer);
     }
     agentHeartbeatTimers.clear();
-    const allServers = [wss, agentWss, execWss, proxyWss];
+    const allServers = [wss, agentWss, agentDataWss, execWss, proxyWss];
     for (const wsServer of allServers) {
       for (const client of wsServer.clients) {
         try {
@@ -171,6 +181,7 @@ export function setupTerminalWebSocket(
     try {
       closeAllClients(1001, 'Server shutting down');
       agentWss.close();
+      agentDataWss.close();
       execWss.close();
       proxyWss.close();
     } catch {}
@@ -181,6 +192,9 @@ export function setupTerminalWebSocket(
   agentWss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
     if (req.socket && typeof (req.socket as any).setKeepAlive === 'function') {
       (req.socket as any).setKeepAlive(true, 10000);
+    }
+    if (req.socket && typeof (req.socket as any).setNoDelay === 'function') {
+      (req.socket as any).setNoDelay(true);
     }
     const parsedUrl = new URL(req.url || '', `http://${req.headers.host || 'localhost'}`);
     const rawHostId = parsedUrl.searchParams.get('hostId') || parsedUrl.searchParams.get('id') || '';
@@ -235,22 +249,35 @@ export function setupTerminalWebSocket(
 
     const host = regResult.host!;
     logger.info(`[TerminalWS:Agent] Agent connected: ${hostId} (${host.name}) from ${ip}`);
-    sendControlFrame(
-      ws,
-      {
-        type: 'registered',
-        hostId,
-        name: host.name,
-        status: 'online',
-        protocolVersion: PROTOCOL_VERSION,
-        capabilities: {
-          binaryControl: Boolean((ws as any)._binaryControl),
-          binaryFile: Boolean((ws as any)._binaryFile),
-          framedTerminal: Boolean((ws as any)._framedTerminal),
-        },
-      },
-      hostId
-    );
+    const proxyDataSessionId = caps.proxyDataChannels
+      ? `pds-${crypto.randomBytes(12).toString('hex')}`
+      : null;
+    terminalProxyBridge.registerAgentSession(hostId, proxyDataSessionId);
+
+    const registeredCapabilities: Record<string, any> = {
+      binaryControl: Boolean((ws as any)._binaryControl),
+      binaryFile: Boolean((ws as any)._binaryFile),
+      framedTerminal: Boolean((ws as any)._framedTerminal),
+    };
+    if (caps.proxyDataChannels) {
+      registeredCapabilities.proxyDataChannels = true;
+      registeredCapabilities.maxProxyChunk = caps.maxProxyChunk;
+    }
+
+    const registeredPayload: Record<string, any> = {
+      type: 'registered',
+      hostId,
+      name: host.name,
+      status: 'online',
+      protocolVersion: PROTOCOL_VERSION,
+      capabilities: registeredCapabilities,
+    };
+    if (proxyDataSessionId) {
+      registeredPayload.proxyDataSessionId = proxyDataSessionId;
+      registeredPayload.recommendedDataChannels = 4;
+    }
+
+    sendControlFrame(ws, registeredPayload, hostId);
     terminalCronService.syncOnConnect(hostId);
 
     let lastTouch = 0;
