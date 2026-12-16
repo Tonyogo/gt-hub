@@ -11,6 +11,7 @@ import {
   decodeBinaryPacket,
   decodeControlJsonPacket,
   isBinaryMessageFrame,
+  isValidControlPayload,
   sendControlFrame,
   sendWsSafe,
 } from '../../shared/protocol/binaryProtocol';
@@ -28,6 +29,20 @@ export function stripProxySessionCookie(cookieHeader: string | string[] | undefi
 }
 
 const MAX_CHUNK_BYTES = 32 * 1024;
+const MAX_DATA_CHANNELS_PER_HOST = 16;
+const DATA_CHANNEL_HEARTBEAT_INTERVAL_MS = 30000;
+const DATA_CHANNEL_HEARTBEAT_TIMEOUT_MS = 75000;
+
+export interface AgentDataChannel {
+  ws: any;
+  hostId: string;
+  sessionId: string;
+  channelId: string;
+  tcpStreams: Set<string>;
+  httpRequests: Set<string>;
+  heartbeatTimer?: NodeJS.Timeout;
+  disconnected?: boolean;
+}
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -53,6 +68,8 @@ interface ActiveHttpRequestState {
   hostId: string;
   req: Request;
   res: Response;
+  agentWs: any;
+  dataChannel?: AgentDataChannel;
   downstreamPaused?: boolean;
   reqPauseTimer?: NodeJS.Timeout;
 }
@@ -61,6 +78,8 @@ interface ActiveTcpStreamState {
   streamId: string;
   hostId: string;
   cliWs: any;
+  agentWs: any;
+  dataChannel?: AgentDataChannel;
 }
 
 export class TerminalProxyBridge {
@@ -71,6 +90,7 @@ export class TerminalProxyBridge {
   private hostToTcpStreams = new Map<string, Set<string>>();
   private cliToTcpStreams = new Map<any, Set<string>>();
   private hostProxyDataSession = new Map<string, string>();
+  private hostDataChannels = new Map<string, Set<AgentDataChannel>>();
 
   private pendingPortListRpcs = new Map<
     string,
@@ -113,6 +133,20 @@ export class TerminalProxyBridge {
 
   public registerAgentSession(hostId: string, sessionId: string | null): void {
     const canonicalHostId = this.resolveCanonicalHost(hostId);
+    const channels = this.hostDataChannels.get(canonicalHostId);
+    if (channels) {
+      for (const ch of Array.from(channels)) {
+        if (!sessionId || ch.sessionId !== sessionId) {
+          this.handleAgentDataChannelDisconnected(ch);
+          try {
+            if (ch.ws && (ch.ws.readyState === 1 || ch.ws.readyState === 0)) {
+              ch.ws.close(1001, 'Agent session superseded');
+            }
+          } catch {}
+        }
+      }
+    }
+
     if (sessionId) {
       this.hostProxyDataSession.set(canonicalHostId, sessionId);
     } else {
@@ -121,6 +155,44 @@ export class TerminalProxyBridge {
         this.hostProxyDataSession.delete(hostId);
       }
     }
+  }
+
+  public getDataChannelCount(hostId: string): number {
+    const canonicalHostId = this.resolveCanonicalHost(hostId);
+    const activeSessionId = this.hostProxyDataSession.get(canonicalHostId);
+    const channels = this.hostDataChannels.get(canonicalHostId);
+    if (!channels) return 0;
+    let count = 0;
+    for (const ch of channels) {
+      if (!ch.disconnected && ch.ws?.readyState === 1 && (!activeSessionId || ch.sessionId === activeSessionId)) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private selectAgentChannelForProxy(hostId: string): AgentDataChannel | null {
+    const canonicalHostId = this.resolveCanonicalHost(hostId);
+    const activeSessionId = this.hostProxyDataSession.get(canonicalHostId);
+    const channels = this.hostDataChannels.get(canonicalHostId);
+    if (!channels || channels.size === 0) return null;
+
+    let best: AgentDataChannel | null = null;
+    let bestLoad = Infinity;
+    let bestBuffered = Infinity;
+
+    for (const ch of channels) {
+      if (ch.disconnected || ch.ws?.readyState !== 1) continue;
+      if (activeSessionId && ch.sessionId !== activeSessionId) continue;
+      const load = ch.tcpStreams.size + ch.httpRequests.size;
+      const buffered = typeof ch.ws.bufferedAmount === 'number' ? ch.ws.bufferedAmount : 0;
+      if (load < bestLoad || (load === bestLoad && buffered < bestBuffered)) {
+        best = ch;
+        bestLoad = load;
+        bestBuffered = buffered;
+      }
+    }
+    return best;
   }
 
   public handleAgentDataConnection(ws: any, req: http.IncomingMessage): void {
@@ -134,17 +206,20 @@ export class TerminalProxyBridge {
     const parsedUrl = new URL(req.url || '', `http://${req.headers.host || 'localhost'}`);
     const rawHostId = (parsedUrl.searchParams.get('hostId') || parsedUrl.searchParams.get('id') || '').trim();
     const sessionId = (parsedUrl.searchParams.get('sessionId') || '').trim();
+    const channelId = (parsedUrl.searchParams.get('channelId') || '0').trim();
     const canonicalHostId = this.resolveCanonicalHost(rawHostId);
 
+    const existingChannels = canonicalHostId ? this.hostDataChannels.get(canonicalHostId) : undefined;
     if (
       !rawHostId ||
       !canonicalHostId ||
       !terminalHostManager.isAgentOnline(canonicalHostId) ||
       !sessionId ||
-      this.hostProxyDataSession.get(canonicalHostId) !== sessionId
+      this.hostProxyDataSession.get(canonicalHostId) !== sessionId ||
+      (existingChannels && existingChannels.size >= MAX_DATA_CHANNELS_PER_HOST)
     ) {
       try {
-        ws.close(1008, 'Invalid or expired proxy data session');
+        ws.close(1008, 'Invalid, expired, or capped proxy data session');
       } catch {}
       return;
     }
@@ -153,6 +228,182 @@ export class TerminalProxyBridge {
     if (binaryControlParam === '1' || binaryControlParam === 'true') {
       (ws as any)._binaryControl = true;
     }
+
+    const channel: AgentDataChannel = {
+      ws,
+      hostId: canonicalHostId,
+      sessionId,
+      channelId,
+      tcpStreams: new Set(),
+      httpRequests: new Set(),
+    };
+
+    if (!this.hostDataChannels.has(canonicalHostId)) {
+      this.hostDataChannels.set(canonicalHostId, new Set());
+    }
+    this.hostDataChannels.get(canonicalHostId)!.add(channel);
+
+    let lastActivityAt = Date.now();
+    channel.heartbeatTimer = setInterval(() => {
+      if (channel.disconnected || ws.readyState !== 1) {
+        if (channel.heartbeatTimer) {
+          clearInterval(channel.heartbeatTimer);
+          channel.heartbeatTimer = undefined;
+        }
+        return;
+      }
+      const idleMs = Date.now() - lastActivityAt;
+      if (idleMs > DATA_CHANNEL_HEARTBEAT_TIMEOUT_MS) {
+        logger.warn(
+          `[TerminalProxyBridge] Data channel ${channelId} for ${canonicalHostId} timed out (>${Math.round(DATA_CHANNEL_HEARTBEAT_TIMEOUT_MS / 1000)}s idle)`
+        );
+        try {
+          ws.terminate();
+        } catch {}
+        return;
+      }
+      if (idleMs >= DATA_CHANNEL_HEARTBEAT_INTERVAL_MS && typeof ws.ping === 'function') {
+        try {
+          ws.ping();
+        } catch {}
+      }
+    }, DATA_CHANNEL_HEARTBEAT_INTERVAL_MS);
+    if (typeof channel.heartbeatTimer.unref === 'function') {
+      channel.heartbeatTimer.unref();
+    }
+
+    ws.on('ping', () => {
+      lastActivityAt = Date.now();
+    });
+
+    ws.on('pong', () => {
+      lastActivityAt = Date.now();
+    });
+
+    ws.on('message', (message: RawData, isBinary: boolean) => {
+      try {
+        lastActivityAt = Date.now();
+        const binaryFrame = isBinaryMessageFrame(message, isBinary);
+        if (binaryFrame) {
+          const buf = Buffer.isBuffer(message)
+            ? message
+            : ArrayBuffer.isView(message)
+              ? Buffer.from(message.buffer, message.byteOffset, message.byteLength)
+              : Buffer.from(message as ArrayBuffer);
+          const firstByte = buf.length > 0 ? buf[0] : -1;
+          if (firstByte === BIN_MSG_TYPE.CONTROL_JSON) {
+            const ctrl = decodeControlJsonPacket(buf);
+            if (ctrl) {
+              if (ctrl.type === 'ping') {
+                sendControlFrame(ws, { type: 'pong' }, canonicalHostId);
+              } else {
+                this.handleAgentControlMessage(canonicalHostId, ctrl);
+              }
+            }
+            return;
+          }
+          if (
+            firstByte === BIN_MSG_TYPE.PROXY_TCP_DATA ||
+            firstByte === BIN_MSG_TYPE.PROXY_HTTP_RES_BODY ||
+            firstByte === BIN_MSG_TYPE.PROXY_HTTP_REQ_BODY
+          ) {
+            const decoded = decodeBinaryPacket(buf);
+            if (decoded) {
+              this.handleAgentBinaryFrame(canonicalHostId, decoded, buf);
+            }
+            return;
+          }
+          return;
+        }
+
+        const msgStr = typeof message === 'string' ? message : message.toString('utf-8');
+        if (msgStr.startsWith('JSON:')) {
+          let ctrl: any = null;
+          try {
+            ctrl = JSON.parse(msgStr.slice(5));
+          } catch {
+            return;
+          }
+          if (isValidControlPayload(ctrl)) {
+            if (ctrl.type === 'ping') {
+              sendControlFrame(ws, { type: 'pong' }, canonicalHostId);
+            } else {
+              this.handleAgentControlMessage(canonicalHostId, ctrl);
+            }
+          }
+        }
+      } catch (err: any) {
+        logger.error(`[TerminalProxyBridge] Data channel message error (${canonicalHostId}/${channelId}): ${err.message}`);
+      }
+    });
+
+    ws.on('close', () => {
+      this.handleAgentDataChannelDisconnected(channel);
+    });
+
+    ws.on('error', () => {
+      this.handleAgentDataChannelDisconnected(channel);
+    });
+  }
+
+  private handleAgentDataChannelDisconnected(channel: AgentDataChannel): void {
+    if (channel.disconnected) return;
+    channel.disconnected = true;
+
+    if (channel.heartbeatTimer) {
+      clearInterval(channel.heartbeatTimer);
+      channel.heartbeatTimer = undefined;
+    }
+
+    const set = this.hostDataChannels.get(channel.hostId);
+    if (set) {
+      set.delete(channel);
+      if (set.size === 0) {
+        this.hostDataChannels.delete(channel.hostId);
+      }
+    }
+
+    for (const streamId of Array.from(channel.tcpStreams)) {
+      const state = this.getTcpStream(channel.hostId, streamId);
+      if (state && state.dataChannel === channel) {
+        if (state.cliWs && state.cliWs.readyState === 1) {
+          try {
+            sendControlFrame(
+              state.cliWs,
+              {
+                type: 'proxy_tcp_close',
+                streamId,
+                error: 'Proxy data channel disconnected',
+                code: 'ECONNRESET',
+              },
+              channel.hostId
+            );
+          } catch {}
+        }
+        this.cleanupTcpStream(state.hostId, streamId);
+      }
+    }
+    channel.tcpStreams.clear();
+
+    for (const reqId of Array.from(channel.httpRequests)) {
+      const state = this.activeHttpRequests.get(reqId);
+      if (state && state.dataChannel === channel) {
+        this.cleanupHttpRequest(reqId, state);
+        if (!state.res.headersSent) {
+          try {
+            state.res.status(502).json({
+              error: 'Proxy data channel disconnected unexpectedly',
+              code: 'ECONNRESET',
+            });
+          } catch {}
+        } else {
+          try {
+            state.res.destroy();
+          } catch {}
+        }
+      }
+    }
+    channel.httpRequests.clear();
   }
 
   private tcpStreamKey(hostId: string, streamId: string): string {
@@ -238,13 +489,22 @@ export class TerminalProxyBridge {
     }
     outboundHeaders['host'] = parsedUrl.host;
 
+    const isInternalSpeedtest = parsedUrl.hostname === 'internal.speedtest';
+    const dataChannel = isInternalSpeedtest ? null : this.selectAgentChannelForProxy(canonicalHostId);
+    const targetAgentWs = dataChannel ? dataChannel.ws : agentWs;
+
     const reqState: ActiveHttpRequestState = {
       reqId,
       hostId: canonicalHostId,
       req,
       res,
+      agentWs: targetAgentWs,
+      dataChannel: dataChannel ?? undefined,
     };
     this.activeHttpRequests.set(reqId, reqState);
+    if (dataChannel) {
+      dataChannel.httpRequests.add(reqId);
+    }
 
     if (!this.hostToHttpRequests.has(canonicalHostId)) {
       this.hostToHttpRequests.set(canonicalHostId, new Set());
@@ -252,22 +512,15 @@ export class TerminalProxyBridge {
     this.hostToHttpRequests.get(canonicalHostId)!.add(reqId);
 
     const cleanup = () => {
-      if (reqState.reqPauseTimer) {
-        clearInterval(reqState.reqPauseTimer);
-        reqState.reqPauseTimer = undefined;
-      }
-      this.activeHttpRequests.delete(reqId);
-      const set = this.hostToHttpRequests.get(canonicalHostId);
-      if (set) {
-        set.delete(reqId);
-        if (set.size === 0) this.hostToHttpRequests.delete(canonicalHostId);
-      }
+      this.cleanupHttpRequest(reqId, reqState);
     };
 
     const onClientAbort = () => {
       if (!res.writableEnded && this.activeHttpRequests.has(reqId)) {
         cleanup();
-        const currentAgentWs = terminalHostManager.getAgentWs(canonicalHostId) || agentWs;
+        const currentAgentWs = reqState.dataChannel
+          ? reqState.agentWs
+          : terminalHostManager.getAgentWs(canonicalHostId) || reqState.agentWs;
         if (currentAgentWs && currentAgentWs.readyState === 1) {
           try {
             sendControlFrame(currentAgentWs, { type: 'proxy_http_abort', reqId }, canonicalHostId);
@@ -297,7 +550,7 @@ export class TerminalProxyBridge {
 
     try {
       sendControlFrame(
-        agentWs,
+        targetAgentWs,
         {
           type: 'proxy_http_start',
           reqId,
@@ -319,7 +572,9 @@ export class TerminalProxyBridge {
     if (!isBodyless) {
       req.on('data', (chunk: Buffer) => {
         if (!this.activeHttpRequests.has(reqId)) return;
-        const currentAgentWs = terminalHostManager.getAgentWs(canonicalHostId) || agentWs;
+        const currentAgentWs = reqState.dataChannel
+          ? reqState.agentWs
+          : terminalHostManager.getAgentWs(canonicalHostId) || reqState.agentWs;
         if (currentAgentWs && currentAgentWs.readyState === 1) {
           try {
             this.sendChunked(currentAgentWs, BIN_MSG_TYPE.PROXY_HTTP_REQ_BODY, reqId, chunk);
@@ -332,7 +587,9 @@ export class TerminalProxyBridge {
               if (!reqState.reqPauseTimer) {
                 req.pause();
                 reqState.reqPauseTimer = setInterval(() => {
-                  const activeWs = terminalHostManager.getAgentWs(canonicalHostId) || currentAgentWs;
+                  const activeWs = reqState.dataChannel
+                    ? reqState.agentWs
+                    : terminalHostManager.getAgentWs(canonicalHostId) || currentAgentWs;
                   if (!this.activeHttpRequests.has(reqId) || !activeWs || activeWs.readyState !== 1) {
                     if (reqState.reqPauseTimer) {
                       clearInterval(reqState.reqPauseTimer);
@@ -359,7 +616,9 @@ export class TerminalProxyBridge {
 
       req.on('end', () => {
         if (!this.activeHttpRequests.has(reqId)) return;
-        const currentAgentWs = terminalHostManager.getAgentWs(canonicalHostId) || agentWs;
+        const currentAgentWs = reqState.dataChannel
+          ? reqState.agentWs
+          : terminalHostManager.getAgentWs(canonicalHostId) || reqState.agentWs;
         if (currentAgentWs && currentAgentWs.readyState === 1) {
           try {
             sendControlFrame(currentAgentWs, { type: 'proxy_http_req_end', reqId }, canonicalHostId);
@@ -369,7 +628,23 @@ export class TerminalProxyBridge {
     }
   }
 
-  public handleAgentBinaryFrame(hostId: string, decoded: DecodedBinaryPacket): boolean {
+  private cleanupHttpRequest(reqId: string, state: ActiveHttpRequestState): void {
+    if (state.reqPauseTimer) {
+      clearInterval(state.reqPauseTimer);
+      state.reqPauseTimer = undefined;
+    }
+    if (state.dataChannel) {
+      state.dataChannel.httpRequests.delete(reqId);
+    }
+    this.activeHttpRequests.delete(reqId);
+    const set = this.hostToHttpRequests.get(state.hostId);
+    if (set) {
+      set.delete(reqId);
+      if (set.size === 0) this.hostToHttpRequests.delete(state.hostId);
+    }
+  }
+
+  public handleAgentBinaryFrame(hostId: string, decoded: DecodedBinaryPacket, rawBuf?: Buffer): boolean {
     const canonicalHostId = this.resolveCanonicalHost(hostId);
     const matchesHost = (entryHostId: string) => entryHostId === hostId || entryHostId === canonicalHostId;
 
@@ -380,8 +655,9 @@ export class TerminalProxyBridge {
         if (!canContinue || state.res.writableLength >= 256 * 1024) {
           if (!state.downstreamPaused) {
             state.downstreamPaused = true;
-            const session = terminalHostManager.getSession(state.hostId);
-            const agentWs = session?.getAgentWs();
+            const agentWs = state.dataChannel
+              ? state.agentWs
+              : terminalHostManager.getSession(state.hostId)?.getAgentWs();
             if (agentWs && agentWs.readyState === 1) {
               try {
                 sendControlFrame(agentWs, { type: 'proxy_http_pause', reqId: state.reqId }, state.hostId);
@@ -390,8 +666,9 @@ export class TerminalProxyBridge {
             state.res.once('drain', () => {
               state.downstreamPaused = false;
               if (!this.activeHttpRequests.has(state.reqId)) return;
-              const sess = terminalHostManager.getSession(state.hostId);
-              const ws = sess?.getAgentWs();
+              const ws = state.dataChannel
+                ? state.agentWs
+                : terminalHostManager.getSession(state.hostId)?.getAgentWs();
               if (ws && ws.readyState === 1) {
                 try {
                   sendControlFrame(ws, { type: 'proxy_http_resume', reqId: state.reqId }, state.hostId);
@@ -410,7 +687,7 @@ export class TerminalProxyBridge {
         try {
           sendWsSafe(
             state.cliWs,
-            encodeBinaryPacket(BIN_MSG_TYPE.PROXY_TCP_DATA, decoded.id, decoded.payload),
+            rawBuf ?? encodeBinaryPacket(BIN_MSG_TYPE.PROXY_TCP_DATA, decoded.id, decoded.payload),
             {
               binary: true,
               compress: false,
@@ -471,17 +748,8 @@ export class TerminalProxyBridge {
     if (control.type === 'proxy_http_end') {
       const state = typeof control.reqId === 'string' ? this.activeHttpRequests.get(control.reqId) : undefined;
       if (state && matchesHost(state.hostId)) {
-        if (state.reqPauseTimer) {
-          clearInterval(state.reqPauseTimer);
-          state.reqPauseTimer = undefined;
-        }
         const { res } = state;
-        this.activeHttpRequests.delete(control.reqId);
-        const set = this.hostToHttpRequests.get(state.hostId);
-        if (set) {
-          set.delete(control.reqId);
-          if (set.size === 0) this.hostToHttpRequests.delete(state.hostId);
-        }
+        this.cleanupHttpRequest(control.reqId, state);
 
         if (control.error) {
           if (!res.headersSent) {
@@ -639,9 +907,9 @@ export class TerminalProxyBridge {
             if (!streamState || streamState.cliWs !== ws || streamState.hostId !== canonicalHostId) {
               return;
             }
-            const currentAgentWs = terminalHostManager.getAgentWs(canonicalHostId);
-            if (currentAgentWs && currentAgentWs.readyState === 1) {
-              sendWsSafe(currentAgentWs, buf, { binary: true, compress: false });
+            const targetAgentWs = streamState.agentWs;
+            if (targetAgentWs && targetAgentWs.readyState === 1) {
+              sendWsSafe(targetAgentWs, buf, { binary: true, compress: false });
             }
             return;
           } else if (isBinary === true) {
@@ -725,11 +993,20 @@ export class TerminalProxyBridge {
             return;
           }
 
+          const dataChannel = this.selectAgentChannelForProxy(canonicalHostId);
+          const targetAgentWs = dataChannel ? dataChannel.ws : currentAgentWs;
+
           this.activeTcpStreams.set(streamKey, {
             streamId,
             hostId: canonicalHostId,
             cliWs: ws,
+            agentWs: targetAgentWs,
+            dataChannel: dataChannel ?? undefined,
           });
+
+          if (dataChannel) {
+            dataChannel.tcpStreams.add(streamId);
+          }
 
           if (!this.hostToTcpStreams.has(canonicalHostId)) {
             this.hostToTcpStreams.set(canonicalHostId, new Set());
@@ -737,7 +1014,7 @@ export class TerminalProxyBridge {
           this.hostToTcpStreams.get(canonicalHostId)!.add(streamId);
           this.cliToTcpStreams.get(ws)?.add(streamId);
 
-          sendControlFrame(currentAgentWs, control, canonicalHostId);
+          sendControlFrame(targetAgentWs, control, canonicalHostId);
           return;
         }
 
@@ -747,8 +1024,9 @@ export class TerminalProxyBridge {
           if (!streamState || streamState.cliWs !== ws || streamState.hostId !== canonicalHostId) {
             return;
           }
-          if (currentAgentWs && currentAgentWs.readyState === 1) {
-            sendControlFrame(currentAgentWs, control, canonicalHostId);
+          const targetAgentWs = streamState.agentWs;
+          if (targetAgentWs && targetAgentWs.readyState === 1) {
+            sendControlFrame(targetAgentWs, control, canonicalHostId);
           }
           this.cleanupTcpStream(canonicalHostId, streamId);
           return;
@@ -761,11 +1039,12 @@ export class TerminalProxyBridge {
     const cleanupCli = () => {
       const streams = this.cliToTcpStreams.get(ws);
       if (streams) {
-        const currentAgentWs = terminalHostManager.getAgentWs(canonicalHostId);
         for (const streamId of Array.from(streams)) {
-          if (currentAgentWs && currentAgentWs.readyState === 1) {
+          const streamState = this.getTcpStream(canonicalHostId, streamId);
+          const targetAgentWs = streamState?.agentWs || terminalHostManager.getAgentWs(canonicalHostId);
+          if (targetAgentWs && targetAgentWs.readyState === 1) {
             try {
-              sendControlFrame(currentAgentWs, { type: 'proxy_tcp_close', streamId }, canonicalHostId);
+              sendControlFrame(targetAgentWs, { type: 'proxy_tcp_close', streamId }, canonicalHostId);
             } catch {}
           }
           this.cleanupTcpStream(canonicalHostId, streamId);
@@ -785,6 +1064,10 @@ export class TerminalProxyBridge {
 
     this.activeTcpStreams.delete(key);
 
+    if (state.dataChannel) {
+      state.dataChannel.tcpStreams.delete(streamId);
+    }
+
     const hostSet = this.hostToTcpStreams.get(state.hostId);
     if (hostSet) {
       hostSet.delete(streamId);
@@ -802,6 +1085,27 @@ export class TerminalProxyBridge {
     this.hostProxyDataSession.delete(hostId);
     this.hostProxyDataSession.delete(canonicalHostId);
     const hostKeys = canonicalHostId !== hostId ? [hostId, canonicalHostId] : [hostId];
+
+    for (const targetHostId of hostKeys) {
+      const channels = this.hostDataChannels.get(targetHostId);
+      if (channels) {
+        for (const ch of Array.from(channels)) {
+          ch.disconnected = true;
+          if (ch.heartbeatTimer) {
+            clearInterval(ch.heartbeatTimer);
+            ch.heartbeatTimer = undefined;
+          }
+          ch.tcpStreams.clear();
+          ch.httpRequests.clear();
+          try {
+            if (ch.ws && (ch.ws.readyState === 1 || ch.ws.readyState === 0)) {
+              ch.ws.close(1001, 'Control connection closed');
+            }
+          } catch {}
+        }
+        this.hostDataChannels.delete(targetHostId);
+      }
+    }
 
     for (const targetHostId of hostKeys) {
       const reqIds = this.hostToHttpRequests.get(targetHostId);

@@ -453,7 +453,7 @@ export function setupTerminalWebSocket(
               decoded.msgType === BIN_MSG_TYPE.PROXY_TCP_DATA ||
               decoded.msgType === BIN_MSG_TYPE.PROXY_HTTP_REQ_BODY)
           ) {
-            terminalProxyBridge.handleAgentBinaryFrame(hostId, decoded);
+            terminalProxyBridge.handleAgentBinaryFrame(hostId, decoded, buf);
             return;
           }
           if (decoded && decoded.msgType === BIN_MSG_TYPE.STREAM_OUTPUT) {
