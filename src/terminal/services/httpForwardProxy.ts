@@ -1,9 +1,11 @@
 import http from 'http';
 import net from 'net';
+import { URL } from 'url';
 import config from '../../../config/default';
 import { safeCompareSecret } from '../../shared/utils/security';
 import { loginRateLimiter } from '../../server/modules/auth/rateLimiter';
 import { terminalHostManager } from './terminalHostManager';
+import { LocalTcpStreamHandle, terminalProxyBridge } from './terminalProxyBridge';
 
 function stripIpv6Zone(addr: string): string {
   const zoneIdx = addr.indexOf('%');
@@ -321,4 +323,355 @@ export function authenticateForwardProxyRequest(
     canonicalHostId,
     isLan,
   };
+}
+
+const CONNECT_HIGH_WATERMARK_RESUME_BYTES = 128 * 1024;
+const DEFAULT_CONNECT_TIMEOUT_MS = 15000;
+
+const STATUS_REASON_PHRASES: Record<number, string> = {
+  400: 'Bad Request',
+  403: 'Forbidden',
+  404: 'Not Found',
+  405: 'Method Not Allowed',
+  407: 'Proxy Authentication Required',
+  429: 'Too Many Requests',
+  502: 'Bad Gateway',
+  504: 'Gateway Timeout',
+};
+
+function getReasonPhrase(status: number): string {
+  return STATUS_REASON_PHRASES[status] || 'Bad Gateway';
+}
+
+function writeRawHttpResponse(
+  socket: net.Socket,
+  status: number,
+  reason: string,
+  extraHeaders?: Record<string, string>
+): void {
+  if (!socket || socket.destroyed || !socket.writable) return;
+  const lines = [`HTTP/1.1 ${status} ${reason}`];
+  if (extraHeaders) {
+    for (const [key, value] of Object.entries(extraHeaders)) {
+      lines.push(`${key}: ${value}`);
+    }
+  }
+  lines.push('Connection: close', '', '');
+  try {
+    socket.end(lines.join('\r\n'));
+  } catch {
+    try {
+      socket.destroy();
+    } catch {}
+  }
+}
+
+export interface HttpForwardProxyOptions {
+  enabled?: boolean;
+  lanNoAuth?: boolean;
+  secretKey?: string;
+  connectTimeoutMs?: number;
+  proxyBridge?: typeof terminalProxyBridge;
+  hostManager?: ForwardProxyAuthOptions['hostManager'];
+  rateLimiter?: typeof loginRateLimiter;
+}
+
+export class HttpForwardProxy {
+  private readonly options: HttpForwardProxyOptions;
+  private readonly activeConnectSockets = new Set<net.Socket>();
+
+  constructor(options: HttpForwardProxyOptions = {}) {
+    this.options = options;
+  }
+
+  public getActiveConnectCount(): number {
+    return this.activeConnectSockets.size;
+  }
+
+  public closeAll(): void {
+    for (const socket of Array.from(this.activeConnectSockets)) {
+      try {
+        socket.destroy();
+      } catch {}
+    }
+    this.activeConnectSockets.clear();
+  }
+
+  public handleConnect(req: http.IncomingMessage, clientSocket: net.Socket, head: Buffer): void {
+    const enabled = this.options.enabled ?? config.forwardProxyEnabled;
+    if (!enabled) {
+      writeRawHttpResponse(clientSocket, 405, getReasonPhrase(405));
+      return;
+    }
+
+    const target = parseConnectTarget(req.url);
+    if (!target) {
+      writeRawHttpResponse(clientSocket, 400, getReasonPhrase(400));
+      return;
+    }
+
+    const auth = authenticateForwardProxyRequest(req, {
+      lanNoAuth: this.options.lanNoAuth,
+      secretKey: this.options.secretKey,
+      hostManager: this.options.hostManager,
+      rateLimiter: this.options.rateLimiter,
+    });
+
+    if (!auth.ok) {
+      const extraHeaders: Record<string, string> = {};
+      if (auth.sendProxyAuthenticate) {
+        extraHeaders['Proxy-Authenticate'] = 'Basic realm="gt-hub"';
+      }
+      if (auth.status === 429 && auth.retryAfterSec) {
+        extraHeaders['Retry-After'] = String(auth.retryAfterSec);
+      }
+      writeRawHttpResponse(clientSocket, auth.status, getReasonPhrase(auth.status), extraHeaders);
+      return;
+    }
+
+    if (typeof clientSocket.setNoDelay === 'function') {
+      clientSocket.setNoDelay(true);
+    }
+    if (typeof clientSocket.setKeepAlive === 'function') {
+      clientSocket.setKeepAlive(true, 10000);
+    }
+
+    this.activeConnectSockets.add(clientSocket);
+    clientSocket.pause();
+
+    let established = false;
+    let cleaned = false;
+    let handle: LocalTcpStreamHandle | null = null;
+    let connectTimer: NodeJS.Timeout | null = null;
+    let drainTimer: NodeJS.Timeout | null = null;
+
+    const cleanupTimers = () => {
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      if (drainTimer) {
+        clearInterval(drainTimer);
+        drainTimer = null;
+      }
+    };
+
+    const cleanupAll = () => {
+      if (cleaned) return;
+      cleaned = true;
+      cleanupTimers();
+      this.activeConnectSockets.delete(clientSocket);
+      handle?.close();
+    };
+
+    const startDrainPoll = () => {
+      if (drainTimer || cleaned || clientSocket.destroyed) return;
+      clientSocket.pause();
+      drainTimer = setInterval(() => {
+        if (cleaned || clientSocket.destroyed || !handle) {
+          if (drainTimer) {
+            clearInterval(drainTimer);
+            drainTimer = null;
+          }
+          return;
+        }
+        if (handle.getBufferedAmount() < CONNECT_HIGH_WATERMARK_RESUME_BYTES) {
+          if (drainTimer) {
+            clearInterval(drainTimer);
+            drainTimer = null;
+          }
+          if (!clientSocket.destroyed) {
+            clientSocket.resume();
+          }
+        }
+      }, 10);
+      if (typeof drainTimer.unref === 'function') {
+        drainTimer.unref();
+      }
+    };
+
+    const proxyBridge = this.options.proxyBridge ?? terminalProxyBridge;
+    const openRes = proxyBridge.openLocalTcpStream(auth.canonicalHostId, target.host, target.port, {
+      onConnected: () => {
+        if (cleaned || established || clientSocket.destroyed) return;
+        established = true;
+        if (connectTimer) {
+          clearTimeout(connectTimer);
+          connectTimer = null;
+        }
+        if (!clientSocket.writable || clientSocket.destroyed) {
+          cleanupAll();
+          return;
+        }
+        try {
+          clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        } catch {
+          cleanupAll();
+          if (!clientSocket.destroyed) clientSocket.destroy();
+          return;
+        }
+        if (head && head.length > 0 && handle) {
+          const ok = handle.write(head);
+          if (!ok) {
+            startDrainPoll();
+            return;
+          }
+        }
+        if (!cleaned && !clientSocket.destroyed) {
+          clientSocket.resume();
+        }
+      },
+      onData: (payload: Buffer) => {
+        if (cleaned || clientSocket.destroyed || !clientSocket.writable) return;
+        try {
+          clientSocket.write(payload);
+        } catch {}
+      },
+      onClose: (error?: string, code?: string) => {
+        if (cleaned) return;
+        cleaned = true;
+        cleanupTimers();
+        this.activeConnectSockets.delete(clientSocket);
+        if (!established) {
+          let status = 502;
+          if (code === 'ETIMEDOUT') status = 504;
+          else if (code === 'EACCES') status = 403;
+          writeRawHttpResponse(clientSocket, status, getReasonPhrase(status));
+        } else if (!clientSocket.destroyed) {
+          if (error || !clientSocket.writable) {
+            clientSocket.destroy();
+          } else {
+            clientSocket.end();
+          }
+        }
+      },
+    });
+
+    if (!openRes.ok) {
+      cleaned = true;
+      this.activeConnectSockets.delete(clientSocket);
+      writeRawHttpResponse(clientSocket, openRes.status, getReasonPhrase(openRes.status));
+      return;
+    }
+
+    handle = openRes.handle;
+
+    const timeoutMs = this.options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    connectTimer = setTimeout(() => {
+      if (established || cleaned) return;
+      cleaned = true;
+      cleanupTimers();
+      this.activeConnectSockets.delete(clientSocket);
+      handle?.close();
+      writeRawHttpResponse(clientSocket, 504, getReasonPhrase(504));
+    }, timeoutMs);
+    if (typeof connectTimer.unref === 'function') {
+      connectTimer.unref();
+    }
+
+    clientSocket.on('data', (chunk: Buffer) => {
+      if (!established || cleaned || !handle) return;
+      const ok = handle.write(chunk);
+      if (!ok) {
+        startDrainPoll();
+      }
+    });
+
+    clientSocket.once('end', () => {
+      cleanupAll();
+      if (!clientSocket.destroyed) {
+        try {
+          clientSocket.end();
+        } catch {}
+      }
+    });
+
+    clientSocket.once('close', cleanupAll);
+    clientSocket.once('error', () => {
+      cleanupAll();
+      if (!clientSocket.destroyed) {
+        try {
+          clientSocket.destroy();
+        } catch {}
+      }
+    });
+  }
+
+  public handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
+    const enabled = this.options.enabled ?? config.forwardProxyEnabled;
+    if (!enabled) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'HTTP forward proxy is disabled' }));
+      return;
+    }
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url || '');
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid forward proxy target URL' }));
+      return;
+    }
+
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forward proxy target URL must use http: or https:' }));
+      return;
+    }
+
+    const auth = authenticateForwardProxyRequest(req, {
+      lanNoAuth: this.options.lanNoAuth,
+      secretKey: this.options.secretKey,
+      hostManager: this.options.hostManager,
+      rateLimiter: this.options.rateLimiter,
+    });
+
+    if (!auth.ok) {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (auth.sendProxyAuthenticate) {
+        headers['Proxy-Authenticate'] = 'Basic realm="gt-hub"';
+      }
+      if (auth.status === 429 && auth.retryAfterSec) {
+        headers['Retry-After'] = String(auth.retryAfterSec);
+      }
+      res.writeHead(auth.status, headers);
+      res.end(JSON.stringify({ error: auth.error }));
+      return;
+    }
+
+    const proxyBridge = this.options.proxyBridge ?? terminalProxyBridge;
+    proxyBridge.handleHttpProxyRequest(req, res, {
+      hostId: auth.canonicalHostId,
+      targetUrl: parsedUrl.toString(),
+      preserveCustomHeaders: true,
+    });
+  }
+}
+
+export function createHubHttpRequestHandler(
+  appHandler: http.RequestListener,
+  forwardProxy: HttpForwardProxy
+): http.RequestListener {
+  return (req, res) => {
+    if (isForwardProxyRequest(req)) {
+      forwardProxy.handleHttpRequest(req, res);
+      return;
+    }
+    appHandler(req, res);
+  };
+}
+
+export function setupHttpForwardProxy(
+  server: http.Server,
+  forwardProxyOrOptions?: HttpForwardProxy | HttpForwardProxyOptions
+): HttpForwardProxy {
+  const proxy =
+    forwardProxyOrOptions instanceof HttpForwardProxy
+      ? forwardProxyOrOptions
+      : new HttpForwardProxy(forwardProxyOrOptions);
+  server.on('connect', (req, clientSocket, head) => {
+    proxy.handleConnect(req, clientSocket as net.Socket, head);
+  });
+  return proxy;
 }
