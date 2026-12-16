@@ -350,4 +350,62 @@ describe('Frontend TerminalProxyView & UnifiedTerminalView Integration', () => {
     expect(buildPortForwardCommand('n1', 70000, '127.0.0.1')).toBeNull();
     expect(buildPortForwardCommand('n1', Number.NaN, '127.0.0.1')).toBeNull();
   });
+
+  it('verifies DirectProxyHeroCard.tsx, ListeningPortsPanel.tsx, and redesign i18n keys exist and follow Obsidian Azure rules', () => {
+    const heroPath = path.resolve(__dirname, '../frontend/src/components/terminal/proxy/DirectProxyHeroCard.tsx');
+    const portsPath = path.resolve(__dirname, '../frontend/src/components/terminal/proxy/ListeningPortsPanel.tsx');
+
+    expect(fs.existsSync(heroPath)).toBe(true);
+    expect(fs.existsSync(portsPath)).toBe(true);
+
+    const heroContent = fs.readFileSync(heroPath, 'utf-8');
+    expect(heroContent).toContain('export const DirectProxyHeroCard');
+    expect(heroContent).toContain('data-testid="proxy-direct-hero"');
+    expect(heroContent).toContain('data-testid="direct-proxy-mode-url"');
+    expect(heroContent).toContain('data-testid="direct-proxy-mode-export"');
+    expect(heroContent).toContain('data-testid="direct-proxy-mode-curl"');
+    expect(heroContent).toContain('data-testid="direct-proxy-mode-fields"');
+    expect(heroContent).toContain('data-testid="direct-proxy-fields-grid"');
+    expect(heroContent).toContain('data-testid="proxy-copy-direct-proxy-btn"');
+    expect(heroContent).toContain('data-testid="proxy-copy-proxy-btn"');
+    expect(heroContent).not.toMatch(/\bindigo-\d+/);
+    expect(heroContent).not.toMatch(/\bslate-\d+/);
+
+    const portsContent = fs.readFileSync(portsPath, 'utf-8');
+    expect(portsContent).toContain('export const ListeningPortsPanel');
+    expect(portsContent).toContain('data-testid="proxy-ports-filter-input"');
+    expect(portsContent).toContain('data-testid="proxy-ports-refresh-btn"');
+    expect(portsContent).toContain('data-testid="proxy-copy-forward-btn"');
+    expect(portsContent).toContain('proxy-port-row-');
+    expect(portsContent).toContain('buildPortForwardCommand');
+    expect(portsContent).not.toMatch(/\bindigo-\d+/);
+    expect(portsContent).not.toMatch(/\bslate-\d+/);
+
+    const enContent = fs.readFileSync(enLocalePath, 'utf-8');
+    const zhContent = fs.readFileSync(zhLocalePath, 'utf-8');
+    const requiredKeys = [
+      'directProxyTitle:',
+      'directProxyTabUrl:',
+      'directProxyTabExport:',
+      'directProxyTabCurl:',
+      'directProxyTabFields:',
+      'clientFieldServer:',
+      'clientFieldPort:',
+      'clientFieldUsername:',
+      'clientFieldPassword:',
+      'passwordNotRequired:',
+      'cliProxyFallback:',
+      'cliProxyFallbackHint:',
+      'portsPanelTitle:',
+      'filterPortsPlaceholder:',
+      'noMatchingPorts:',
+      'mobileTabPorts:',
+      'mobileTabDiagnostics:',
+      'copyFailed:',
+    ];
+    for (const key of requiredKeys) {
+      expect(enContent).toContain(key);
+      expect(zhContent).toContain(key);
+    }
+  });
 });
