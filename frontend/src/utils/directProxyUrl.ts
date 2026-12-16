@@ -81,3 +81,17 @@ export function buildDirectProxyUrl(options: {
   const displayUrl = `http://${encodedUser}:***@${options.host}`;
   return { url, displayUrl, isLan };
 }
+
+export function buildDirectProxyExportCommand(options: {
+  hostId: string;
+  host: string;
+  hostname: string;
+  adminKey?: string;
+}): { command: string; displayCommand: string; isLan: boolean } {
+  const { url, displayUrl, isLan } = buildDirectProxyUrl(options);
+  return {
+    command: `export http_proxy="${url}" https_proxy="${url}"`,
+    displayCommand: `export http_proxy="${displayUrl}" https_proxy="${displayUrl}"`,
+    isLan,
+  };
+}

@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/LanguageContext';
 import { apiFetch, getStoredAdminKey } from '../../utils/apiClient';
-import { buildDirectProxyUrl } from '../../utils/directProxyUrl';
+import { buildDirectProxyUrl, buildDirectProxyExportCommand } from '../../utils/directProxyUrl';
 import { isCurlCommandText, parseCurlCommand } from '../../utils/curlParser';
 import { TerminalEmptyState } from './components/TerminalEmptyState';
 import { ToastPortal } from '../ui/ToastPortal';
@@ -303,18 +303,32 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
       showToast(`${t('proxy.copied', '已复制')}: ${cmd}`, 'success');
     };
 
+    const directProxyOptions = activeHostId
+      ? {
+          hostId: activeHostId,
+          host: typeof window !== 'undefined' ? window.location.host : 'localhost:8000',
+          hostname: typeof window !== 'undefined' ? window.location.hostname : 'localhost',
+          adminKey: adminKey || getStoredAdminKey() || undefined,
+        }
+      : null;
+
+    const directProxyInfo = directProxyOptions ? buildDirectProxyUrl(directProxyOptions) : null;
+
     const handleCopyDirectProxy = () => {
-      if (!activeHostId) return;
-      const { url, displayUrl } = buildDirectProxyUrl({
-        hostId: activeHostId,
-        host: window.location.host,
-        hostname: window.location.hostname,
-        adminKey: adminKey || getStoredAdminKey() || undefined,
-      });
-      navigator.clipboard.writeText(url);
+      if (!directProxyInfo) return;
+      navigator.clipboard.writeText(directProxyInfo.url);
       setCopiedCli('direct-proxy');
       setTimeout(() => setCopiedCli(null), 2000);
-      showToast(`${t('proxy.copied', '已复制')}: ${displayUrl}`, 'success');
+      showToast(`${t('proxy.copied', '已复制')}: ${directProxyInfo.displayUrl}`, 'success');
+    };
+
+    const handleCopyDirectExport = () => {
+      if (!directProxyOptions) return;
+      const { command, displayCommand } = buildDirectProxyExportCommand(directProxyOptions);
+      navigator.clipboard.writeText(command);
+      setCopiedCli('direct-export');
+      setTimeout(() => setCopiedCli(null), 2000);
+      showToast(`${t('proxy.copied', '已复制')}: ${displayCommand}`, 'success');
     };
 
     const handleCopySpeedtest = () => {
@@ -749,30 +763,6 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
                 {copiedCli === 'proxy' ? <Check className="w-3 h-3 text-[var(--status-success-text)]" /> : <Copy className="w-3 h-3 text-[var(--accent-text)]" />}
                 <span className="font-mono">{t('proxy.copyCliProxy', '复制 gt proxy')}</span>
               </button>
-
-              <button
-                type="button"
-                data-testid="proxy-copy-direct-proxy-btn"
-                onClick={handleCopyDirectProxy}
-                className="ui-btn-secondary flex items-center space-x-1 px-2 py-1 text-[11px] cursor-pointer"
-                title={
-                  activeHostId
-                    ? buildDirectProxyUrl({
-                        hostId: activeHostId,
-                        host: window.location.host,
-                        hostname: window.location.hostname,
-                        adminKey: adminKey || getStoredAdminKey() || undefined,
-                      }).displayUrl
-                    : ''
-                }
-              >
-                {copiedCli === 'direct-proxy' ? (
-                  <Check className="w-3 h-3 text-[var(--status-success-text)]" />
-                ) : (
-                  <Copy className="w-3 h-3 text-[var(--accent-text)]" />
-                )}
-                <span className="font-mono">{t('proxy.copyDirectProxy', '复制直连代理')}</span>
-              </button>
             </div>
           </div>
 
@@ -817,6 +807,75 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
                   </button>
                 );
               })}
+            </div>
+          )}
+
+          {/* Direct HTTP/HTTPS Proxy Address Bar */}
+          {directProxyInfo && (
+            <div
+              data-testid="proxy-direct-url-bar"
+              className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]"
+            >
+              <div className="flex items-center space-x-2 min-w-0 flex-1">
+                <div className="flex items-center space-x-1.5 shrink-0">
+                  <Globe className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+                  <span className="text-xs font-medium text-[var(--text-primary)]">
+                    {t('proxy.directProxy', '直连代理')}
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded-md text-[10px] font-medium border shrink-0 ${
+                      directProxyInfo.isLan
+                        ? 'bg-[var(--status-success-bg)] text-[var(--status-success-text)] border-[var(--status-success-border)]'
+                        : 'bg-[var(--accent-soft-bg)] text-[var(--accent-text)] border-[var(--accent-soft-border)]'
+                    }`}
+                  >
+                    {directProxyInfo.isLan
+                      ? t('proxy.lanNoAuthBadge', '内网免密')
+                      : t('proxy.wanKeyAuthBadge', '密钥鉴权')}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleCopyDirectProxy}
+                  title={t('proxy.copyDirectUrl', '复制地址')}
+                  className="min-w-0 flex-1 sm:flex-initial sm:max-w-md px-2 py-1 rounded-md bg-[var(--bg-surface-sub)] border border-[var(--border-subtle)] hover:border-[var(--accent-soft-border)] text-left font-mono text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] truncate transition-colors cursor-pointer"
+                >
+                  {directProxyInfo.displayUrl}
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  data-testid="proxy-copy-direct-proxy-btn"
+                  onClick={handleCopyDirectProxy}
+                  title={directProxyInfo.displayUrl}
+                  className="ui-btn-secondary flex items-center space-x-1 px-2 py-1 text-[11px] cursor-pointer"
+                >
+                  {copiedCli === 'direct-proxy' ? (
+                    <Check className="w-3 h-3 text-[var(--status-success-text)]" />
+                  ) : (
+                    <Copy className="w-3 h-3 text-[var(--accent-text)]" />
+                  )}
+                  <span className="font-mono">{t('proxy.copyDirectUrl', '复制地址')}</span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="proxy-copy-direct-export-btn"
+                  onClick={handleCopyDirectExport}
+                  title={`export http_proxy="${directProxyInfo.displayUrl}" https_proxy="${directProxyInfo.displayUrl}"`}
+                  className="ui-btn-secondary flex items-center space-x-1 px-2 py-1 text-[11px] cursor-pointer"
+                >
+                  {copiedCli === 'direct-export' ? (
+                    <Check className="w-3 h-3 text-[var(--status-success-text)]" />
+                  ) : (
+                    <Terminal className="w-3 h-3 text-[var(--accent-text)]" />
+                  )}
+                  <span className="font-mono">{t('proxy.copyDirectExport', '复制 export')}</span>
+                </button>
+              </div>
             </div>
           )}
         </div>

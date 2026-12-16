@@ -1,6 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { buildDirectProxyUrl, isLanHostname } from '../frontend/src/utils/directProxyUrl';
+import {
+  buildDirectProxyUrl,
+  buildDirectProxyExportCommand,
+  isLanHostname,
+} from '../frontend/src/utils/directProxyUrl';
 
 describe('Frontend TerminalProxyView & UnifiedTerminalView Integration', () => {
   const unifiedPath = path.resolve(__dirname, '../frontend/src/components/UnifiedTerminalView.tsx');
@@ -180,14 +184,53 @@ describe('Frontend TerminalProxyView & UnifiedTerminalView Integration', () => {
     expect(specialChars.url).toBe('http://my%20node%2F1@127.0.0.1:8000');
   });
 
-  it('verifies TerminalProxyView.tsx integrates buildDirectProxyUrl and direct proxy copy button', () => {
+  it('buildDirectProxyExportCommand formats shell export command with masked display for WAN', () => {
+    const lanCmd = buildDirectProxyExportCommand({
+      hostId: 'my-node',
+      host: '192.168.1.10:8000',
+      hostname: '192.168.1.10',
+      adminKey: 'secret-key',
+    });
+    expect(lanCmd).toEqual({
+      command: 'export http_proxy="http://my-node@192.168.1.10:8000" https_proxy="http://my-node@192.168.1.10:8000"',
+      displayCommand: 'export http_proxy="http://my-node@192.168.1.10:8000" https_proxy="http://my-node@192.168.1.10:8000"',
+      isLan: true,
+    });
+
+    const wanCmd = buildDirectProxyExportCommand({
+      hostId: 'my-node',
+      host: 'hub.example.com:8000',
+      hostname: 'hub.example.com',
+      adminKey: 'p@ss:1',
+    });
+    expect(wanCmd).toEqual({
+      command:
+        'export http_proxy="http://my-node:p%40ss%3A1@hub.example.com:8000" https_proxy="http://my-node:p%40ss%3A1@hub.example.com:8000"',
+      displayCommand:
+        'export http_proxy="http://my-node:***@hub.example.com:8000" https_proxy="http://my-node:***@hub.example.com:8000"',
+      isLan: false,
+    });
+  });
+
+  it('verifies TerminalProxyView.tsx integrates buildDirectProxyUrl and direct proxy URL bar', () => {
     const content = fs.readFileSync(proxyViewPath, 'utf-8');
     const enContent = fs.readFileSync(enLocalePath, 'utf-8');
     const zhContent = fs.readFileSync(zhLocalePath, 'utf-8');
 
     expect(content).toContain('buildDirectProxyUrl');
+    expect(content).toContain('buildDirectProxyExportCommand');
+    expect(content).toContain('data-testid="proxy-direct-url-bar"');
     expect(content).toContain('data-testid="proxy-copy-direct-proxy-btn"');
-    expect(enContent).toContain('copyDirectProxy:');
-    expect(zhContent).toContain('copyDirectProxy:');
+    expect(content).toContain('data-testid="proxy-copy-direct-export-btn"');
+    expect(enContent).toContain('directProxy:');
+    expect(zhContent).toContain('directProxy:');
+    expect(enContent).toContain('lanNoAuthBadge:');
+    expect(zhContent).toContain('lanNoAuthBadge:');
+    expect(enContent).toContain('wanKeyAuthBadge:');
+    expect(zhContent).toContain('wanKeyAuthBadge:');
+    expect(enContent).toContain('copyDirectUrl:');
+    expect(zhContent).toContain('copyDirectUrl:');
+    expect(enContent).toContain('copyDirectExport:');
+    expect(zhContent).toContain('copyDirectExport:');
   });
 });
