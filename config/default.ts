@@ -9,6 +9,8 @@ export interface HubConfig {
   logLevel: string;
   timeZone: string;
   enableUi: boolean;
+  forwardProxyEnabled: boolean;
+  forwardProxyLanNoAuth: boolean;
   [key: string]: any;
 }
 
@@ -52,6 +54,8 @@ export const config: HubConfig = {
   logLevel: process.env.LOG_LEVEL || 'info',
   timeZone: resolveServerTimezone(),
   enableUi: process.env.ENABLE_UI !== 'false',
+  forwardProxyEnabled: process.env.GT_FORWARD_PROXY_ENABLED !== 'false',
+  forwardProxyLanNoAuth: process.env.GT_FORWARD_PROXY_LAN_NO_AUTH !== 'false',
 };
 
 export default config;

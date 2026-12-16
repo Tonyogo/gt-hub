@@ -11,6 +11,14 @@ import {
   decodeControlJsonPacket,
 } from '../src/shared/protocol/binaryProtocol';
 import config from '../config/default';
+import { AuthRateLimiter } from '../src/server/modules/auth/rateLimiter';
+import {
+  isLanClientAddress,
+  parseProxyAuthorization,
+  parseConnectTarget,
+  isForwardProxyRequest,
+  authenticateForwardProxyRequest,
+} from '../src/terminal/services/httpForwardProxy';
 
 class MockWs extends EventEmitter {
   public readyState = 1;
@@ -408,5 +416,244 @@ describe('Task 1: TerminalProxyBridge openLocalTcpStream & Express-free HTTP res
       error: 'Upstream timed out',
       code: 'ETIMEDOUT',
     });
+  });
+});
+
+describe('Task 2: Config Flags, LAN Detection, Parsers & Auth Routing', () => {
+  it('config exposes forwardProxyEnabled and forwardProxyLanNoAuth defaulting to true', () => {
+    expect(typeof config.forwardProxyEnabled).toBe('boolean');
+    expect(typeof config.forwardProxyLanNoAuth).toBe('boolean');
+    expect(config.forwardProxyEnabled).toBe(true);
+    expect(config.forwardProxyLanNoAuth).toBe(true);
+  });
+
+  it('isLanClientAddress accurately classifies IPv4/IPv6 LAN vs public addresses', () => {
+    const lanAddresses = [
+      '127.0.0.1',
+      '127.255.255.254',
+      '10.0.0.1',
+      '172.16.0.1',
+      '172.31.255.254',
+      '192.168.0.1',
+      '169.254.1.1',
+      '100.64.0.1',
+      '100.127.255.254',
+      '::1',
+      '::ffff:127.0.0.1',
+      '::FFFF:192.168.1.5',
+      'fc00::1',
+      'fd12:3456::1',
+      'fe80::1%en0',
+    ];
+    for (const addr of lanAddresses) {
+      expect(isLanClientAddress(addr)).toBe(true);
+    }
+
+    const nonLanAddresses = [
+      undefined,
+      '',
+      '172.15.255.255',
+      '172.32.0.1',
+      '100.63.255.255',
+      '100.128.0.1',
+      '8.8.8.8',
+      '203.0.113.10',
+      '::ffff:203.0.113.10',
+      '2001:4860:4860::8888',
+      'not-an-ip',
+    ];
+    for (const addr of nonLanAddresses) {
+      expect(isLanClientAddress(addr)).toBe(false);
+    }
+  });
+
+  it('parseProxyAuthorization parses Basic credentials and rejects invalid/empty-username headers', () => {
+    const b64 = (s: string) => Buffer.from(s, 'utf-8').toString('base64');
+
+    expect(parseProxyAuthorization(`Basic ${b64('node-a:')}`)).toEqual({
+      username: 'node-a',
+      password: '',
+    });
+    expect(parseProxyAuthorization(`basic ${b64('node-a:pass:with:colon')}`)).toEqual({
+      username: 'node-a',
+      password: 'pass:with:colon',
+    });
+    expect(parseProxyAuthorization(`Basic ${b64('node-a')}`)).toEqual({
+      username: 'node-a',
+      password: '',
+    });
+
+    expect(parseProxyAuthorization(undefined)).toBeNull();
+    expect(parseProxyAuthorization('Bearer xxx')).toBeNull();
+    expect(parseProxyAuthorization('Basic !!!not-base64!!!')).toBeNull();
+    expect(parseProxyAuthorization(`Basic ${b64(':secret')}`)).toBeNull();
+    expect(parseProxyAuthorization(`Basic ${b64('   :secret')}`)).toBeNull();
+  });
+
+  it('parseConnectTarget parses domain, IPv4, bracketed IPv6, and rejects malformed targets', () => {
+    expect(parseConnectTarget('example.com:443')).toEqual({ host: 'example.com', port: 443 });
+    expect(parseConnectTarget('example.com')).toEqual({ host: 'example.com', port: 443 });
+    expect(parseConnectTarget('[::1]:8443')).toEqual({ host: '::1', port: 8443 });
+    expect(parseConnectTarget('[2001:db8::1]')).toEqual({ host: '2001:db8::1', port: 443 });
+
+    for (const bad of ['', ':443', 'example.com:0', 'example.com:70000', 'example.com:abc', 'bad host:443']) {
+      expect(parseConnectTarget(bad)).toBeNull();
+    }
+  });
+
+  it('isForwardProxyRequest matches only non-CONNECT absolute http/https URIs', () => {
+    expect(isForwardProxyRequest({ method: 'GET', url: 'http://example.com/a' } as any)).toBe(true);
+    expect(isForwardProxyRequest({ method: 'POST', url: 'https://example.com/b' } as any)).toBe(true);
+    expect(isForwardProxyRequest({ method: 'GET', url: '/api/health' } as any)).toBe(false);
+    expect(isForwardProxyRequest({ method: 'GET', url: '/' } as any)).toBe(false);
+    expect(isForwardProxyRequest({ method: 'CONNECT', url: 'example.com:443' } as any)).toBe(false);
+  });
+
+  it('authenticateForwardProxyRequest enforces LAN/WAN auth, XFF anti-spoofing, and rate limiting', () => {
+    const b64 = (s: string) => Buffer.from(s, 'utf-8').toString('base64');
+    const hosts = new Map<string, { status: string; wsReady: number }>([
+      ['host-1', { status: 'online', wsReady: 1 }],
+      ['host-2', { status: 'online', wsReady: 1 }],
+      ['host-offline', { status: 'offline', wsReady: 3 }],
+    ]);
+    const nameToId = new Map<string, string>([
+      ['node-a', 'host-1'],
+      ['my node', 'host-2'],
+      ['offline-node', 'host-offline'],
+    ]);
+    const mockHostManager = {
+      resolveCanonicalHostId: (input?: string) => {
+        if (!input) return null;
+        if (hosts.has(input)) return input;
+        return nameToId.get(input) || null;
+      },
+      getHost: (id: string) => {
+        const entry = hosts.get(id);
+        return entry ? ({ id, status: entry.status } as any) : null;
+      },
+      getSession: (id: string) => {
+        const entry = hosts.get(id);
+        return entry ? ({ getAgentWs: () => ({ readyState: entry.wsReady }) } as any) : null;
+      },
+    };
+    const rateLimiter = new AuthRateLimiter({ windowMs: 60000, maxFailures: 3 });
+
+    const makeReq = (remoteAddress: string | undefined, auth?: string, extraHeaders?: Record<string, string>) =>
+      ({
+        headers: {
+          ...(auth !== undefined ? { 'proxy-authorization': auth } : {}),
+          ...extraHeaders,
+        },
+        socket: { remoteAddress },
+      }) as any;
+
+    // 1. LAN 127.0.0.1 with node-a: succeeds passwordlessly
+    expect(
+      authenticateForwardProxyRequest(makeReq('127.0.0.1', `Basic ${b64('node-a:')}`), {
+        secretKey: 'super-secret',
+        hostManager: mockHostManager,
+        rateLimiter,
+      })
+    ).toEqual({ ok: true, canonicalHostId: 'host-1', isLan: true });
+
+    // 2. URL-encoded username resolves 'my node'
+    expect(
+      authenticateForwardProxyRequest(makeReq('127.0.0.1', `Basic ${b64('my%20node:')}`), {
+        secretKey: 'super-secret',
+        hostManager: mockHostManager,
+        rateLimiter,
+      })
+    ).toEqual({ ok: true, canonicalHostId: 'host-2', isLan: true });
+
+    // 3. Repeated missing Proxy-Authorization or empty username from public IP returns 407 without triggering rateLimiter (Review Focus #2)
+    for (let i = 0; i < 20; i++) {
+      const missingRes = authenticateForwardProxyRequest(makeReq('203.0.113.10'), {
+        secretKey: 'super-secret',
+        hostManager: mockHostManager,
+        rateLimiter,
+      });
+      expect(missingRes).toMatchObject({ ok: false, status: 407, sendProxyAuthenticate: true });
+
+      const emptyUserRes = authenticateForwardProxyRequest(makeReq('203.0.113.10', `Basic ${b64(':super-secret')}`), {
+        secretKey: 'super-secret',
+        hostManager: mockHostManager,
+        rateLimiter,
+      });
+      expect(emptyUserRes).toMatchObject({ ok: false, status: 407, sendProxyAuthenticate: true });
+    }
+    expect(rateLimiter.isRateLimited('203.0.113.10').limited).toBe(false);
+
+    // 4. Spoofed X-Forwarded-For: 127.0.0.1 from public socket IP still requires password (Review Focus #1)
+    const spoofRes = authenticateForwardProxyRequest(
+      makeReq('203.0.113.10', `Basic ${b64('node-a:')}`, { 'x-forwarded-for': '127.0.0.1' }),
+      {
+        secretKey: 'super-secret',
+        hostManager: mockHostManager,
+        rateLimiter,
+      }
+    );
+    expect(spoofRes).toMatchObject({ ok: false, status: 407, sendProxyAuthenticate: true });
+
+    // 5. Wrong password triggers rateLimiter -> 429 after maxFailures; valid password clears failures
+    rateLimiter.clear('203.0.113.10');
+    for (let i = 0; i < 3; i++) {
+      const badPassRes = authenticateForwardProxyRequest(
+        makeReq('203.0.113.10', `Basic ${b64('node-a:wrong')}`),
+        { secretKey: 'super-secret', hostManager: mockHostManager, rateLimiter }
+      );
+      expect(badPassRes).toMatchObject({ ok: false, status: 407, sendProxyAuthenticate: true });
+    }
+    const limitedRes = authenticateForwardProxyRequest(
+      makeReq('203.0.113.10', `Basic ${b64('node-a:super-secret')}`),
+      { secretKey: 'super-secret', hostManager: mockHostManager, rateLimiter }
+    );
+    expect(limitedRes).toMatchObject({ ok: false, status: 429 });
+    if (!limitedRes.ok) {
+      expect(limitedRes.retryAfterSec).toBeGreaterThanOrEqual(1);
+    }
+
+    // Valid password on a fresh public IP clears previous failures
+    expect(
+      authenticateForwardProxyRequest(makeReq('203.0.113.11', `Basic ${b64('node-a:wrong')}`), {
+        secretKey: 'super-secret',
+        hostManager: mockHostManager,
+        rateLimiter,
+      })
+    ).toMatchObject({ ok: false, status: 407 });
+    expect(
+      authenticateForwardProxyRequest(makeReq('203.0.113.11', `Basic ${b64('node-a:super-secret')}`), {
+        secretKey: 'super-secret',
+        hostManager: mockHostManager,
+        rateLimiter,
+      })
+    ).toEqual({ ok: true, canonicalHostId: 'host-1', isLan: false });
+    expect(rateLimiter.isRateLimited('203.0.113.11').limited).toBe(false);
+
+    // 6. lanNoAuth: false enforces password on 127.0.0.1
+    expect(
+      authenticateForwardProxyRequest(makeReq('127.0.0.1', `Basic ${b64('node-a:')}`), {
+        lanNoAuth: false,
+        secretKey: 'super-secret',
+        hostManager: mockHostManager,
+        rateLimiter,
+      })
+    ).toMatchObject({ ok: false, status: 407, sendProxyAuthenticate: true });
+
+    // 7. Unknown node -> 404, offline node -> 502
+    expect(
+      authenticateForwardProxyRequest(makeReq('127.0.0.1', `Basic ${b64('unknown-node:')}`), {
+        secretKey: 'super-secret',
+        hostManager: mockHostManager,
+        rateLimiter,
+      })
+    ).toMatchObject({ ok: false, status: 404 });
+
+    expect(
+      authenticateForwardProxyRequest(makeReq('127.0.0.1', `Basic ${b64('offline-node:')}`), {
+        secretKey: 'super-secret',
+        hostManager: mockHostManager,
+        rateLimiter,
+      })
+    ).toMatchObject({ ok: false, status: 502 });
   });
 });
