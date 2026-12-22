@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Globe, Copy, Check, Terminal } from 'lucide-react';
+import { Globe, Copy, Check, Terminal, RefreshCw, Loader2 } from 'lucide-react';
 import { useTranslation } from '../../../i18n/LanguageContext';
+import type { AgentEgressInfo } from '../TerminalProxyView';
 import {
   DirectProxyUrlOptions,
   buildDirectProxyUrl,
@@ -14,6 +15,11 @@ type DirectProxyMode = 'url' | 'export' | 'curl' | 'fields';
 export interface DirectProxyHeroCardProps {
   hostId: string;
   proxyOptions: DirectProxyUrlOptions;
+  localProxyOptions: DirectProxyUrlOptions;
+  egressInfo?: AgentEgressInfo | null;
+  isLoadingEgress?: boolean;
+  egressError?: boolean;
+  onRefreshEgress?: () => void;
   copiedKey: string | null;
   onCopy: (text: string, displayLabel: string, badgeKey: string) => void;
 }
@@ -21,19 +27,37 @@ export interface DirectProxyHeroCardProps {
 export const DirectProxyHeroCard: React.FC<DirectProxyHeroCardProps> = ({
   hostId,
   proxyOptions,
+  localProxyOptions,
+  egressInfo,
+  isLoadingEgress = false,
+  egressError = false,
+  onRefreshEgress,
   copiedKey,
   onCopy,
 }) => {
   const { t } = useTranslation();
   const [mode, setMode] = useState<DirectProxyMode>('url');
+  const [endpointMode, setEndpointMode] = useState<'local' | 'current'>('local');
 
-  const urlInfo = buildDirectProxyUrl(proxyOptions);
-  const exportInfo = buildDirectProxyExportCommand(proxyOptions);
-  const curlInfo = buildDirectProxyCurlCommand(proxyOptions);
-  const fields = buildDirectProxyClientFields(proxyOptions);
+  const isSameAsLocal =
+    proxyOptions.hostname.toLowerCase() === '127.0.0.1' &&
+    proxyOptions.host === localProxyOptions.host;
+
+  const activeProxyOptions =
+    endpointMode === 'local' ? localProxyOptions : proxyOptions;
+
+  const urlInfo = buildDirectProxyUrl(activeProxyOptions);
+  const exportInfo = buildDirectProxyExportCommand(activeProxyOptions);
+  const curlInfo = buildDirectProxyCurlCommand(activeProxyOptions);
+  const fields = buildDirectProxyClientFields(activeProxyOptions);
 
   const isLan = urlInfo.isLan;
   const fallbackCmd = `gt proxy ${hostId} -p 1080`;
+
+  const egressMeta = [egressInfo?.loc, egressInfo?.colo].filter(Boolean).join(' · ');
+  const egressDisplay = egressInfo?.ip
+    ? `${egressInfo.ip}${egressMeta ? ` (${egressMeta})` : ''}`
+    : '';
 
   const activeCopyTarget =
     mode === 'export'
@@ -58,7 +82,7 @@ export const DirectProxyHeroCard: React.FC<DirectProxyHeroCardProps> = ({
     >
       {/* Header Row */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center flex-wrap gap-2 min-w-0">
           <div className="w-7 h-7 rounded-lg bg-[var(--accent-soft-bg)] border border-[var(--accent-soft-border)] flex items-center justify-center text-[var(--accent-text)] shrink-0">
             <Globe className="w-3.5 h-3.5" />
           </div>
@@ -76,13 +100,99 @@ export const DirectProxyHeroCard: React.FC<DirectProxyHeroCardProps> = ({
               ? t('proxy.lanNoAuthBadge', 'LAN No-Auth')
               : t('proxy.wanKeyAuthBadge', 'Key Auth')}
           </span>
+
+          {/* Egress IP Badge */}
+          <div
+            data-testid="proxy-egress-ip-badge"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono tabular-nums border bg-[var(--bg-surface-sub)] border-[var(--border-subtle)] text-[var(--text-secondary)] shrink-0"
+          >
+            <span className="font-sans text-[var(--text-muted)]">
+              {t('proxy.egressIpLabel', 'Exit IP')}:
+            </span>
+            {isLoadingEgress ? (
+              <span className="inline-flex items-center gap-1 text-[var(--text-muted)]">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                <span className="font-sans">{t('proxy.egressIpLoading', 'Checking...')}</span>
+              </span>
+            ) : egressInfo?.ip ? (
+              <button
+                type="button"
+                onClick={() => onCopy(egressInfo.ip, egressInfo.ip, 'egress-ip')}
+                title={egressDisplay}
+                className="inline-flex items-center gap-1 text-[var(--text-primary)] hover:text-[var(--accent-text)] cursor-pointer transition-colors"
+              >
+                <span>{egressDisplay}</span>
+                {copiedKey === 'egress-ip' ? (
+                  <Check className="w-3 h-3 text-[var(--status-success-text)] shrink-0" />
+                ) : (
+                  <Copy className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
+                )}
+              </button>
+            ) : (
+              <span className="font-sans text-[var(--text-muted)]">
+                {egressError ? t('proxy.egressIpFailed', 'Unavailable') : '--'}
+              </span>
+            )}
+            {onRefreshEgress && (
+              <button
+                type="button"
+                data-testid="proxy-egress-refresh-btn"
+                onClick={onRefreshEgress}
+                disabled={isLoadingEgress}
+                title={t('proxy.egressIpRefresh', 'Refresh agent exit IP')}
+                className="p-0.5 rounded hover:bg-[var(--bg-control-hover)] text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-50 cursor-pointer transition-colors"
+              >
+                <RefreshCw className={`w-3 h-3 ${isLoadingEgress ? 'animate-spin' : ''}`} />
+              </button>
+            )}
+          </div>
         </div>
 
-        {/* Mode Segmented Tabs */}
-        <div
-          role="tablist"
-          className="flex items-center flex-wrap gap-1 bg-[var(--bg-surface-sub)] p-0.5 rounded-lg border border-[var(--border-subtle)]"
-        >
+        {/* Endpoint & Format Switchers */}
+        <div className="flex items-center flex-wrap gap-1.5">
+          {!isSameAsLocal && (
+            <div
+              role="tablist"
+              className="flex items-center gap-1 bg-[var(--bg-surface-sub)] p-0.5 rounded-lg border border-[var(--border-subtle)]"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={endpointMode === 'local'}
+                data-testid="direct-proxy-endpoint-local"
+                onClick={() => setEndpointMode('local')}
+                className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${
+                  endpointMode === 'local'
+                    ? 'bg-[var(--status-success-bg)] text-[var(--status-success-text)] border-[var(--status-success-border)]'
+                    : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+                title={localProxyOptions.host}
+              >
+                {t('proxy.endpointLocal', 'Local Direct')}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={endpointMode === 'current'}
+                data-testid="direct-proxy-endpoint-current"
+                onClick={() => setEndpointMode('current')}
+                className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${
+                  endpointMode === 'current'
+                    ? 'bg-[var(--accent-soft-bg)] text-[var(--accent-text)] border-[var(--accent-soft-border)]'
+                    : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+                title={proxyOptions.host}
+              >
+                {t('proxy.endpointCurrent', 'Current Host')}
+              </button>
+            </div>
+          )}
+
+          {/* Mode Segmented Tabs */}
+          <div
+            role="tablist"
+            className="flex items-center flex-wrap gap-1 bg-[var(--bg-surface-sub)] p-0.5 rounded-lg border border-[var(--border-subtle)]"
+          >
           <button
             type="button"
             role="tab"
@@ -139,6 +249,7 @@ export const DirectProxyHeroCard: React.FC<DirectProxyHeroCardProps> = ({
           >
             {t('proxy.directProxyTabFields', 'Client Fields')}
           </button>
+          </div>
         </div>
       </div>
 

@@ -88,6 +88,15 @@ export default function UnifiedTerminalView({
   const [activeHostId, setActiveHostId] = useState<string>(() => {
     return localStorage.getItem('terminal_active_host') || '';
   });
+  const [activeHostName, setActiveHostName] = useState<string>('');
+  const [hubPort, setHubPort] = useState<number | undefined>(undefined);
+
+  const handleHostsMetaChange = useCallback((meta: { activeHostName?: string; hubPort?: number }) => {
+    setActiveHostName(meta.activeHostName || '');
+    if (typeof meta.hubPort === 'number' && meta.hubPort > 0) {
+      setHubPort(meta.hubPort);
+    }
+  }, []);
 
   const terminalRef = useRef<WebTerminalHandle>(null);
   const splitTerminalRef = useRef<WebTerminalHandle>(null);
@@ -625,6 +634,7 @@ export default function UnifiedTerminalView({
             adminKey={adminKey}
             activeHostId={activeHostId}
             onSelectHost={handleHostChange}
+            onHostsMetaChange={handleHostsMetaChange}
             isAddModalOpen={isAddNodeModalOpen}
             onAddModalOpenChange={setIsAddNodeModalOpen}
             connectionStatus={connectionStatus}
@@ -1348,6 +1358,8 @@ export default function UnifiedTerminalView({
             ref={proxyRef}
             adminKey={adminKey}
             activeHostId={activeHostId}
+            activeHostName={activeHostName}
+            hubPort={hubPort}
             isConnected={connectionStatus.isConnected}
             isActive={subTab === 'proxy'}
             onRequestAddNode={() => setIsAddNodeModalOpen(true)}

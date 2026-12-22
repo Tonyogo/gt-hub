@@ -12,6 +12,7 @@ class TerminalHostController {
       success: true,
       hosts,
       timezone: config.timeZone,
+      hubPort: Number(config.port) || 8000,
       serverStartTime,
       serverUptimeMs,
     });

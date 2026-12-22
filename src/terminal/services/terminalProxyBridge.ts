@@ -1,4 +1,6 @@
 import http from 'http';
+import net from 'net';
+import { EventEmitter } from 'events';
 import { URL } from 'url';
 import { RawData } from 'ws';
 import logger from '../../utils/logger';
@@ -17,6 +19,50 @@ import {
 import { ListeningPortInfo, TargetProbeResult } from '../../agent/handlers/proxyHandler';
 
 export { ListeningPortInfo, TargetProbeResult };
+
+export interface EgressIpInfo {
+  ip: string;
+  loc?: string;
+  colo?: string;
+  source: 'cloudflare' | 'ipify';
+  checkedAt: number;
+}
+
+const EGRESS_CACHE_TTL_MS = 60_000;
+const EGRESS_REQUEST_TIMEOUT_MS = 8_000;
+const EGRESS_MAX_BODY_BYTES = 16 * 1024;
+
+export function parseCloudflareTrace(text: string): { ip?: string; loc?: string; colo?: string } {
+  let ip: string | undefined;
+  let loc: string | undefined;
+  let colo: string | undefined;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const eq = rawLine.indexOf('=');
+    if (eq === -1) continue;
+    const key = rawLine.slice(0, eq).trim();
+    const val = rawLine.slice(eq + 1).trim();
+    if (!val) continue;
+    if (key === 'ip' && net.isIP(val) !== 0) {
+      ip = val;
+    } else if (key === 'loc') {
+      loc = val;
+    } else if (key === 'colo') {
+      colo = val;
+    }
+  }
+  return { ip, loc, colo };
+}
+
+export function parseIpifyJson(text: string): { ip?: string } {
+  try {
+    const parsed = JSON.parse(text);
+    const candidate = typeof parsed?.ip === 'string' ? parsed.ip.trim() : '';
+    if (candidate && net.isIP(candidate) !== 0) {
+      return { ip: candidate };
+    }
+  } catch {}
+  return { ip: undefined };
+}
 
 export function stripProxySessionCookie(cookieHeader: string | string[] | undefined): string | undefined {
   if (!cookieHeader) return undefined;
@@ -117,6 +163,7 @@ export class TerminalProxyBridge {
   private cliToTcpStreams = new Map<any, Set<string>>();
   private hostProxyDataSession = new Map<string, string>();
   private hostDataChannels = new Map<string, Set<AgentDataChannel>>();
+  private egressCache = new Map<string, { info: EgressIpInfo; expiresAt: number }>();
 
   private pendingPortListRpcs = new Map<
     string,
@@ -1254,6 +1301,8 @@ export class TerminalProxyBridge {
     const canonicalHostId = this.resolveCanonicalHost(hostId);
     this.hostProxyDataSession.delete(hostId);
     this.hostProxyDataSession.delete(canonicalHostId);
+    this.egressCache.delete(hostId);
+    this.egressCache.delete(canonicalHostId);
     const hostKeys = canonicalHostId !== hostId ? [hostId, canonicalHostId] : [hostId];
 
     for (const targetHostId of hostKeys) {
@@ -1534,6 +1583,205 @@ export class TerminalProxyBridge {
         });
       }
     });
+  }
+
+  public clearEgressCache(hostId?: string): void {
+    if (!hostId) {
+      this.egressCache.clear();
+      return;
+    }
+    const canonicalHostId = this.resolveCanonicalHost(hostId);
+    this.egressCache.delete(hostId);
+    this.egressCache.delete(canonicalHostId);
+  }
+
+  private fetchViaAgent(
+    hostId: string,
+    targetUrl: string,
+    timeoutMs: number
+  ): Promise<{ ok: boolean; statusCode: number; body: string; error?: string; status?: number }> {
+    return new Promise((resolve) => {
+      let settled = false;
+      let totalBytes = 0;
+      const chunks: Buffer[] = [];
+      let timer: NodeJS.Timeout | null = null;
+
+      const req = Object.assign(new EventEmitter(), {
+        method: 'GET',
+        headers: { accept: 'text/plain, application/json, */*' },
+        complete: true,
+        readableEnded: true,
+      }) as unknown as http.IncomingMessage;
+
+      const res: any = Object.assign(new EventEmitter(), {
+        headersSent: false,
+        writableEnded: false,
+        writableLength: 0,
+        statusCode: 200,
+        statusMessage: 'OK',
+        _headers: {} as Record<string, string | string[]>,
+      });
+
+      const finish = (result: { ok: boolean; statusCode: number; body: string; error?: string; status?: number }) => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve(result);
+      };
+
+      res.setHeader = (k: string, v: any) => {
+        res._headers[k.toLowerCase()] = v;
+        return res;
+      };
+      res.getHeader = (k: string) => res._headers[k.toLowerCase()];
+      res.writeHead = (statusCode: number) => {
+        res.statusCode = statusCode;
+        res.headersSent = true;
+        return res;
+      };
+      res.flushHeaders = () => {
+        res.headersSent = true;
+      };
+      res.write = (chunk: any) => {
+        if (chunk !== undefined && chunk !== null && !settled) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (totalBytes < EGRESS_MAX_BODY_BYTES) {
+            const slice = totalBytes + buf.length > EGRESS_MAX_BODY_BYTES
+              ? buf.subarray(0, EGRESS_MAX_BODY_BYTES - totalBytes)
+              : buf;
+            chunks.push(slice);
+            totalBytes += slice.length;
+          }
+        }
+        return true;
+      };
+      res.end = (chunk?: any) => {
+        if (chunk !== undefined && chunk !== null) {
+          res.write(chunk);
+        }
+        res.writableEnded = true;
+        res.emit('close');
+        const body = Buffer.concat(chunks).toString('utf-8');
+        finish({
+          ok: res.statusCode >= 200 && res.statusCode < 300,
+          statusCode: res.statusCode,
+          body,
+          status: res.statusCode >= 400 ? res.statusCode : undefined,
+        });
+        return res;
+      };
+      res.destroy = () => {
+        res.writableEnded = true;
+        res.emit('close');
+        finish({
+          ok: false,
+          statusCode: 502,
+          body: '',
+          status: 502,
+          error: 'Upstream egress probe stream aborted',
+        });
+        return res;
+      };
+
+      timer = setTimeout(() => {
+        res.writableEnded = true;
+        res.emit('close');
+        finish({
+          ok: false,
+          statusCode: 504,
+          body: '',
+          status: 504,
+          error: 'Timed out waiting for agent egress IP response',
+        });
+      }, timeoutMs);
+      if (typeof timer.unref === 'function') {
+        timer.unref();
+      }
+
+      this.handleHttpProxyRequest(req, res, {
+        hostId,
+        targetUrl,
+        timeoutMs: Math.max(1000, timeoutMs - 500),
+      });
+    });
+  }
+
+  public async getEgressIp(
+    hostId: string,
+    options: { refresh?: boolean; timeoutMs?: number } = {}
+  ): Promise<{ success: boolean; status?: number; info?: EgressIpInfo; error?: string }> {
+    const canonicalHostId = terminalHostManager.resolveCanonicalHostId(hostId);
+    const host = canonicalHostId ? terminalHostManager.getHost(canonicalHostId) : null;
+    const session = canonicalHostId ? terminalHostManager.getSession(canonicalHostId) : null;
+    const agentWs = session?.getAgentWs();
+
+    if (!canonicalHostId || !host) {
+      return {
+        success: false,
+        status: 404,
+        error: `Host '${hostId}' not found`,
+      };
+    }
+
+    if (host.status !== 'online' || !agentWs || agentWs.readyState !== 1) {
+      return {
+        success: false,
+        status: 502,
+        error: `Agent '${hostId}' is offline`,
+      };
+    }
+
+    const now = Date.now();
+    if (!options.refresh) {
+      const cached = this.egressCache.get(canonicalHostId);
+      if (cached && cached.expiresAt > now) {
+        return { success: true, status: 200, info: cached.info };
+      }
+    }
+
+    const timeoutMs = options.timeoutMs ?? EGRESS_REQUEST_TIMEOUT_MS;
+
+    // 1. Primary: Cloudflare trace (returns IP, country code, and POP)
+    const cfRes = await this.fetchViaAgent(canonicalHostId, 'https://1.1.1.1/cdn-cgi/trace', timeoutMs);
+    if (cfRes.ok && cfRes.body) {
+      const parsed = parseCloudflareTrace(cfRes.body);
+      if (parsed.ip) {
+        const info: EgressIpInfo = {
+          ip: parsed.ip,
+          loc: parsed.loc,
+          colo: parsed.colo,
+          source: 'cloudflare',
+          checkedAt: Date.now(),
+        };
+        this.egressCache.set(canonicalHostId, { info, expiresAt: Date.now() + EGRESS_CACHE_TTL_MS });
+        return { success: true, status: 200, info };
+      }
+    }
+
+    // 2. Fallback: ipify JSON
+    const ipifyRes = await this.fetchViaAgent(canonicalHostId, 'https://api.ipify.org?format=json', timeoutMs);
+    if (ipifyRes.ok && ipifyRes.body) {
+      const parsed = parseIpifyJson(ipifyRes.body);
+      if (parsed.ip) {
+        const info: EgressIpInfo = {
+          ip: parsed.ip,
+          source: 'ipify',
+          checkedAt: Date.now(),
+        };
+        this.egressCache.set(canonicalHostId, { info, expiresAt: Date.now() + EGRESS_CACHE_TTL_MS });
+        return { success: true, status: 200, info };
+      }
+    }
+
+    const status = cfRes.statusCode === 504 && ipifyRes.statusCode === 504 ? 504 : 502;
+    return {
+      success: false,
+      status,
+      error: 'Failed to resolve agent egress IP',
+    };
   }
 }
 

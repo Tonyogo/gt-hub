@@ -117,6 +117,17 @@ router.get('/:hostId/ports', async (req: Request, res: Response) => {
   res.status(200).json({ success: true, ports: result.ports || [] });
 });
 
+router.get('/:hostId/egress', async (req: Request, res: Response) => {
+  const hostId = Array.isArray(req.params.hostId) ? req.params.hostId[0] : req.params.hostId;
+  const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  const result = await terminalProxyBridge.getEgressIp(hostId, { refresh });
+  if (!result.success || !result.info) {
+    res.status(result.status || 502).json({ success: false, error: result.error || 'Failed to resolve egress IP' });
+    return;
+  }
+  res.status(200).json({ success: true, ...result.info });
+});
+
 async function parseJsonBody(req: Request): Promise<any> {
   if (req.body && typeof req.body === 'object') {
     return req.body;

@@ -22,9 +22,19 @@ export interface TerminalProxyHandle {
 export interface TerminalProxyViewProps {
   adminKey?: string;
   activeHostId?: string;
+  activeHostName?: string;
+  hubPort?: number;
   isConnected?: boolean;
   onRequestAddNode?: () => void;
   isActive?: boolean;
+}
+
+export interface AgentEgressInfo {
+  ip: string;
+  loc?: string;
+  colo?: string;
+  source?: string;
+  checkedAt?: number;
 }
 
 export interface TargetProbeResult {
@@ -36,12 +46,15 @@ export interface TargetProbeResult {
 }
 
 export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalProxyViewProps>(
-  ({ adminKey, activeHostId, isConnected = true, onRequestAddNode, isActive = false }, ref) => {
+  ({ adminKey, activeHostId, activeHostName, hubPort, isConnected = true, onRequestAddNode, isActive = false }, ref) => {
     const { t } = useTranslation();
 
     const [mobileSection, setMobileSection] = useState<'ports' | 'diagnostics'>('ports');
     const [listeningPorts, setListeningPorts] = useState<ListeningPortInfo[]>([]);
     const [isLoadingPorts, setIsLoadingPorts] = useState<boolean>(false);
+    const [egressInfo, setEgressInfo] = useState<AgentEgressInfo | null>(null);
+    const [isLoadingEgress, setIsLoadingEgress] = useState<boolean>(false);
+    const [egressError, setEgressError] = useState<boolean>(false);
 
     const [copiedKey, setCopiedKey] = useState<string | null>(null);
     const [toastMessage, setToastMessage] = useState<{ text: string; type: 'error' | 'success' } | null>(null);
@@ -147,26 +160,77 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
       [activeHostId, isConnected, getHeaders, showToast, t]
     );
 
+    const fetchEgressIp = useCallback(
+      async (refresh = false) => {
+        if (!activeHostId || !isConnected) {
+          setEgressInfo(null);
+          setEgressError(false);
+          return;
+        }
+        const requestHostId = activeHostId;
+        setIsLoadingEgress(true);
+        setEgressError(false);
+        try {
+          const qs = refresh ? '?refresh=1' : '';
+          const res = await apiFetch(`/api/proxy/${encodeURIComponent(requestHostId)}/egress${qs}`, {
+            headers: getHeaders(),
+          });
+          if (activeHostIdRef.current !== requestHostId) return;
+          if (res.ok) {
+            const data = await res.json();
+            if (activeHostIdRef.current !== requestHostId) return;
+            if (data && typeof data.ip === 'string' && data.ip) {
+              setEgressInfo({
+                ip: data.ip,
+                loc: data.loc,
+                colo: data.colo,
+                source: data.source,
+                checkedAt: data.checkedAt,
+              });
+              setEgressError(false);
+              return;
+            }
+          }
+          setEgressInfo(null);
+          setEgressError(true);
+        } catch {
+          if (activeHostIdRef.current !== requestHostId) return;
+          setEgressInfo(null);
+          setEgressError(true);
+        } finally {
+          if (activeHostIdRef.current === requestHostId) {
+            setIsLoadingEgress(false);
+          }
+        }
+      },
+      [activeHostId, isConnected, getHeaders]
+    );
+
     useImperativeHandle(
       ref,
       () => ({
         refresh: () => {
           fetchListeningPorts(false);
+          fetchEgressIp(true);
         },
       }),
-      [fetchListeningPorts]
+      [fetchListeningPorts, fetchEgressIp]
     );
 
     useEffect(() => {
       setListeningPorts([]);
       setIsLoadingPorts(false);
+      setEgressInfo(null);
+      setIsLoadingEgress(false);
+      setEgressError(false);
     }, [activeHostId]);
 
     useEffect(() => {
       if (isActive && activeHostId && isConnected) {
         fetchListeningPorts(false);
+        fetchEgressIp(false);
       }
-    }, [isActive, activeHostId, isConnected, fetchListeningPorts]);
+    }, [isActive, activeHostId, isConnected, fetchListeningPorts, fetchEgressIp]);
 
     if (!activeHostId || !isConnected) {
       return (
@@ -176,12 +240,28 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
       );
     }
 
+    const proxyIdentifier = (activeHostName || '').trim() || activeHostId;
+    const browserHost = typeof window !== 'undefined' ? window.location.host : 'localhost:8000';
+    const browserHostname = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
+    const browserProtocol = typeof window !== 'undefined' ? window.location.protocol : 'http:';
+    const effectiveHubPort =
+      typeof hubPort === 'number' && Number.isInteger(hubPort) && hubPort > 0
+        ? hubPort
+        : 8000;
+
     const proxyOptions = {
-      hostId: activeHostId,
-      host: typeof window !== 'undefined' ? window.location.host : 'localhost:8000',
-      hostname: typeof window !== 'undefined' ? window.location.hostname : 'localhost',
-      protocol: typeof window !== 'undefined' ? window.location.protocol : 'http:',
+      hostId: proxyIdentifier,
+      host: browserHost,
+      hostname: browserHostname,
+      protocol: browserProtocol,
       adminKey: adminKey || getStoredAdminKey() || undefined,
+    };
+
+    const localProxyOptions = {
+      hostId: proxyIdentifier,
+      host: `127.0.0.1:${effectiveHubPort}`,
+      hostname: '127.0.0.1',
+      protocol: 'http:',
     };
 
     return (
@@ -195,8 +275,13 @@ export const TerminalProxyView = React.forwardRef<TerminalProxyHandle, TerminalP
         <div className="flex-1 min-h-0 flex flex-col gap-3 p-3 sm:p-4 lg:overflow-hidden">
           {/* Top Full-Width Hero Card */}
           <DirectProxyHeroCard
-            hostId={activeHostId}
+            hostId={proxyIdentifier}
             proxyOptions={proxyOptions}
+            localProxyOptions={localProxyOptions}
+            egressInfo={egressInfo}
+            isLoadingEgress={isLoadingEgress}
+            egressError={egressError}
+            onRefreshEgress={() => fetchEgressIp(true)}
             copiedKey={copiedKey}
             onCopy={copyToClipboard}
           />

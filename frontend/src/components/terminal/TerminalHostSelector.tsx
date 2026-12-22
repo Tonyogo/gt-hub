@@ -35,6 +35,7 @@ export interface TerminalHostSelectorProps {
   adminKey: string;
   activeHostId: string;
   onSelectHost: (hostId: string) => void;
+  onHostsMetaChange?: (meta: { activeHostName?: string; hubPort?: number }) => void;
   isAddModalOpen?: boolean;
   onAddModalOpenChange?: (open: boolean) => void;
   connectionStatus?: {
@@ -47,6 +48,7 @@ export function TerminalHostSelector({
   adminKey,
   activeHostId,
   onSelectHost,
+  onHostsMetaChange,
   isAddModalOpen: propIsAddModalOpen,
   onAddModalOpenChange,
   connectionStatus,
@@ -75,6 +77,18 @@ export function TerminalHostSelector({
       } catch {}
     }
     return null;
+  });
+  const [hubPort, setHubPort] = useState<number | undefined>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const cached = window.sessionStorage?.getItem('cached_terminal_hub_port');
+        if (cached) {
+          const parsed = Number(cached);
+          if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) return parsed;
+        }
+      } catch {}
+    }
+    return undefined;
   });
   const hasLoadedRef = useRef<boolean>(false);
   const [isOpen, setIsOpen] = useState<boolean>(false);
@@ -170,6 +184,12 @@ export function TerminalHostSelector({
           setServerStartTime(data.serverStartTime);
           try {
             window.sessionStorage?.setItem('cached_terminal_server_start_time', data.serverStartTime.toString());
+          } catch {}
+        }
+        if (typeof data.hubPort === 'number' && Number.isInteger(data.hubPort) && data.hubPort > 0) {
+          setHubPort(data.hubPort);
+          try {
+            window.sessionStorage?.setItem('cached_terminal_hub_port', data.hubPort.toString());
           } catch {}
         }
       }
@@ -283,6 +303,15 @@ export function TerminalHostSelector({
   const activeHost = useMemo(() => {
     return hosts.find((h) => h.id === activeHostId) || null;
   }, [hosts, activeHostId]);
+
+  useEffect(() => {
+    if (onHostsMetaChange) {
+      onHostsMetaChange({
+        activeHostName: activeHost?.name,
+        hubPort,
+      });
+    }
+  }, [activeHost?.name, hubPort, onHostsMetaChange]);
 
   const filteredHosts = useMemo(() => {
     let list = hosts;

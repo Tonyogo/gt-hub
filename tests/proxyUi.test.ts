@@ -407,11 +407,41 @@ describe('Frontend TerminalProxyView & UnifiedTerminalView Integration', () => {
       'mobileTabPorts:',
       'mobileTabDiagnostics:',
       'copyFailed:',
+      'endpointLocal:',
+      'endpointCurrent:',
+      'egressIpLabel:',
+      'egressIpLoading:',
+      'egressIpFailed:',
+      'egressIpRefresh:',
     ];
     for (const key of requiredKeys) {
       expect(enContent).toContain(key);
       expect(zhContent).toContain(key);
     }
+
+    // Local direct default & egress IP badge checks
+    expect(heroContent).toContain("useState<'local' | 'current'>('local')");
+    expect(heroContent).toContain('data-testid="direct-proxy-endpoint-local"');
+    expect(heroContent).toContain('data-testid="direct-proxy-endpoint-current"');
+    expect(heroContent).toContain('data-testid="proxy-egress-ip-badge"');
+    expect(heroContent).toContain('data-testid="proxy-egress-refresh-btn"');
+
+    const proxyViewContent = fs.readFileSync(proxyViewPath, 'utf-8');
+    expect(proxyViewContent).toContain('127.0.0.1:');
+    expect(proxyViewContent).toContain('activeHostName');
+    expect(proxyViewContent).toContain('hubPort');
+    expect(proxyViewContent).toContain('/egress');
+
+    const selectorContent = fs.readFileSync(
+      path.resolve(__dirname, '../frontend/src/components/terminal/TerminalHostSelector.tsx'),
+      'utf-8'
+    );
+    expect(selectorContent).toContain('onHostsMetaChange');
+    expect(selectorContent).toContain('hubPort');
+
+    const unifiedContent = fs.readFileSync(unifiedPath, 'utf-8');
+    expect(unifiedContent).toContain('activeHostName=');
+    expect(unifiedContent).toContain('hubPort=');
   });
 
   it('verifies TunnelDiagnosticsPanel.tsx implements speedtest, outbound probe, and host-switch abort/reset guards', () => {
