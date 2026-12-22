@@ -257,57 +257,13 @@ describe('Deploy Script Incremental Plan & Contract', () => {
   });
 });
 
-describe('GitHub Actions CI/CD Workflows', () => {
+describe('GitHub Actions Workflows', () => {
   const deployYmlPath = path.join(ROOT_DIR, '.github/workflows/deploy.yml');
   const ciYmlPath = path.join(ROOT_DIR, '.github/workflows/ci.yml');
 
   describe('deploy.yml', () => {
-    it('reuses scripts/install-gt.sh for pure-Rust gt acquisition without Setup Node.js or duplicated fetch/build logic', () => {
-      expect(fs.existsSync(deployYmlPath)).toBe(true);
-      const content = fs.readFileSync(deployYmlPath, 'utf8');
-
-      // Triggers & concurrency
-      expect(content).toContain('push:');
-      expect(content).toContain('branches:');
-      expect(content).toContain('main');
-      expect(content).toContain('workflow_dispatch:');
-      expect(content).toContain('group: deploy');
-      expect(content).toContain('cancel-in-progress: false');
-
-      // Env defaults
-      expect(content).toContain("DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '~/gt-hub' }}");
-      expect(content).toContain("TARGET_HOST: ${{ secrets.GT_HOST || 'gt-hub' }}");
-
-      // Streamlined pure-Rust runner: no Node setup or duplicated gt.cjs build logic
-      expect(content).not.toContain('actions/setup-node');
-      expect(content).not.toContain('npm run build:gt');
-      expect(content).not.toContain('./gt.cjs');
-      expect(content).not.toContain('fetch_and_verify_rust');
-
-      // Delegates Hub + GitHub Release acquisition & SHA-256 verification to scripts/install-gt.sh
-      expect(content).toContain('GT_SERVER_URL="${GT_SERVER}"');
-      expect(content).toContain('GT_INSTALL_DIR="$PWD"');
-      expect(content).toContain('GT_RUNTIME=rust');
-      expect(content).toContain('GT_NO_MODIFY_PATH=1');
-      expect(content).toContain('bash ./scripts/install-gt.sh');
-
-      // Execution directly via ./gt exec
-      expect(content).toContain('./gt exec');
-      expect(content).toContain('--poll');
-      expect(content).toContain('--verbose');
-      expect(content).toContain('npm run deploy');
-
-      // Acquire gt CLI bash script syntax check
-      const acquireMatch = content.match(/- name: Acquire gt CLI[\s\S]*?run: \|\n([\s\S]*?)\n\s*- name: Validate configuration/);
-      expect(acquireMatch).toBeTruthy();
-      execFileSync('bash', ['-n', '-c', acquireMatch![1]]);
-
-      // Remote bash script syntax check
-      const bashMatch = content.match(/bash -c '([\s\S]*?)'\s*(\n|$)/);
-      expect(bashMatch).toBeTruthy();
-      const remoteBash = bashMatch![1];
-      expect(remoteBash).toContain('npm run deploy');
-      execFileSync('bash', ['-n', '-c', remoteBash]);
+    it('is removed so pushes to main do not trigger automated remote deployment', () => {
+      expect(fs.existsSync(deployYmlPath)).toBe(false);
     });
   });
 
