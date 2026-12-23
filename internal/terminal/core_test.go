@@ -115,6 +115,15 @@ func (m *mockPeer) BufferedAmount() int64 {
 	return 0
 }
 
+func (m *mockPeer) ReadMessage(ctx context.Context) (bool, []byte, error) {
+	select {
+	case <-ctx.Done():
+		return false, nil, ctx.Err()
+	case <-m.closeCh:
+		return false, nil, io.EOF
+	}
+}
+
 func TestLogServiceRingAndSubscribe(t *testing.T) {
 	ls := NewLogService()
 	ch, unsub := ls.Subscribe()
