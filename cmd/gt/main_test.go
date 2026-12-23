@@ -138,6 +138,11 @@ func TestStage1CommandRegistration(t *testing.T) {
 		{"cron", "resume"},
 		{"cron", "run"},
 		{"cron", "logs"},
+		{"agent", "start"},
+		{"agent", "stop"},
+		{"agent", "restart"},
+		{"agent", "status"},
+		{"agent", "logs"},
 		{"agent", "name"},
 		{"auth", "login"},
 		{"auth", "status"},
@@ -271,5 +276,43 @@ func TestStage1ExecPassthroughAndExitError(t *testing.T) {
 	}
 	if gotCmd != "ls -la --unknown-flag" || !gotTTY || !gotInteractive {
 		t.Fatalf("unexpected exec start: cmd=%q tty=%v interactive=%v", gotCmd, gotTTY, gotInteractive)
+	}
+}
+
+func TestStage2AgentCommandRegistrationAndStatus(t *testing.T) {
+	t.Setenv("GT_CONFIG_DIR", t.TempDir())
+	var out, errOut bytes.Buffer
+	root := newRootCmd(strings.NewReader(""), &out, &errOut)
+
+	startCmd, _, err := root.Find([]string{"agent", "start"})
+	if err != nil || startCmd == nil {
+		t.Fatalf("agent start not found: %v", err)
+	}
+	for _, flagName := range []string{"permission-mode", "workspace", "no-proxy", "internal-daemon"} {
+		if startCmd.Flags().Lookup(flagName) == nil {
+			t.Fatalf("agent start missing flag %q", flagName)
+		}
+	}
+
+	logsCmd, _, err := root.Find([]string{"agent", "logs"})
+	if err != nil || logsCmd == nil {
+		t.Fatalf("agent logs not found: %v", err)
+	}
+	for _, flagName := range []string{"follow", "lines"} {
+		if logsCmd.Flags().Lookup(flagName) == nil {
+			t.Fatalf("agent logs missing flag %q", flagName)
+		}
+	}
+
+	// agent status when not running should succeed and print "No background agent running."
+	out.Reset()
+	errOut.Reset()
+	cmdStatus := newRootCmd(strings.NewReader(""), &out, &errOut)
+	cmdStatus.SetArgs([]string{"agent", "status"})
+	if err := cmdStatus.Execute(); err != nil {
+		t.Fatalf("agent status failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "No background agent running.") {
+		t.Fatalf("unexpected agent status output: %q", out.String())
 	}
 }

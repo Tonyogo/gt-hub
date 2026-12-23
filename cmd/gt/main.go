@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"github.com/Tonyogo/gt-hub/internal/agent"
 	"github.com/Tonyogo/gt-hub/internal/client"
 	"github.com/Tonyogo/gt-hub/internal/config"
 	"github.com/Tonyogo/gt-hub/internal/mcp"
@@ -586,6 +587,9 @@ func newAgentCmd(gf *globalFlags, stdin io.Reader, stdout, stderr io.Writer) *co
 	agentCmd := &cobra.Command{
 		Use:   "agent",
 		Short: "Manage local machine reverse agent daemon lifecycle",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return cmd.Help()
+		},
 	}
 
 	nameCmd := &cobra.Command{
@@ -602,25 +606,150 @@ func newAgentCmd(gf *globalFlags, stdin io.Reader, stdout, stderr io.Writer) *co
 		},
 	}
 
-	stage2Stub := func(use, short string) *cobra.Command {
-		return &cobra.Command{
+	buildStartCmd := func(use, short string, isRestart bool) *cobra.Command {
+		var srv, key, ctxName, hostID, permMode, workspace string
+		var noProxy, internalDaemon, detach bool
+		cmd := &cobra.Command{
 			Use:   use,
 			Short: short,
 			RunE: func(cmd *cobra.Command, args []string) error {
-				return &client.ExitError{
-					Code: 1,
-					Msg:  fmt.Sprintf("gt agent %s will be implemented in Stage 2.", use),
+				agent.IgnoreSIGHUP()
+				eff := resolveEffective(gf, srv, key, ctxName)
+				if eff.Server == "" || eff.Key == "" {
+					return &client.ExitError{
+						Code: 1,
+						Msg:  "Error: No authenticated server found. Please run 'gt auth login <server> <key>' first.",
+					}
 				}
+				store := config.DefaultStore()
+				dm := agent.NewDaemonManager(store)
+
+				if internalDaemon {
+					ctx, stop := signalContext(cmd.Context())
+					defer stop()
+					return agent.RunDaemon(ctx, agent.DaemonStartOpts{
+						Server:         eff.Server,
+						Key:            eff.Key,
+						Context:        eff.Context,
+						HostID:         hostID,
+						PermissionMode: permMode,
+						Workspace:      workspace,
+						NoProxy:        noProxy,
+						InternalDaemon: true,
+						Store:          store,
+						Stdout:         stdout,
+						Stderr:         stderr,
+					})
+				}
+
+				var replacePID int
+				cur := dm.GetStatus()
+				cliVer := version.Get().Version
+				if isRestart {
+					if cur.Running && cur.PID > 0 {
+						replacePID = cur.PID
+					}
+				} else if cur.Running && cur.PID > 0 {
+					if cur.Version == "" || cur.Version != cliVer {
+						oldVer := cur.Version
+						if oldVer == "" {
+							oldVer = "legacy"
+						}
+						fmt.Fprintf(stdout, "[Agent] Active agent daemon is running outdated version (%s). Upgrading to current CLI version (%s)...\n", oldVer, cliVer)
+						replacePID = cur.PID
+					} else {
+						return &client.ExitError{
+							Code: 1,
+							Msg:  fmt.Sprintf("Error: Agent daemon is already running (PID: %d). Use 'gt agent stop' or 'gt agent restart'.", cur.PID),
+						}
+					}
+				}
+
+				_ = detach // Background daemon is default for start/restart
+				pid, err := agent.StartDaemonBackground(agent.DaemonStartOpts{
+					Server:         eff.Server,
+					Key:            eff.Key,
+					Context:        eff.Context,
+					HostID:         hostID,
+					PermissionMode: permMode,
+					Workspace:      workspace,
+					NoProxy:        noProxy,
+					ReplacePID:     replacePID,
+					Store:          store,
+					Stdout:         stdout,
+					Stderr:         stderr,
+				})
+				if err != nil {
+					return &client.ExitError{Code: 1, Msg: fmt.Sprintf("Error: Failed to start agent daemon: %v", err)}
+				}
+				hostName := store.ResolveAgentName(currentEnvMap()).Name
+				fmt.Fprintf(stdout, "Agent started in background (PID: %d, Host: %s)\n", pid, hostName)
+				fmt.Fprintf(stdout, "Logs: %s\n", dm.LogFile())
+				fmt.Fprintln(stdout, "Run 'gt agent logs -f' to follow logs.")
+				fmt.Fprintln(stdout, "Run 'gt agent stop' to stop agent.")
+				return nil
 			},
 		}
+		addConnectionFlags(cmd, &srv, &key, &ctxName)
+		cmd.Flags().StringVarP(&permMode, "permission-mode", "p", "", "File access permission mode (default or bypass)")
+		cmd.Flags().StringVarP(&workspace, "workspace", "w", "", "Restrict file access to workspace directory")
+		cmd.Flags().BoolVar(&noProxy, "no-proxy", false, "Disable HTTP/TCP reverse proxy tunneling")
+		cmd.Flags().BoolVar(&internalDaemon, "internal-daemon", false, "Internal flag for background daemon execution")
+		_ = cmd.Flags().MarkHidden("internal-daemon")
+		cmd.Flags().StringVar(&hostID, "host-id", "", "Explicit host ID override")
+		cmd.Flags().BoolVarP(&detach, "detach", "d", true, "Run agent daemon in background")
+		return cmd
 	}
 
+	stopCmd := &cobra.Command{
+		Use:   "stop",
+		Short: "Stop the running local agent daemon",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dm := agent.NewDaemonManager(config.DefaultStore())
+			msg, err := dm.Stop()
+			if err != nil {
+				return &client.ExitError{Code: 1, Msg: fmt.Sprintf("Error: %v", err)}
+			}
+			fmt.Fprintln(stdout, msg)
+			return nil
+		},
+	}
+
+	statusCmd := &cobra.Command{
+		Use:   "status",
+		Short: "Display local agent daemon running status",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dm := agent.NewDaemonManager(config.DefaultStore())
+			dm.PrintStatus(stdout)
+			return nil
+		},
+	}
+
+	var logLines int
+	var logFollow bool
+	logsCmd := &cobra.Command{
+		Use:   "logs",
+		Short: "View local agent daemon logs",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			var stop context.CancelFunc
+			if logFollow {
+				ctx, stop = signalContext(ctx)
+				defer stop()
+			}
+			dm := agent.NewDaemonManager(config.DefaultStore())
+			return dm.TailLogs(ctx, stdout, logLines, logFollow)
+		},
+	}
+	logsCmd.Flags().IntVarP(&logLines, "lines", "n", 50, "Number of lines to display")
+	logsCmd.Flags().BoolVarP(&logFollow, "follow", "f", false, "Follow log output")
+
 	agentCmd.AddCommand(
-		stage2Stub("start", "Start the local agent daemon in background"),
-		stage2Stub("stop", "Stop the running local agent daemon"),
-		stage2Stub("restart", "Restart the local agent daemon"),
-		stage2Stub("status", "Display local agent daemon running status"),
-		stage2Stub("logs", "View local agent daemon logs"),
+		buildStartCmd("start", "Start the local agent daemon in background", false),
+		stopCmd,
+		buildStartCmd("restart", "Restart the local agent daemon", true),
+		statusCmd,
+		logsCmd,
 		nameCmd,
 	)
 	return agentCmd
