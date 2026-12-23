@@ -19,6 +19,7 @@ import (
 	"github.com/Tonyogo/gt-hub/internal/client"
 	"github.com/Tonyogo/gt-hub/internal/config"
 	"github.com/Tonyogo/gt-hub/internal/mcp"
+	"github.com/Tonyogo/gt-hub/internal/server"
 	"github.com/Tonyogo/gt-hub/internal/version"
 )
 
@@ -143,6 +144,7 @@ func newRootCmd(stdin io.Reader, stdout, stderr io.Writer) *cobra.Command {
 	rootCmd.AddCommand(newLogoutCmd(gf, stdin, stdout, stderr))
 	rootCmd.AddCommand(newConfigCmd(gf, stdin, stdout, stderr))
 	rootCmd.AddCommand(newMcpCmd(gf, stdin, stdout))
+	rootCmd.AddCommand(newHubCmd())
 
 	return rootCmd
 }
@@ -968,6 +970,56 @@ func newMcpCmd(gf *globalFlags, stdin io.Reader, stdout io.Writer) *cobra.Comman
 	cmd.Flags().StringVar(&nodesCSV, "nodes", "", "Comma-separated allowlist of permitted node IDs or names")
 	cmd.Flags().IntVar(&maxOutput, "max-output", 0, "Maximum output characters before truncation (default: 32768)")
 	addConnectionFlags(cmd, &srv, &key, &ctxName)
+	return cmd
+}
+
+func newHubCmd() *cobra.Command {
+	var host string
+	var port int
+	var key string
+	var noUI bool
+	var logLevel string
+	var timeZone string
+
+	cmd := &cobra.Command{
+		Use:     "hub",
+		Aliases: []string{"server"},
+		Short:   "Start the gt-hub central WebSocket Hub and WebTerminal server",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg := config.LoadHubConfig(os.Getenv)
+			if cmd.Flags().Changed("host") {
+				cfg.Host = host
+			}
+			if cmd.Flags().Changed("port") {
+				cfg.Port = port
+			}
+			if cmd.Flags().Changed("key") {
+				cfg.AdminSecretKey = key
+			}
+			if cmd.Flags().Changed("no-ui") {
+				cfg.EnableUI = !noUI
+			}
+			if cmd.Flags().Changed("log-level") {
+				cfg.LogLevel = logLevel
+			}
+			if cmd.Flags().Changed("time-zone") {
+				cfg.TimeZone = timeZone
+			}
+
+			srv := server.New(cfg)
+			ctx, stop := signalContext(cmd.Context())
+			defer stop()
+			return srv.ListenAndServe(ctx)
+		},
+	}
+
+	cmd.Flags().StringVar(&host, "host", "", "Bind host address (default: env GT_HOST or 0.0.0.0)")
+	cmd.Flags().IntVarP(&port, "port", "p", 0, "Listen port (default: env PORT or 8000)")
+	cmd.Flags().StringVarP(&key, "key", "k", "", "Admin secret key (default: env ADMIN_SECRET_KEY / GT_KEY)")
+	cmd.Flags().BoolVar(&noUI, "no-ui", false, "Disable Web UI static hosting")
+	cmd.Flags().StringVar(&logLevel, "log-level", "", "Log level (default: env LOG_LEVEL or info)")
+	cmd.Flags().StringVar(&timeZone, "time-zone", "", "Server timezone (default: env TIME_ZONE / TZ or Asia/Shanghai)")
+
 	return cmd
 }
 

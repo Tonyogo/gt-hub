@@ -316,3 +316,26 @@ func TestStage2AgentCommandRegistrationAndStatus(t *testing.T) {
 		t.Fatalf("unexpected agent status output: %q", out.String())
 	}
 }
+
+func TestStage3HubCommandRegistration(t *testing.T) {
+	var out, errOut bytes.Buffer
+	root := newRootCmd(strings.NewReader(""), &out, &errOut)
+
+	hubCmd, _, err := root.Find([]string{"hub"})
+	if err != nil || hubCmd == nil {
+		t.Fatalf("hub command not found: %v", err)
+	}
+	if len(hubCmd.Aliases) == 0 || hubCmd.Aliases[0] != "server" {
+		t.Fatalf("expected alias 'server' on hub command, got %v", hubCmd.Aliases)
+	}
+	for _, flagName := range []string{"host", "port", "key", "no-ui", "log-level", "time-zone"} {
+		if hubCmd.Flags().Lookup(flagName) == nil {
+			t.Fatalf("hub command missing flag %q", flagName)
+		}
+	}
+
+	serverCmd, _, err := root.Find([]string{"server"})
+	if err != nil || serverCmd == nil || serverCmd.Name() != "hub" {
+		t.Fatalf("server alias lookup failed: cmd=%v err=%v", serverCmd, err)
+	}
+}

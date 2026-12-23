@@ -204,27 +204,32 @@ func TestProxyBridgeTCPDataChannelsAndRPCs(t *testing.T) {
 
 	// Register session and 17 agent-data channels (17th should close 1008 due to cap 16)
 	pb.RegisterAgentSession("tcp-host", "sess-1")
+	chCtx, chCancel := context.WithCancel(context.Background())
+	defer chCancel()
 	var dataPeers []*mockPeer
-	for i := 0; i < 17; i++ {
+	for i := 0; i < 16; i++ {
 		dp := newMockPeer(protocol.Capabilities{BinaryControl: true})
 		r := httptest.NewRequest(http.MethodGet, "/api/terminal/agent-data-ws?hostId=tcp-host&sessionId=sess-1&channelId="+string(rune('a'+i)), nil)
-		if i < 16 {
-			done := make(chan struct{})
-			go func(p *mockPeer, req *http.Request) {
-				defer close(done)
-				pb.HandleAgentDataConnection(context.Background(), p, req)
-			}(dp, r)
-			dataPeers = append(dataPeers, dp)
-			_ = done
-		} else {
-			pb.HandleAgentDataConnection(context.Background(), dp, r)
-			if !dp.closed || dp.closeCode != 1008 {
-				t.Fatalf("17th data channel should close with 1008, got closed=%v code=%d", dp.closed, dp.closeCode)
-			}
-		}
+		go pb.HandleAgentDataConnection(chCtx, dp, r)
+		dataPeers = append(dataPeers, dp)
 	}
-	// Wait briefly for channel registrations
-	time.Sleep(30 * time.Millisecond)
+	// Deterministically wait for all 16 channels to register before testing the 17th cap
+	regDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(regDeadline) {
+		pb.mu.Lock()
+		n := len(pb.hostDataChannels["tcp-host"])
+		pb.mu.Unlock()
+		if n == 16 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	dp17 := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	r17 := httptest.NewRequest(http.MethodGet, "/api/terminal/agent-data-ws?hostId=tcp-host&sessionId=sess-1&channelId=q", nil)
+	pb.HandleAgentDataConnection(chCtx, dp17, r17)
+	if !dp17.closed || dp17.closeCode != 1008 {
+		t.Fatalf("17th data channel should close with 1008, got closed=%v code=%d", dp17.closed, dp17.closeCode)
+	}
 
 	// Open TCP stream via CLI peer or OpenLocalTcpStream: verify it selects a data channel
 	var dataChanUsed *mockPeer
