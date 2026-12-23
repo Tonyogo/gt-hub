@@ -38,7 +38,7 @@ func SpawnPipe(opts SpawnOptions) (PtyProcess, error) {
 		cmd.Dir = opts.Cwd
 	}
 	cmd.Env = buildProcessEnv(opts.Env)
-	SetDetachedProcessAttr(cmd)
+	SetChildProcessAttr(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

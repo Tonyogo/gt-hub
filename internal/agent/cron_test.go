@@ -50,13 +50,15 @@ func TestCronSchedulerSyncTriggerHubAndConcurrency(t *testing.T) {
 		mu.Unlock()
 	})
 
+	printCmd, printEnv := testPrintCmd("cron-cmd-ok")
 	sched.SyncJobs([]CronJobConfig{
 		{
 			ID:          "j-cmd",
 			Name:        "cmd-job",
 			Cron:        "0 * * * *",
 			Source:      "command",
-			Command:     testPrintCmd("cron-cmd-ok"),
+			Command:     printCmd,
+			Env:         printEnv,
 			Concurrency: "forbid",
 			Status:      "active",
 		},

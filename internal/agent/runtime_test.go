@@ -148,16 +148,12 @@ func TestTaskManagerLifecycle(t *testing.T) {
 	defer tm.Shutdown()
 
 	// 1. StartTask + persistence + OnFinish
-	printCmd := testPrintCmd("hello-1")
-	if runtime.GOOS == "windows" {
-		printCmd = "<nul set /p =hello-1& echo.& <nul set /p =hello-2& echo."
-	} else {
-		printCmd = "printf 'hello-1\\nhello-2\\n'"
-	}
+	printCmd, printEnv := testPrintCmd(`hello-1\nhello-2\n`)
 	finishedCh := make(chan TaskFinishedEvent, 1)
 	res, err := tm.StartTask(TaskStartOpts{
 		TaskID:              "t1",
 		Command:             printCmd,
+		Env:                 printEnv,
 		IncludeFinishOutput: true,
 		OnFinish: func(ev TaskFinishedEvent) {
 			finishedCh <- ev

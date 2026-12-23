@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -14,15 +15,21 @@ func TestAgentTestHelper(t *testing.T) {
 		return
 	}
 	mode := ""
+	arg := ""
 	for i, a := range os.Args {
 		if a == "--" && i+1 < len(os.Args) {
 			mode = os.Args[i+1]
+			if i+2 < len(os.Args) {
+				arg = os.Args[i+2]
+			}
 			break
 		}
 	}
 	switch mode {
 	case "cat":
 		_, _ = io.Copy(os.Stdout, os.Stdin)
+	case "print":
+		_, _ = io.WriteString(os.Stdout, strings.ReplaceAll(arg, `\n`, "\n"))
 	case "sleep":
 		time.Sleep(10 * time.Second)
 	case "sleep-short":
@@ -33,7 +40,7 @@ func TestAgentTestHelper(t *testing.T) {
 
 func testCatCmd() (string, []string) {
 	if runtime.GOOS == "windows" {
-		return fmt.Sprintf(`"%s" -test.run=^TestAgentTestHelper$ -- cat`, os.Args[0]),
+		return fmt.Sprintf(`"%s" -test.run=TestAgentTestHelper$ -- cat`, os.Args[0]),
 			append(os.Environ(), "GT_TEST_HELPER=1")
 	}
 	return "cat", nil
@@ -45,7 +52,7 @@ func testSleepCmd(short bool) (string, map[string]string) {
 		if short {
 			mode = "sleep-short"
 		}
-		return fmt.Sprintf(`"%s" -test.run=^TestAgentTestHelper$ -- %s`, os.Args[0], mode),
+		return fmt.Sprintf(`"%s" -test.run=TestAgentTestHelper$ -- %s`, os.Args[0], mode),
 			map[string]string{"GT_TEST_HELPER": "1"}
 	}
 	if short {
@@ -54,9 +61,11 @@ func testSleepCmd(short bool) (string, map[string]string) {
 	return "sleep 10", nil
 }
 
-func testPrintCmd(s string) string {
+func testPrintCmd(s string) (string, map[string]string) {
 	if runtime.GOOS == "windows" {
-		return "<nul set /p =" + s
+		return fmt.Sprintf(`"%s" -test.run=TestAgentTestHelper$ -- print %s`, os.Args[0], s),
+			map[string]string{"GT_TEST_HELPER": "1"}
 	}
-	return fmt.Sprintf("printf '%%s' '%s'", s)
+	escaped := strings.ReplaceAll(s, `\n`, "\n")
+	return fmt.Sprintf("printf '%%s' '%s'", escaped), nil
 }

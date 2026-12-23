@@ -104,7 +104,7 @@ export function useTerminalWebSocket({
         return;
       }
 
-      const isMobileDevice = isMobileRef?.current || (typeof window !== 'undefined' && (window.innerWidth < 768 || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)));
+      const isMobileDevice = isMobileRef?.current || (typeof window !== 'undefined' && (window.innerWidth < 768 || (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent))));
       if (isMobileDevice && !force && lastSentRowsRef.current > 0) {
         const isWidthUnchanged = Math.abs(cols - lastSentColsRef.current) <= 2;
         const isHeightShrunk = rows < lastSentRowsRef.current;

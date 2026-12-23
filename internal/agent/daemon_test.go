@@ -203,12 +203,14 @@ func TestRunnerIntegrationWithMockHub(t *testing.T) {
 				"action": "stat",
 				"path":   filepath.Join(wsDir, "sample.txt"),
 			}, "fr-1")
+			printCmd, printEnv := testPrintCmd("runner-ok")
 			_ = conn.SendControl(r.Context(), map[string]any{
 				"type":    "cmd_exec",
 				"reqId":   "ce-1",
 				"action":  "start",
 				"taskId":  "task-1",
-				"command": testPrintCmd("runner-ok"),
+				"command": printCmd,
+				"env":     printEnv,
 			}, "ce-1")
 			_ = conn.SendControl(r.Context(), map[string]any{
 				"type":      "cron_list",

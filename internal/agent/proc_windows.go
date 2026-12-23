@@ -37,6 +37,19 @@ func SetDetachedProcessAttr(cmd *exec.Cmd) {
 	cmd.SysProcAttr.CreationFlags |= createNewProcessGroup | detachedProcess
 }
 
+func SetChildProcessAttr(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	// Keep redirected stdin/stdout/stderr pipes working cleanly under cmd.exe
+	// without DETACHED_PROCESS while isolating the child in its own process group.
+	cmd.SysProcAttr.CreationFlags |= createNewProcessGroup
+	cmd.SysProcAttr.HideWindow = true
+}
+
 func KillProcessTree(pid int, sig string) error {
 	if pid <= 0 {
 		return nil

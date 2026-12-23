@@ -363,13 +363,15 @@ func TestCmdExecHandler(t *testing.T) {
 	}
 
 	sleepCmd, sleepEnv := testSleepCmd(false)
+	printCmd, printEnv := testPrintCmd("exec-ok")
 
 	// start
 	HandleCmdExec(map[string]any{
 		"reqId":   "c1",
 		"action":  "start",
 		"taskId":  "exec-1",
-		"command": testPrintCmd("exec-ok"),
+		"command": printCmd,
+		"env":     printEnv,
 	}, tm, send)
 	r1 := <-resCh
 	if r1["success"] != true {

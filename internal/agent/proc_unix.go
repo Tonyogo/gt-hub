@@ -37,6 +37,10 @@ func SetDetachedProcessAttr(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Setsid = true
 }
 
+func SetChildProcessAttr(cmd *exec.Cmd) {
+	SetDetachedProcessAttr(cmd)
+}
+
 func parseUnixSignal(sig string) syscall.Signal {
 	switch strings.ToUpper(strings.TrimSpace(sig)) {
 	case "", "SIGTERM":

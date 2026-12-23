@@ -67,6 +67,30 @@ func TestSpawnPipeEchoAndExitCode(t *testing.T) {
 	}
 }
 
+func readAllWithTimeout(t *testing.T, p PtyProcess, timeout time.Duration) []byte {
+	t.Helper()
+	type res struct {
+		data []byte
+		err  error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		b, err := io.ReadAll(p)
+		ch <- res{data: b, err: err}
+	}()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			t.Fatalf("ReadAll: %v", r.err)
+		}
+		return r.data
+	case <-time.After(timeout):
+		_ = p.Kill("SIGKILL")
+		t.Fatalf("timed out after %v waiting for pipe EOF (pid=%d)", timeout, p.PID())
+		return nil
+	}
+}
+
 func TestSpawnPipeStdinCloseAndNormalization(t *testing.T) {
 	catCmd, catEnv := testCatCmd()
 
@@ -85,10 +109,7 @@ func TestSpawnPipeStdinCloseAndNormalization(t *testing.T) {
 	if err := p.CloseStdin(); err != nil {
 		t.Fatalf("CloseStdin: %v", err)
 	}
-	out, err := io.ReadAll(p)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
+	out := readAllWithTimeout(t, p, 5*time.Second)
 	code, err := p.Wait()
 	if err != nil || code != 0 {
 		t.Fatalf("Wait = (%d, %v), want (0, nil)", code, err)
@@ -113,10 +134,7 @@ func TestSpawnPipeStdinCloseAndNormalization(t *testing.T) {
 	if _, err := pTTY.Write([]byte{0x04}); err != nil {
 		t.Fatalf("Write 0x04: %v", err)
 	}
-	outTTY, err := io.ReadAll(pTTY)
-	if err != nil {
-		t.Fatalf("ReadAll tty: %v", err)
-	}
+	outTTY := readAllWithTimeout(t, pTTY, 5*time.Second)
 	_, _ = pTTY.Wait()
 	if !bytes.Contains(outTTY, []byte("line1\n")) {
 		t.Fatalf("expected \\r normalized to \\n, got %q", outTTY)
@@ -139,10 +157,7 @@ func TestSpawnPipeStdinCloseAndNormalization(t *testing.T) {
 	if err := pRaw.CloseStdin(); err != nil {
 		t.Fatalf("CloseStdin raw: %v", err)
 	}
-	outRaw, err := io.ReadAll(pRaw)
-	if err != nil {
-		t.Fatalf("ReadAll raw: %v", err)
-	}
+	outRaw := readAllWithTimeout(t, pRaw, 5*time.Second)
 	_, _ = pRaw.Wait()
 	if !bytes.Equal(outRaw, payload) {
 		t.Fatalf("raw stdin mismatch: got %x, want %x", outRaw, payload)

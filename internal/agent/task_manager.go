@@ -602,7 +602,7 @@ func (tm *TaskManager) StartTask(opts TaskStartOpts) (map[string]any, error) {
 	cmd := newShellCmd(shell, opts.Command)
 	cmd.Dir = workingDir
 	cmd.Env = buildTaskEnv(opts.Env)
-	SetDetachedProcessAttr(cmd)
+	SetChildProcessAttr(cmd)
 
 	if opts.HasStdin || opts.Stdin != "" {
 		cmd.Stdin = strings.NewReader(opts.Stdin)
