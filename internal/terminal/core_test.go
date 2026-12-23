@@ -1,0 +1,476 @@
+package terminal
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/Tonyogo/gt-hub/internal/mcp"
+	"github.com/Tonyogo/gt-hub/internal/protocol"
+)
+
+type mockPeer struct {
+	mu           sync.Mutex
+	closed       bool
+	closeCode    websocket.StatusCode
+	closeReason  string
+	caps         protocol.Capabilities
+	controls     []map[string]any
+	binaries     [][]byte
+	texts        []string
+	onControl    func(map[string]any)
+	onBinary     func([]byte)
+	onText       func(string)
+	closeCh      chan struct{}
+}
+
+func newMockPeer(caps protocol.Capabilities) *mockPeer {
+	return &mockPeer{
+		caps:    caps,
+		closeCh: make(chan struct{}),
+	}
+}
+
+func (m *mockPeer) SendControl(_ context.Context, payload map[string]any, _ string) error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return io.ErrClosedPipe
+	}
+	cp := make(map[string]any, len(payload))
+	for k, v := range payload {
+		cp[k] = v
+	}
+	m.controls = append(m.controls, cp)
+	fn := m.onControl
+	m.mu.Unlock()
+	if fn != nil {
+		fn(cp)
+	}
+	return nil
+}
+
+func (m *mockPeer) SendBinary(_ context.Context, payload []byte) error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return io.ErrClosedPipe
+	}
+	cp := append([]byte(nil), payload...)
+	m.binaries = append(m.binaries, cp)
+	fn := m.onBinary
+	m.mu.Unlock()
+	if fn != nil {
+		fn(cp)
+	}
+	return nil
+}
+
+func (m *mockPeer) SendText(_ context.Context, text string) error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return io.ErrClosedPipe
+	}
+	m.texts = append(m.texts, text)
+	fn := m.onText
+	m.mu.Unlock()
+	if fn != nil {
+		fn(text)
+	}
+	return nil
+}
+
+func (m *mockPeer) Close(code websocket.StatusCode, reason string) error {
+	m.mu.Lock()
+	if !m.closed {
+		m.closed = true
+		m.closeCode = code
+		m.closeReason = reason
+		close(m.closeCh)
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *mockPeer) IsOpen() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.closed
+}
+
+func (m *mockPeer) Caps() protocol.Capabilities {
+	return m.caps
+}
+
+func (m *mockPeer) BufferedAmount() int64 {
+	return 0
+}
+
+func TestLogServiceRingAndSubscribe(t *testing.T) {
+	ls := NewLogService()
+	ch, unsub := ls.Subscribe()
+	defer unsub()
+
+	for i := 0; i < 120; i++ {
+		lvl := "info"
+		if i == 0 {
+			lvl = "bogus"
+		}
+		ls.AddLog(lvl, "msg")
+	}
+
+	hist := ls.History()
+	if len(hist) != 100 {
+		t.Fatalf("expected 100 log entries, got %d", len(hist))
+	}
+	if hist[0].ID != 21 {
+		t.Fatalf("expected oldest retained ID 21, got %d", hist[0].ID)
+	}
+
+	ls.AddLog("bogus_level", "check coercion")
+	select {
+	case entry := <-ch:
+		if entry.Level != "info" && entry.Message != "msg" {
+			// drain earlier events
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for log subscriber")
+	}
+
+	hist2 := ls.History()
+	last := hist2[len(hist2)-1]
+	if last.Level != "info" {
+		t.Fatalf("expected coerced level info, got %q", last.Level)
+	}
+}
+
+func TestRPCDispatcherTimeoutAndDisconnect(t *testing.T) {
+	d := NewRPCDispatcher()
+	reqID, ch, cancel := d.CreateFileRPC("h1", 50*time.Millisecond)
+	defer cancel()
+
+	// Resolve immediately
+	d.ResolveFileRPC(map[string]any{"reqId": reqID, "success": true, "data": "ok"})
+	res := <-ch
+	if ok, _ := res["success"].(bool); !ok {
+		t.Fatalf("expected success=true, got %+v", res)
+	}
+
+	// Timeout case
+	_, chTO, cancelTO := d.CreateCmdRPC("h1", 30*time.Millisecond)
+	defer cancelTO()
+	resTO := <-chTO
+	if ok, _ := resTO["success"].(bool); ok {
+		t.Fatalf("expected timeout failure, got %+v", resTO)
+	}
+
+	// Disconnect cancellation
+	_, chDisc, cancelDisc := d.CreateFileRPC("h2", 5*time.Second)
+	defer cancelDisc()
+	d.CancelForHost("h2", "disconnected")
+	resDisc := <-chDisc
+	if ok, _ := resDisc["success"].(bool); ok {
+		t.Fatalf("expected disconnect cancellation failure, got %+v", resDisc)
+	}
+	if f, c := d.PendingCount(); f != 0 || c != 0 {
+		t.Fatalf("expected 0 pending RPCs, got file=%d cmd=%d", f, c)
+	}
+}
+
+func TestHostManagerRegistrationConflictAndSession(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+
+	agent1 := newMockPeer(protocol.Capabilities{BinaryControl: true, FramedTerminal: true})
+	h1, err := hm.RegisterAgent(RegisterAgentOpts{
+		HostID:    "host-1111",
+		Name:      "alpha",
+		MachineID: "mach-1",
+		AgentPeer: agent1,
+	})
+	if err != nil {
+		t.Fatalf("RegisterAgent 1 failed: %v", err)
+	}
+	if h1.Status != "online" {
+		t.Fatalf("expected online status, got %q", h1.Status)
+	}
+
+	// Duplicate online machineId with different hostId must fail
+	agentDup := newMockPeer(protocol.Capabilities{})
+	if _, err := hm.RegisterAgent(RegisterAgentOpts{
+		HostID:    "host-2222",
+		Name:      "beta",
+		MachineID: "mach-1",
+		AgentPeer: agentDup,
+	}); err == nil {
+		t.Fatal("expected duplicate machineId conflict error")
+	}
+
+	// Duplicate online name must fail
+	if _, err := hm.RegisterAgent(RegisterAgentOpts{
+		HostID:    "host-3333",
+		Name:      "alpha",
+		MachineID: "mach-3",
+		AgentPeer: agentDup,
+	}); err == nil {
+		t.Fatal("expected duplicate name conflict error")
+	}
+
+	// Resolution by ID, name, and 4-char prefix
+	if got := hm.ResolveCanonicalHostID("host-1111"); got != "host-1111" {
+		t.Fatalf("resolve by id = %q", got)
+	}
+	if got := hm.ResolveCanonicalHostID("alpha"); got != "host-1111" {
+		t.Fatalf("resolve by name = %q", got)
+	}
+	if got := hm.ResolveCanonicalHostID("host"); got != "host-1111" {
+		t.Fatalf("resolve by prefix = %q", got)
+	}
+
+	// Supersede agent1 with agent1New; unregistering stale agent1 must NOT mark offline
+	agent1New := newMockPeer(protocol.Capabilities{BinaryControl: true, FramedTerminal: true})
+	if _, err := hm.RegisterAgent(RegisterAgentOpts{
+		HostID:    "host-1111",
+		Name:      "alpha",
+		MachineID: "mach-1",
+		AgentPeer: agent1New,
+	}); err != nil {
+		t.Fatalf("re-register agent1New failed: %v", err)
+	}
+	hm.UnregisterAgent("host-1111", agent1)
+	if got := hm.GetHost("host-1111"); got == nil || got.Status != "online" {
+		t.Fatalf("stale unregister wrongly marked host offline: %+v", got)
+	}
+
+	// Session attach, history replay, resize, broadcast, split pane
+	sess := hm.GetSession("host-1111", "main")
+	if sess == nil {
+		t.Fatal("expected main session")
+	}
+	hm.HandleAgentData("host-1111", []byte("hello history\n"))
+	browser := newMockPeer(protocol.Capabilities{})
+	sess.Attach(browser)
+	sess.Resize(120, 40, false)
+	hm.HandleAgentData("host-1111", []byte("live out"))
+	time.Sleep(30 * time.Millisecond)
+
+	browser.mu.Lock()
+	var combined bytes.Buffer
+	for _, b := range browser.binaries {
+		combined.Write(b)
+	}
+	for _, txt := range browser.texts {
+		combined.WriteString(txt)
+	}
+	browser.mu.Unlock()
+	if !bytes.Contains(combined.Bytes(), []byte("hello history")) || !bytes.Contains(combined.Bytes(), []byte("live out")) {
+		t.Fatalf("browser missed history or live output: %q", combined.String())
+	}
+
+	// Offline + prune
+	hm.UnregisterAgent("host-1111", agent1New)
+	if got := hm.GetHost("host-1111"); got == nil || got.Status != "offline" {
+		t.Fatalf("expected offline after unregister, got %+v", got)
+	}
+	pruned := hm.PruneOfflineHosts(0)
+	if len(pruned) != 1 || pruned[0] != "host-1111" {
+		t.Fatalf("expected pruned=[host-1111], got %v", pruned)
+	}
+}
+
+func TestExecBridgeFlow(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	eb := NewExecBridge(hm)
+
+	var startedTaskID string
+	var wg sync.WaitGroup
+	wg.Add(1)
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	agentPeer.onControl = func(ctrl map[string]any) {
+		if ctrl["type"] == "cmd_exec" && ctrl["action"] == "start_stream" {
+			startedTaskID, _ = ctrl["taskId"].(string)
+			wg.Done()
+		}
+	}
+	_, err := hm.RegisterAgent(RegisterAgentOpts{
+		HostID:    "exec-host",
+		Name:      "exec-node",
+		AgentPeer: agentPeer,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cliPeer := newMockPeer(protocol.Capabilities{})
+	sess := eb.NewCLISession(cliPeer, "exec-host")
+	if sess == nil {
+		t.Fatal("expected CLI exec session")
+	}
+
+	sess.HandleMessage(false, []byte(`{"type":"exec_start","command":"echo hi","tty":false,"interactive":true}`))
+	wg.Wait()
+
+	// Check exec_started sent to CLI
+	cliPeer.mu.Lock()
+	if len(cliPeer.texts) == 0 {
+		t.Fatal("expected exec_started text frame")
+	}
+	var startedMsg map[string]any
+	_ = json.Unmarshal([]byte(cliPeer.texts[0]), &startedMsg)
+	cliPeer.mu.Unlock()
+	if startedMsg["type"] != "exec_started" || startedMsg["taskId"] != startedTaskID {
+		t.Fatalf("unexpected exec_started: %+v", startedMsg)
+	}
+
+	// Send binary stdin -> expect STREAM_INPUT to agent
+	sess.HandleMessage(true, []byte("stdin-data"))
+	agentPeer.mu.Lock()
+	var gotInput bool
+	for _, b := range agentPeer.binaries {
+		if pkt, ok := protocol.DecodeBinaryPacket(b); ok && pkt.MsgType == protocol.MsgStreamInput && pkt.ID == startedTaskID && string(pkt.Payload) == "stdin-data" {
+			gotInput = true
+		}
+	}
+	agentPeer.mu.Unlock()
+	if !gotInput {
+		t.Fatal("expected STREAM_INPUT packet forwarded to agent")
+	}
+
+	// Agent sends STREAM_OUTPUT -> relayed to CLI
+	outPkt, _ := protocol.EncodeBinaryPacket(protocol.MsgStreamOutput, startedTaskID, []byte("stdout-data"))
+	eb.HandleAgentStreamBinary("exec-host", outPkt)
+
+	// Agent sends cmd_stream_exit -> CLI receives exec_exit and closes 1000
+	eb.HandleAgentStreamControl("exec-host", map[string]any{
+		"type":     "cmd_stream_exit",
+		"taskId":   startedTaskID,
+		"exitCode": 0,
+	})
+
+	cliPeer.mu.Lock()
+	closedCode := cliPeer.closeCode
+	cliPeer.mu.Unlock()
+	if closedCode != websocket.StatusNormalClosure {
+		t.Fatalf("expected CLI close 1000, got %d", closedCode)
+	}
+}
+
+func TestCronServiceValidationPersistenceAndSync(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	dir := t.TempDir()
+	cs := NewCronService(dir, "Asia/Shanghai", hm)
+
+	if _, err := cs.ResolveCanonicalNodeID("../evil"); err == nil {
+		t.Fatal("expected traversal error for ../evil")
+	}
+	if _, err := cs.ResolveCanonicalNodeID("a/b"); err == nil {
+		t.Fatal("expected traversal error for a/b")
+	}
+
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{
+		HostID:    "cron-node",
+		Name:      "cron-node",
+		AgentPeer: agentPeer,
+	})
+
+	job, err := cs.AddJob("cron-node", map[string]any{
+		"name":    "nightly",
+		"cron":    "0 2 * * *",
+		"command": "echo ok",
+	})
+	if err != nil {
+		t.Fatalf("AddJob failed: %v", err)
+	}
+	if job.ID == "" {
+		t.Fatal("expected generated job ID")
+	}
+
+	// Check file permissions & existence
+	cronFile := filepath.Join(dir, "cron-node.json")
+	if _, err := os.Stat(cronFile); err != nil {
+		t.Fatalf("cron file not persisted: %v", err)
+	}
+
+	// Record 105 executions -> cap at 100
+	for i := 0; i < 105; i++ {
+		if err := cs.RecordExecution("cron-node", CronExecutionRecord{
+			ExecutionID: "exec-" + string(rune('a'+(i%26))),
+			JobID:       job.ID,
+			JobName:     job.Name,
+			Status:      "completed",
+		}); err != nil {
+			t.Fatalf("RecordExecution: %v", err)
+		}
+	}
+
+	raw, err := os.ReadFile(cronFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diskData NodeCronData
+	if err := json.Unmarshal(raw, &diskData); err != nil {
+		t.Fatal(err)
+	}
+	if len(diskData.Executions) != 100 {
+		t.Fatalf("expected 100 capped executions, got %d", len(diskData.Executions))
+	}
+
+	// SyncOnConnect pushes cron_sync
+	agentPeer.mu.Lock()
+	agentPeer.controls = nil
+	agentPeer.mu.Unlock()
+	cs.SyncOnConnect("cron-node")
+
+	agentPeer.mu.Lock()
+	var synced bool
+	for _, c := range agentPeer.controls {
+		if c["type"] == "cron_sync" {
+			synced = true
+		}
+	}
+	agentPeer.mu.Unlock()
+	if !synced {
+		t.Fatal("expected cron_sync control frame on connect")
+	}
+}
+
+func TestDirectMCPAdapter(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	ls := NewLogService()
+	cb := NewExecCallbackService(nil)
+	defer cb.ClearAll()
+	es := NewExecService(hm, ls, cb, nil)
+	fs := NewFileService(hm)
+	cs := NewCronService(t.TempDir(), "Asia/Shanghai", hm)
+
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{
+		HostID:    "mcp-node-1",
+		Name:      "mcp-one",
+		Hostname:  "mcp-host",
+		IP:        "10.0.0.2",
+		Platform:  "linux",
+		AgentPeer: newMockPeer(protocol.Capabilities{}),
+	})
+
+	var adapter mcp.BackendAdapter = NewDirectMCPAdapter(hm, es, fs, cs)
+	nodes, err := adapter.ListNodes(context.Background())
+	if err != nil {
+		t.Fatalf("ListNodes: %v", err)
+	}
+	if len(nodes) != 1 || nodes[0].ID != "mcp-node-1" {
+		t.Fatalf("unexpected nodes: %+v", nodes)
+	}
+}
