@@ -4,7 +4,17 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Commonly Used Commands
 
-### Build Commands
+### Go Single-Binary Commands (Primary on `feat/go-rewrite`)
+- Build host single binary (embeds `dist/frontend` via `-tags embed_web`): `bash scripts/build-go.sh`
+- Build all 6 platform release archives (`linux-{x64,arm64}`, `darwin-{x64,arm64}`, `win32-{x64,arm64}`) + `SHA256SUMS.txt`: `bash scripts/build-go.sh --all`
+- Skip frontend rebuild during iteration: `bash scripts/build-go.sh --skip-frontend`
+- Run Go test suite & vet (explicit packages avoid sweeping `node_modules/`): `go test -race -count=1 ./cmd/... ./internal/... && go vet ./cmd/... ./internal/...`
+- Run Go Hub server: `./dist/gt hub` (alias: `./dist/gt server`; flags `--host`, `--port`, `--key`, `--no-ui`, `--log-level`, `--time-zone`)
+- Run Go Agent / CLI: `./dist/gt agent start`, `./dist/gt nodes`, `./dist/gt exec <node> <cmd>`
+- Release config: `.goreleaser.yaml` + `.github/workflows/release.yml` (tag `v*` publishes to `Tonyogo/gt-hub`)
+- Note: Always build Go binaries with `CGO_ENABLED=0` and include `-tags embed_web` once `internal/web/dist/index.html` exists. Version is injected via `-ldflags` into `github.com/Tonyogo/gt-hub/internal/version.{Version,GitCommit,BuildTime}` (default source: `package.json`).
+
+### Build Commands (Legacy TypeScript, Coexisting Until Cutover)
 - Full project build: `npm run build` (builds frontend, compiles backend with esbuild, and bundles CLI)
 - Build backend only: `npm run build:backend` (bundles `src/index.ts` -> `dist/src/index.js` via esbuild with `packages: 'external'`)
 - Build frontend only: `npm run build:frontend`
