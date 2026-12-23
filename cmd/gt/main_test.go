@@ -3,9 +3,13 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/Tonyogo/gt-hub/internal/client"
+	"github.com/Tonyogo/gt-hub/internal/protocol"
 	"github.com/Tonyogo/gt-hub/internal/version"
 )
 
@@ -103,5 +107,169 @@ func TestMcpCommandStdioAndLargeLine(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"id":99`) || !strings.Contains(out.String(), `-32601`) {
 		t.Fatalf("unexpected big line response: %q", out.String())
+	}
+}
+
+func TestStage1CommandRegistration(t *testing.T) {
+	var out, errOut bytes.Buffer
+	root := newRootCmd(strings.NewReader(""), &out, &errOut)
+
+	checkPaths := [][]string{
+		{"version"},
+		{"nodes"},
+		{"nodes", "prune"},
+		{"ps"},
+		{"exec"},
+		{"cp"},
+		{"forward"},
+		{"proxy"},
+		{"speedtest"},
+		{"task", "ls"},
+		{"task", "list"},
+		{"task", "logs"},
+		{"task", "kill"},
+		{"cron", "ls"},
+		{"cron", "list"},
+		{"cron", "add"},
+		{"cron", "rm"},
+		{"cron", "remove"},
+		{"cron", "delete"},
+		{"cron", "pause"},
+		{"cron", "resume"},
+		{"cron", "run"},
+		{"cron", "logs"},
+		{"agent", "name"},
+		{"auth", "login"},
+		{"auth", "status"},
+		{"auth", "logout"},
+		{"login"},
+		{"logout"},
+		{"config", "get-contexts"},
+		{"config", "current-context"},
+		{"config", "use-context"},
+		{"config", "set-context"},
+		{"config", "delete-context"},
+		{"config", "view"},
+		{"config", "list"},
+		{"mcp"},
+	}
+
+	for _, path := range checkPaths {
+		found, _, err := root.Find(path)
+		if err != nil || found == nil || found == root {
+			t.Fatalf("command path %v not registered: found=%v err=%v", path, found, err)
+		}
+	}
+}
+
+func TestStage1VersionRemoteAndConfigDispatch(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/terminal/version" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("x-admin-key") != "sec" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"version":   "1.3.2-srv",
+			"gitCommit": "deadbeef",
+			"buildTime": "2026-12-23T00:00:00Z",
+			"platform":  "linux/amd64",
+		})
+	}))
+	defer srv.Close()
+
+	// Remote version via -s and -k
+	var out, errOut bytes.Buffer
+	cmd := newRootCmd(strings.NewReader(""), &out, &errOut)
+	cmd.SetArgs([]string{"version", "--json", "-s", srv.URL, "-k", "sec"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("version --json remote: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	srvObj, ok := parsed["server"].(map[string]any)
+	if !ok || srvObj["version"] != "1.3.2-srv" {
+		t.Fatalf("unexpected server version: %+v", parsed)
+	}
+
+	// Config contexts against temp GT_CONFIG_DIR
+	t.Setenv("GT_CONFIG_DIR", t.TempDir())
+	out.Reset()
+	errOut.Reset()
+	cmdCfg := newRootCmd(strings.NewReader(""), &out, &errOut)
+	cmdCfg.SetArgs([]string{"config", "set-context", "staging", "-s", "https://s.example", "-k", "sec"})
+	if err := cmdCfg.Execute(); err != nil {
+		t.Fatalf("set-context: %v", err)
+	}
+
+	out.Reset()
+	cmdUse := newRootCmd(strings.NewReader(""), &out, &errOut)
+	cmdUse.SetArgs([]string{"config", "use-context", "staging"})
+	if err := cmdUse.Execute(); err != nil {
+		t.Fatalf("use-context: %v", err)
+	}
+
+	out.Reset()
+	cmdCur := newRootCmd(strings.NewReader(""), &out, &errOut)
+	cmdCur.SetArgs([]string{"config", "current-context"})
+	if err := cmdCur.Execute(); err != nil {
+		t.Fatalf("current-context: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != "staging" {
+		t.Fatalf("current-context = %q, want staging", out.String())
+	}
+}
+
+func TestStage1ExecPassthroughAndExitError(t *testing.T) {
+	var gotCmd string
+	var gotTTY bool
+	var gotInteractive bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/terminal/hosts":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"hosts": []map[string]any{{"id": "h1", "name": "node-1", "status": "online"}},
+			})
+		case "/api/terminal/exec-ws":
+			conn, err := protocol.Accept(w, r, false)
+			if err != nil {
+				return
+			}
+			defer conn.Close(1000, "")
+			_, msg, err := conn.ReadMessage(r.Context())
+			if err != nil {
+				return
+			}
+			var start map[string]any
+			_ = json.Unmarshal(msg, &start)
+			gotCmd, _ = start["command"].(string)
+			gotTTY, _ = start["tty"].(bool)
+			gotInteractive, _ = start["interactive"].(bool)
+
+			_ = conn.SendText(r.Context(), `{"type":"exec_started","capabilities":{"stdinEof":true}}`)
+			_ = conn.SendBinary(r.Context(), []byte("ok\n"))
+			_ = conn.SendText(r.Context(), `{"type":"exec_exit","exitCode":23}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var out, errOut bytes.Buffer
+	cmd := newRootCmd(strings.NewReader(""), &out, &errOut)
+	// Test -w /app before -s/-k and --unknown-flag passthrough after host
+	cmd.SetArgs([]string{"exec", "-w", "/app", "-s", srv.URL, "-k", "sec", "-it", "node-1", "ls", "-la", "--unknown-flag"})
+	err := cmd.Execute()
+	if client.ExitCode(err) != 23 {
+		t.Fatalf("expected ExitCode 23, got %v (code=%d)", err, client.ExitCode(err))
+	}
+	if gotCmd != "ls -la --unknown-flag" || !gotTTY || !gotInteractive {
+		t.Fatalf("unexpected exec start: cmd=%q tty=%v interactive=%v", gotCmd, gotTTY, gotInteractive)
 	}
 }
