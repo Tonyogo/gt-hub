@@ -1,0 +1,331 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Tonyogo/gt-hub/internal/protocol"
+)
+
+func TestParseProcNetTCP(t *testing.T) {
+	sampleV4 := `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000   501        0 12345 1 00000000 100 0 0 10 0
+   1: 00000000:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000   0          0 12346 1 00000000 100 0 0 10 0
+   2: 0100007F:9999 0100007F:1F40 01 00000000:00000000 00:00000000 00000000   501        0 12347 1 00000000 100 0 0 10 0
+`
+	ports := ParseProcNetTCP(sampleV4, false)
+	if len(ports) != 2 {
+		t.Fatalf("expected 2 listening IPv4 ports, got %+v", ports)
+	}
+	if ports[0].Address != "127.0.0.1" || ports[0].Port != 8000 {
+		t.Fatalf("first port = %+v, want 127.0.0.1:8000", ports[0])
+	}
+	if ports[1].Address != "0.0.0.0" || ports[1].Port != 80 {
+		t.Fatalf("second port = %+v, want 0.0.0.0:80", ports[1])
+	}
+
+	sampleV6 := `  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000   501        0 12348
+`
+	ports6 := ParseProcNetTCP(sampleV6, true)
+	if len(ports6) != 1 || ports6[0].Address != "::" || ports6[0].Port != 8080 {
+		t.Fatalf("ipv6 ports = %+v, want [::]:8080", ports6)
+	}
+}
+
+func TestProxyHandlerHTTPForwardAndSpeedtest(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("X-Test", "yes")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("echo:" + string(body)))
+	}))
+	defer srv.Close()
+
+	var mu sync.Mutex
+	var ctrls []map[string]any
+	var resBody bytes.Buffer
+	endCh := make(chan map[string]any, 4)
+
+	ph := NewProxyHandler(ProxyHandlerOptions{
+		Enabled: true,
+		SendControl: func(msg map[string]any, id string) {
+			mu.Lock()
+			ctrls = append(ctrls, msg)
+			mu.Unlock()
+			if msg["type"] == "proxy_http_end" {
+				endCh <- msg
+			}
+		},
+		SendBinary: func(pkt []byte) {
+			dec, ok := protocol.DecodeBinaryPacket(pkt)
+			if ok && dec.MsgType == protocol.MsgProxyHTTPResBody {
+				mu.Lock()
+				resBody.Write(dec.Payload)
+				mu.Unlock()
+			}
+		},
+	})
+	defer ph.CloseAll()
+
+	// 1. HTTP forward
+	ph.HandleControlMessage(map[string]any{
+		"type":   "proxy_http_start",
+		"reqId":  "http-1",
+		"method": "POST",
+		"url":    srv.URL + "/items",
+	})
+	ph.HandleBinaryFrame(protocol.BinaryPacket{
+		MsgType: protocol.MsgProxyHTTPReqBody,
+		ID:      "http-1",
+		Payload: []byte("payload-123"),
+	})
+	ph.HandleControlMessage(map[string]any{
+		"type":  "proxy_http_req_end",
+		"reqId": "http-1",
+	})
+
+	endMsg := <-endCh
+	if endMsg["error"] != nil {
+		t.Fatalf("unexpected HTTP proxy error: %+v", endMsg)
+	}
+	mu.Lock()
+	if resBody.String() != "echo:payload-123" {
+		mu.Unlock()
+		t.Fatalf("resBody = %q, want echo:payload-123", resBody.String())
+	}
+	var gotHeaders bool
+	for _, c := range ctrls {
+		if c["type"] == "proxy_http_headers" && c["reqId"] == "http-1" {
+			gotHeaders = true
+		}
+	}
+	resBody.Reset()
+	ctrls = nil
+	mu.Unlock()
+	if !gotHeaders {
+		t.Fatal("expected proxy_http_headers")
+	}
+
+	// 2. Speedtest download 65536 bytes
+	ph.HandleControlMessage(map[string]any{
+		"type":   "proxy_http_start",
+		"reqId":  "st-dl",
+		"method": "GET",
+		"url":    "http://internal.speedtest/download?bytes=65536",
+	})
+	endDL := <-endCh
+	if endDL["error"] != nil {
+		t.Fatalf("speedtest download error: %+v", endDL)
+	}
+	mu.Lock()
+	dlLen := resBody.Len()
+	resBody.Reset()
+	ctrls = nil
+	mu.Unlock()
+	if dlLen != 65536 {
+		t.Fatalf("speedtest download len = %d, want 65536", dlLen)
+	}
+
+	// 3. Speedtest upload
+	ph.HandleControlMessage(map[string]any{
+		"type":   "proxy_http_start",
+		"reqId":  "st-ul",
+		"method": "POST",
+		"url":    "http://internal.speedtest/upload",
+	})
+	ph.HandleBinaryFrame(protocol.BinaryPacket{
+		MsgType: protocol.MsgProxyHTTPReqBody,
+		ID:      "st-ul",
+		Payload: bytes.Repeat([]byte("u"), 4096),
+	})
+	ph.HandleControlMessage(map[string]any{
+		"type":  "proxy_http_req_end",
+		"reqId": "st-ul",
+	})
+	endUL := <-endCh
+	if endUL["error"] != nil {
+		t.Fatalf("speedtest upload error: %+v", endUL)
+	}
+	mu.Lock()
+	var ulResp map[string]any
+	_ = json.Unmarshal(resBody.Bytes(), &ulResp)
+	mu.Unlock()
+	if ulResp["receivedBytes"] != float64(4096) {
+		t.Fatalf("speedtest upload resp = %+v, want receivedBytes=4096", ulResp)
+	}
+}
+
+func TestProxyHandlerTCPPingProbeAndDisabled(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	tcpPort := ln.Addr().(*net.TCPAddr).Port
+
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer probeSrv.Close()
+
+	var mu sync.Mutex
+	var tcpOut bytes.Buffer
+	connectedCh := make(chan string, 1)
+	closedCh := make(chan string, 1)
+	dataCh := make(chan struct{}, 4)
+	pingCh := make(chan map[string]any, 1)
+	probeCh := make(chan map[string]any, 1)
+
+	ph := NewProxyHandler(ProxyHandlerOptions{
+		Enabled: true,
+		SendControl: func(msg map[string]any, id string) {
+			switch msg["type"] {
+			case "proxy_tcp_connected":
+				connectedCh <- msg["streamId"].(string)
+			case "proxy_tcp_close":
+				closedCh <- msg["streamId"].(string)
+			case "proxy_net_ping_res":
+				pingCh <- msg
+			case "proxy_net_probe_res":
+				probeCh <- msg
+			}
+		},
+		SendBinary: func(pkt []byte) {
+			dec, ok := protocol.DecodeBinaryPacket(pkt)
+			if ok && dec.MsgType == protocol.MsgProxyTCPData {
+				mu.Lock()
+				tcpOut.Write(dec.Payload)
+				mu.Unlock()
+				select {
+				case dataCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+	defer ph.CloseAll()
+
+	// TCP connect + echo + close
+	ph.HandleControlMessage(map[string]any{
+		"type":     "proxy_tcp_connect",
+		"streamId": "tcp-1",
+		"host":     "127.0.0.1",
+		"port":     tcpPort,
+	})
+	select {
+	case sid := <-connectedCh:
+		if sid != "tcp-1" {
+			t.Fatalf("unexpected streamId %q", sid)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for proxy_tcp_connected")
+	}
+
+	ph.HandleBinaryFrame(protocol.BinaryPacket{
+		MsgType: protocol.MsgProxyTCPData,
+		ID:      "tcp-1",
+		Payload: []byte("ping-tcp"),
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		got := tcpOut.String()
+		mu.Unlock()
+		if got == "ping-tcp" {
+			break
+		}
+		select {
+		case <-dataCh:
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	mu.Lock()
+	if tcpOut.String() != "ping-tcp" {
+		mu.Unlock()
+		t.Fatalf("tcpOut = %q, want ping-tcp", tcpOut.String())
+	}
+	mu.Unlock()
+
+	ph.HandleControlMessage(map[string]any{
+		"type":     "proxy_tcp_close",
+		"streamId": "tcp-1",
+	})
+	if httpC, tcpC := ph.ActiveCount(); httpC != 0 || tcpC != 0 {
+		t.Fatalf("expected 0 active streams after close, got http=%d tcp=%d", httpC, tcpC)
+	}
+
+	// proxy_net_ping
+	ph.HandleControlMessage(map[string]any{
+		"type":  "proxy_net_ping",
+		"reqId": "p-1",
+	})
+	pingRes := <-pingCh
+	if pingRes["reqId"] != "p-1" || pingRes["agentTimestamp"] == nil {
+		t.Fatalf("unexpected ping res: %+v", pingRes)
+	}
+
+	// proxy_net_probe
+	ph.HandleControlMessage(map[string]any{
+		"type":    "proxy_net_probe",
+		"reqId":   "pr-1",
+		"targets": []any{probeSrv.URL},
+	})
+	probeRes := <-probeCh
+	if probeRes["success"] != true {
+		t.Fatalf("probe failed: %+v", probeRes)
+	}
+	results := probeRes["results"].([]TargetProbeResult)
+	if len(results) != 1 || !results[0].OK || results[0].StatusCode != 200 {
+		t.Fatalf("unexpected probe results: %+v", results)
+	}
+
+	// ProbeOutboundTarget invalid protocol
+	badProbe := ProbeOutboundTarget(context.Background(), "ftp://example.com", time.Second)
+	if badProbe.OK {
+		t.Fatalf("expected ftp probe to fail: %+v", badProbe)
+	}
+
+	// Enabled=false rejects HTTP and TCP
+	var disabledMsgs []map[string]any
+	phDis := NewProxyHandler(ProxyHandlerOptions{
+		Enabled: false,
+		SendControl: func(msg map[string]any, id string) {
+			disabledMsgs = append(disabledMsgs, msg)
+		},
+	})
+	phDis.HandleControlMessage(map[string]any{
+		"type":  "proxy_http_start",
+		"reqId": "dis-http",
+		"url":   probeSrv.URL,
+	})
+	phDis.HandleControlMessage(map[string]any{
+		"type":     "proxy_tcp_connect",
+		"streamId": "dis-tcp",
+		"host":     "127.0.0.1",
+		"port":     tcpPort,
+	})
+	if len(disabledMsgs) != 2 || disabledMsgs[0]["code"] != "EACCES" || disabledMsgs[1]["code"] != "EACCES" {
+		t.Fatalf("expected EACCES rejections when disabled, got %+v", disabledMsgs)
+	}
+}
