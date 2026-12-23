@@ -1,0 +1,32 @@
+{
+  "binary_packet": {
+    "msgType": 2,
+    "id": "task-xyz-123",
+    "payloadUtf8": "hello\n",
+    "expectedHex": "020c7461736b2d78797a2d31323368656c6c6f0a"
+  },
+  "binary_packet_raw": {
+    "msgType": 1,
+    "id": "exec-1",
+    "payloadHex": "00ff1b5b324a00",
+    "expectedHex": "0106657865632d3100ff1b5b324a00"
+  },
+  "file_chunk_res": {
+    "msgType": 10,
+    "id": "req-42",
+    "meta": {
+      "offset": 0,
+      "ok": true
+    },
+    "rawDataHex": "deadbeef",
+    "expectedHex": "0a067265712d3432000000167b226f6666736574223a302c226f6b223a747275657ddeadbeef"
+  },
+  "control_json": {
+    "msgType": 8,
+    "id": "host-1",
+    "control": {
+      "type": "ping"
+    },
+    "expectedHex": "0806686f73742d317b2274797065223a2270696e67227d"
+  }
+}
