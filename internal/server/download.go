@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	DefaultClientRepo         = "Tonyogo/gt-client"
+	DefaultClientRepo         = "Tonyogo/gt-hub"
 	maxAssetBytes             = 100 * 1024 * 1024
 	upstreamTimeout           = 60 * time.Second
 	defaultManifestTimeout    = 8 * time.Second
@@ -518,7 +518,7 @@ func (s *ReleaseService) resolveLatestTagFromUpstream(ctx context.Context) (stri
 		return stale, nil
 	}
 
-	return "", &ReleaseError{StatusCode: http.StatusBadGateway, Message: "Unable to resolve latest gt-client release"}
+	return "", &ReleaseError{StatusCode: http.StatusBadGateway, Message: "Unable to resolve latest gt release"}
 }
 
 func (s *ReleaseService) ResolveLatestManifest(ctx context.Context) (*ReleaseManifest, error) {

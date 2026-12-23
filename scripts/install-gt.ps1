@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $InjectedHubUrl = ''
-$InjectedGtRepo = 'Tonyogo/gt-client'
+$InjectedGtRepo = 'Tonyogo/gt-hub'
 $InjectedGtVersion = 'latest'
 
 $GtRepo = if ($env:GT_REPO) { $env:GT_REPO } else { $InjectedGtRepo }
@@ -22,14 +22,14 @@ if ($HubUrl) {
 
 Write-Host '=== Installing Gemini Terminal CLI (gt) ===' -ForegroundColor Cyan
 
-# Check Windows x64 architecture
+# Check Windows 64-bit architecture (x64 or ARM64)
 $Is64Bit = [Environment]::Is64BitOperatingSystem
 $ProcArch = $env:PROCESSOR_ARCHITECTURE
-if (-not $Is64Bit -or ($ProcArch -eq 'ARM64')) {
-  throw "Unsupported Windows architecture ($ProcArch). Currently only win32-x64 prebuilt binaries are supported."
+if (-not $Is64Bit) {
+  throw "Unsupported 32-bit Windows architecture ($ProcArch). Only 64-bit win32-x64 and win32-arm64 binaries are supported."
 }
 
-$Platform = 'win32-x64'
+$Platform = if ($ProcArch -eq 'ARM64') { 'win32-arm64' } else { 'win32-x64' }
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("gt-install-" + [System.Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
 

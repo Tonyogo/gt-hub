@@ -271,8 +271,8 @@ func TestScriptServiceAndRoutes(t *testing.T) {
 func TestReleaseServiceAndDownloadHandler(t *testing.T) {
 	// URL & asset validation
 	allowURLs := []string{
-		"https://github.com/Tonyogo/gt-client/releases/latest",
-		"https://api.github.com/repos/Tonyogo/gt-client/releases/latest",
+		"https://github.com/Tonyogo/gt-hub/releases/latest",
+		"https://api.github.com/repos/Tonyogo/gt-hub/releases/latest",
 		"https://objects.githubusercontent.com/github-production-release-asset/123",
 	}
 	for _, u := range allowURLs {
@@ -317,23 +317,23 @@ func TestReleaseServiceAndDownloadHandler(t *testing.T) {
 	mockClient := &http.Client{
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			switch req.URL.String() {
-			case "https://github.com/Tonyogo/gt-client/releases/latest":
+			case "https://github.com/Tonyogo/gt-hub/releases/latest":
 				return &http.Response{
 					StatusCode: 302,
-					Header:     http.Header{"Location": []string{"https://github.com/Tonyogo/gt-client/releases/tag/v1.3.2"}},
+					Header:     http.Header{"Location": []string{"https://github.com/Tonyogo/gt-hub/releases/tag/v1.3.2"}},
 					Body:       io.NopCloser(strings.NewReader("")),
 				}, nil
-			case "https://github.com/Tonyogo/gt-client/releases/download/v1.3.2/SHA256SUMS.txt":
+			case "https://github.com/Tonyogo/gt-hub/releases/download/v1.3.2/SHA256SUMS.txt":
 				return &http.Response{
 					StatusCode: 200,
 					Body:       io.NopCloser(strings.NewReader(sumsContent)),
 				}, nil
-			case "https://github.com/Tonyogo/gt-client/releases/download/v1.3.2/gt-1.3.2-linux-x64.tar.gz":
+			case "https://github.com/Tonyogo/gt-hub/releases/download/v1.3.2/gt-1.3.2-linux-x64.tar.gz":
 				return &http.Response{
 					StatusCode: 200,
 					Body:       io.NopCloser(bytes.NewReader(goodBytes)),
 				}, nil
-			case "https://github.com/Tonyogo/gt-client/releases/download/v1.3.2/gt-1.3.2-darwin-arm64.tar.gz":
+			case "https://github.com/Tonyogo/gt-hub/releases/download/v1.3.2/gt-1.3.2-darwin-arm64.tar.gz":
 				return &http.Response{
 					StatusCode: 200,
 					Body:       io.NopCloser(strings.NewReader("corrupted-payload")),
