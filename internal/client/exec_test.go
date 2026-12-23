@@ -1,0 +1,254 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Tonyogo/gt-hub/internal/protocol"
+)
+
+func TestExecParseArgs(t *testing.T) {
+	// 1. Flags before host + command flags preserved verbatim
+	parsed, err := ParseExecArgs([]string{"-it", "-w", "/app", "-e", "A=1", "node-1", "ls", "-la", "--color=never"}, "")
+	if err != nil {
+		t.Fatalf("ParseExecArgs 1: %v", err)
+	}
+	if !parsed.Options.Interactive || !parsed.Options.TTY || parsed.Options.Workdir != "/app" {
+		t.Fatalf("unexpected opts: %+v", parsed.Options)
+	}
+	if parsed.Options.Env["A"] != "1" {
+		t.Fatalf("unexpected env: %+v", parsed.Options.Env)
+	}
+	if parsed.Host != "node-1" || parsed.FullCommand != "ls -la --color=never" {
+		t.Fatalf("host=%q cmd=%q", parsed.Host, parsed.FullCommand)
+	}
+
+	// 2. -- separator preserves -v as command
+	parsed, err = ParseExecArgs([]string{"node-1", "--", "-v"}, "")
+	if err != nil {
+		t.Fatalf("ParseExecArgs 2: %v", err)
+	}
+	if parsed.Host != "node-1" || parsed.FullCommand != "-v" {
+		t.Fatalf("host=%q cmd=%q", parsed.Host, parsed.FullCommand)
+	}
+
+	// 3. -d --poll
+	parsed, err = ParseExecArgs([]string{"-d", "--poll", "node-1", "uptime"}, "")
+	if err != nil {
+		t.Fatalf("ParseExecArgs 3: %v", err)
+	}
+	if !parsed.Options.Detach || parsed.Options.Mode != "poll" || parsed.FullCommand != "uptime" {
+		t.Fatalf("unexpected detach/poll: %+v", parsed)
+	}
+
+	// 4. envMode=poll overridden by --stream
+	parsed, err = ParseExecArgs([]string{"node-1", "echo", "hi"}, "poll")
+	if err != nil || parsed.Options.Mode != "poll" {
+		t.Fatalf("expected mode poll, got %+v err=%v", parsed.Options, err)
+	}
+	parsed, err = ParseExecArgs([]string{"--stream", "node-1", "echo", "hi"}, "poll")
+	if err != nil || parsed.Options.Mode != "stream" {
+		t.Fatalf("expected mode stream override, got %+v err=%v", parsed.Options, err)
+	}
+
+	// 5. Unknown flag before host fails
+	if _, err := ParseExecArgs([]string{"--bogus", "node-1", "ls"}, ""); err == nil {
+		t.Fatal("expected error for unknown flag before host")
+	}
+
+	// 6. Global flags (-s, -k, -c, --json) before host are parsed cleanly
+	parsed, err = ParseExecArgs([]string{"-s", "http://127.0.0.1:9999", "-k", "sec", "-c", "prod", "--json", "-v", "node-1", "id"}, "")
+	if err == nil {
+		t.Fatal("-v is not a valid exec flag")
+	}
+	parsed, err = ParseExecArgs([]string{"-s", "http://127.0.0.1:9999", "-k", "sec", "-c", "prod", "--json", "--verbose", "node-1", "id"}, "")
+	if err != nil {
+		t.Fatalf("ParseExecArgs global flags: %v", err)
+	}
+	if parsed.Host != "node-1" || parsed.FullCommand != "id" || !parsed.Options.Verbose {
+		t.Fatalf("unexpected global flag parse: %+v", parsed)
+	}
+}
+
+func TestExecRunStreamStdinEofCapabilities(t *testing.T) {
+	runCase := func(t *testing.T, stdinEofCapable bool) {
+		t.Helper()
+		var gotStart map[string]any
+		var gotInput bytes.Buffer
+		var gotEOFText bool
+		var gotEOFBinary bool
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/terminal/exec-ws" {
+				http.NotFound(w, r)
+				return
+			}
+			conn, err := protocol.Accept(w, r, false)
+			if err != nil {
+				return
+			}
+			defer conn.Close(1000, "")
+
+			ctx := r.Context()
+			isBin, data, err := conn.ReadMessage(ctx)
+			if err != nil || isBin {
+				return
+			}
+			_ = json.Unmarshal(data, &gotStart)
+
+			_ = conn.SendText(ctx, `{"type":"exec_started","capabilities":{"stdinEof":`+map[bool]string{true: "true", false: "false"}[stdinEofCapable]+`}}`)
+
+			for {
+				isBin, msg, err := conn.ReadMessage(ctx)
+				if err != nil {
+					return
+				}
+				if isBin {
+					if len(msg) == 1 && msg[0] == 0x04 {
+						gotEOFBinary = true
+						break
+					}
+					gotInput.Write(msg)
+				} else {
+					var ctrl map[string]any
+					if json.Unmarshal(msg, &ctrl) == nil && ctrl["type"] == "exec_stdin_eof" {
+						gotEOFText = true
+						break
+					}
+				}
+			}
+
+			_ = conn.SendBinary(ctx, []byte("remote-out\n"))
+			_ = conn.SendText(ctx, `{"type":"exec_exit","exitCode":42}`)
+		}))
+		defer srv.Close()
+
+		var out, errBuf bytes.Buffer
+		env := &ClientEnv{
+			Server: srv.URL,
+			Key:    "k",
+			Streams: IOStreams{
+				In:  strings.NewReader("stdin-data"),
+				Out: &out,
+				Err: &errBuf,
+			},
+		}
+		code, err := RunStreamExec(context.Background(), env, "h1", "cat", ExecOptions{
+			Interactive: true,
+			TimeoutMs:   5000,
+			Verbose:     true,
+			Mode:        "stream",
+		}, time.Now())
+		if err != nil {
+			t.Fatalf("RunStreamExec: %v", err)
+		}
+		if code != 42 {
+			t.Fatalf("exit code = %d, want 42", code)
+		}
+		if gotStart["type"] != "exec_start" || gotStart["protocolVersion"] != float64(2) {
+			t.Fatalf("unexpected exec_start: %+v", gotStart)
+		}
+		if gotInput.String() != "stdin-data" {
+			t.Fatalf("stdin = %q, want stdin-data", gotInput.String())
+		}
+		if stdinEofCapable && (!gotEOFText || gotEOFBinary) {
+			t.Fatalf("expected JSON exec_stdin_eof, got text=%v bin=%v", gotEOFText, gotEOFBinary)
+		}
+		if !stdinEofCapable && (!gotEOFBinary || gotEOFText) {
+			t.Fatalf("expected binary 0x04 EOF, got text=%v bin=%v", gotEOFText, gotEOFBinary)
+		}
+		if out.String() != "remote-out\n" {
+			t.Fatalf("stdout = %q, want remote-out\\n", out.String())
+		}
+		if !strings.Contains(errBuf.String(), "Command failed with code 42") {
+			t.Fatalf("expected verbose footer in stderr, got %q", errBuf.String())
+		}
+	}
+
+	t.Run("stdinEof true", func(t *testing.T) { runCase(t, true) })
+	t.Run("stdinEof false", func(t *testing.T) { runCase(t, false) })
+}
+
+func TestExecRunPollAndFallbackBehavior(t *testing.T) {
+	t.Run("detach and poll", func(t *testing.T) {
+		var pollCount int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/terminal/hosts":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"hosts": []map[string]any{{"id": "h1", "name": "node-1", "status": "online"}},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/terminal/exec/h1":
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "taskId": "t-99"})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/terminal/exec/h1/t-99":
+				pollCount++
+				if pollCount == 1 {
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "status": "running", "stdout": "part1\n", "outputOffset": 6})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "status": "completed", "exitCode": 7, "stdout": "part2\n", "outputOffset": 12})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		// Detach
+		env, out, _ := newTestClientEnv(t, srv.URL, "k")
+		if err := RunExec(context.Background(), env, []string{"-d", "node-1", "uptime"}, false); err != nil {
+			t.Fatalf("RunExec detach: %v", err)
+		}
+		if !strings.Contains(out.String(), "t-99") {
+			t.Fatalf("expected taskId in detach out: %q", out.String())
+		}
+
+		// HTTP fallback from non-WS server returns remote exitCode 7
+		out.Reset()
+		err := RunExec(context.Background(), env, []string{"--poll-interval", "5", "node-1", "echo", "hi"}, false)
+		if ExitCode(err) != 7 {
+			t.Fatalf("expected exit code 7, got %v", err)
+		}
+		if out.String() != "part1\npart2\n" {
+			t.Fatalf("stdout = %q, want part1\\npart2\\n", out.String())
+		}
+	})
+
+	t.Run("no fallback after execution started", func(t *testing.T) {
+		var postHits int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/terminal/hosts":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"hosts": []map[string]any{{"id": "h1", "name": "node-1", "status": "online"}},
+				})
+			case "/api/terminal/exec-ws":
+				conn, err := protocol.Accept(w, r, false)
+				if err != nil {
+					return
+				}
+				_, _, _ = conn.ReadMessage(r.Context())
+				_ = conn.SendText(r.Context(), `{"type":"exec_started","capabilities":{"stdinEof":true}}`)
+				// Abrupt close without exec_exit after exec_started
+				_ = conn.Close(1011, "boom")
+			case "/api/terminal/exec/h1":
+				postHits++
+				http.Error(w, "should not fallback", http.StatusInternalServerError)
+			}
+		}))
+		defer srv.Close()
+
+		env, _, _ := newTestClientEnv(t, srv.URL, "k")
+		env.Streams.In = io.NopCloser(strings.NewReader(""))
+		err := RunExec(context.Background(), env, []string{"node-1", "sleep", "5"}, false)
+		if ExitCode(err) != 1 || postHits != 0 {
+			t.Fatalf("must not fallback after exec_started: err=%v postHits=%d", err, postHits)
+		}
+	})
+}

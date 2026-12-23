@@ -8,5 +8,7 @@ src/shared/version.json
 .idea/
 data/gt-releases/
 .superpowers/
+internal/web/dist/
+
 
 

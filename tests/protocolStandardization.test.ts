@@ -1528,24 +1528,31 @@ describe('gt Protocol Standardization (v2)', () => {
       try {
         // 1) Delayed exec_started: stdin listener NOT attached immediately on open
         behavior = 'delayed-v2';
-        const baseStdinListeners = process.stdin.listenerCount('data');
-        const interactivePromise = runInteractiveExec({
-          serverUrl,
-          apiKey: '',
-          hostId: 'it-node',
-          fullCommand: 'cat',
-          options: { tty: false },
-        });
-        await new Promise((r) => setTimeout(r, 60));
-        expect(process.stdin.listenerCount('data')).toBe(baseStdinListeners);
-        await waitFor(() => process.stdin.listenerCount('data') === baseStdinListeners + 1);
-        process.stdin.emit('data', Buffer.from([0x04, 0x41]));
-        process.stdin.emit('end');
-        const delayedCode = await interactivePromise;
-        expect(delayedCode).toBe(0);
-        expect(sawExecStdinEof).toBe(true);
-        expect(lastStdinBytes).toEqual(Buffer.from([0x04, 0x41]));
-        expect(process.stdin.listenerCount('data')).toBe(baseStdinListeners);
+        const origReadableEnded = Object.getOwnPropertyDescriptor(process.stdin, 'readableEnded');
+        Object.defineProperty(process.stdin, 'readableEnded', { value: false, configurable: true });
+        try {
+          const baseStdinListeners = process.stdin.listenerCount('data');
+          const interactivePromise = runInteractiveExec({
+            serverUrl,
+            apiKey: '',
+            hostId: 'it-node',
+            fullCommand: 'cat',
+            options: { tty: false },
+          });
+          await new Promise((r) => setTimeout(r, 60));
+          expect(process.stdin.listenerCount('data')).toBe(baseStdinListeners);
+          await waitFor(() => process.stdin.listenerCount('data') === baseStdinListeners + 1);
+          process.stdin.emit('data', Buffer.from([0x04, 0x41]));
+          process.stdin.emit('end');
+          const delayedCode = await interactivePromise;
+          expect(delayedCode).toBe(0);
+          expect(sawExecStdinEof).toBe(true);
+          expect(lastStdinBytes).toEqual(Buffer.from([0x04, 0x41]));
+          expect(process.stdin.listenerCount('data')).toBe(baseStdinListeners);
+        } finally {
+          if (origReadableEnded) Object.defineProperty(process.stdin, 'readableEnded', origReadableEnded);
+          else delete (process.stdin as any).readableEnded;
+        }
 
         // 2) Child gt exec -it with piped stdin on v2 (exec_stdin_eof) and v1 (0x04 fallback)
         sawExecStdinEof = false;

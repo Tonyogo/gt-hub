@@ -11,7 +11,7 @@ set -euo pipefail
 
 # Hub server URL and release placeholders (dynamically replaced by gt-hub server if fetched via /install.sh)
 INJECTED_HUB_URL="${INJECTED_HUB_URL:-}"
-INJECTED_GT_REPO="${INJECTED_GT_REPO:-Tonyogo/gt-client}"
+INJECTED_GT_REPO="${INJECTED_GT_REPO:-Tonyogo/gt-hub}"
 INJECTED_GT_VERSION="${INJECTED_GT_VERSION:-latest}"
 
 GT_RUNTIME="${GT_RUNTIME:-auto}"
@@ -240,7 +240,7 @@ download_release_file() {
 
 try_install_rust() {
   if [ -z "$PLATFORM" ] && [ -z "$GT_DOWNLOAD_URL" ]; then
-    echo -e "${YELLOW}[Warning] Unsupported OS/architecture for Rust gt binary: $(uname -s)/$(uname -m).${NC}" >&2
+    echo -e "${YELLOW}[Warning] Unsupported OS/architecture for native gt binary: $(uname -s)/$(uname -m).${NC}" >&2
     return 1
   fi
 
@@ -403,10 +403,10 @@ case "$GT_RUNTIME" in
     if [ -n "$GT_DOWNLOAD_URL" ] || [ -n "$PLATFORM" ]; then
       if ! try_install_rust; then
         if [ -n "$HUB_URL" ] && [ -z "$GT_DOWNLOAD_URL" ]; then
-          echo -e "${YELLOW}[Warning] Failed to acquire native Rust gt binary. Falling back to Node.js JS bundle from ${HUB_URL}/gt...${NC}" >&2
+          echo -e "${YELLOW}[Warning] Failed to acquire native gt binary. Falling back to Node.js JS bundle from ${HUB_URL}/gt...${NC}" >&2
           install_node_bundle
         else
-          echo -e "${RED}[Error] Failed to acquire Rust gt binary and no Hub URL is available for Node fallback.${NC}" >&2
+          echo -e "${RED}[Error] Failed to acquire native gt binary and no Hub URL is available for Node fallback.${NC}" >&2
           exit 1
         fi
       fi
@@ -415,9 +415,9 @@ case "$GT_RUNTIME" in
       install_node_bundle
     fi
     ;;
-  rust)
+  go|rust)
     if ! try_install_rust; then
-      echo -e "${RED}[Error] Failed to install Rust gt binary (GT_RUNTIME=rust).${NC}" >&2
+      echo -e "${RED}[Error] Failed to install native gt binary (GT_RUNTIME=$GT_RUNTIME).${NC}" >&2
       exit 1
     fi
     ;;
@@ -425,7 +425,7 @@ case "$GT_RUNTIME" in
     install_node_bundle
     ;;
   *)
-    echo -e "${RED}[Error] Invalid GT_RUNTIME='$GT_RUNTIME'. Expected auto, rust, or node.${NC}" >&2
+    echo -e "${RED}[Error] Invalid GT_RUNTIME='$GT_RUNTIME'. Expected auto, go, rust, or node.${NC}" >&2
     exit 1
     ;;
 esac
