@@ -62,21 +62,23 @@ func RedactWSURLSecrets(rawURL string) string {
 }
 
 type wsPeer struct {
-	conn *protocol.Conn
-	caps protocol.Capabilities
+	conn     *protocol.Conn
+	caps     protocol.Capabilities
+	endpoint string
 
 	mu     sync.Mutex
 	closed bool
 }
 
-func newWSPeer(conn *protocol.Conn, caps protocol.Capabilities) *wsPeer {
+func newWSPeer(conn *protocol.Conn, caps protocol.Capabilities, endpoint string) *wsPeer {
 	conn.BinaryControl = caps.BinaryControl
 	conn.BinaryFile = caps.BinaryFile
 	conn.FramedTerminal = caps.FramedTerminal
 	conn.ProtocolVersion = caps.ProtocolVersion
 	return &wsPeer{
-		conn: conn,
-		caps: caps,
+		conn:     conn,
+		caps:     caps,
+		endpoint: endpoint,
 	}
 }
 
@@ -158,14 +160,24 @@ func (h *wsHub) untrackPeer(p *wsPeer) {
 
 func (h *wsHub) CloseAllClients(code websocket.StatusCode, reason string) {
 	h.mu.Lock()
-	list := make([]*wsPeer, 0, len(h.peers))
+	var clients []*wsPeer
+	var agents []*wsPeer
 	for p := range h.peers {
-		list = append(list, p)
+		if p.endpoint == "agent-ws" || p.endpoint == "agent-data-ws" {
+			agents = append(agents, p)
+		} else {
+			clients = append(clients, p)
+		}
 	}
 	h.peers = make(map[*wsPeer]struct{})
 	h.mu.Unlock()
 
-	for _, p := range list {
+	// Close client sockets before agent tunnels so clients receive 1001 Going Away
+	// instead of a cascading 1012 "Agent disconnected" frame.
+	for _, p := range clients {
+		_ = p.Close(code, reason)
+	}
+	for _, p := range agents {
 		_ = p.Close(code, reason)
 	}
 }
@@ -199,7 +211,7 @@ func (h *wsHub) makeUpgradeHandler(endpoint string, deflate bool) http.HandlerFu
 
 		q := r.URL.Query()
 		caps := protocol.NegotiateCapabilities(q)
-		peer := newWSPeer(conn, caps)
+		peer := newWSPeer(conn, caps, endpoint)
 		h.trackPeer(peer)
 		defer func() {
 			h.untrackPeer(peer)

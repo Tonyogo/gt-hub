@@ -362,12 +362,14 @@ func TestCmdExecHandler(t *testing.T) {
 		}
 	}
 
+	sleepCmd, sleepEnv := testSleepCmd(false)
+
 	// start
 	HandleCmdExec(map[string]any{
 		"reqId":   "c1",
 		"action":  "start",
 		"taskId":  "exec-1",
-		"command": "printf 'exec-ok'",
+		"command": testPrintCmd("exec-ok"),
 	}, tm, send)
 	r1 := <-resCh
 	if r1["success"] != true {
@@ -406,7 +408,8 @@ func TestCmdExecHandler(t *testing.T) {
 		"reqId":   "c4",
 		"action":  "start",
 		"taskId":  "exec-sleep",
-		"command": "sleep 10",
+		"command": sleepCmd,
+		"env":     sleepEnv,
 	}, tm, send)
 	<-resCh
 	time.Sleep(50 * time.Millisecond)

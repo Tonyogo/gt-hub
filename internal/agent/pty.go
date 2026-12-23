@@ -54,7 +54,7 @@ func buildShellCmdAndArgs(command, shell string) (string, []string) {
 		if strings.Contains(strings.ToLower(effectiveShell), "powershell") {
 			return effectiveShell, []string{"-Command", command}
 		}
-		return effectiveShell, []string{"/c", command}
+		return effectiveShell, []string{"/s", "/c", command}
 	}
 
 	switch trimmed {

@@ -33,9 +33,7 @@ func SpawnPipe(opts SpawnOptions) (PtyProcess, error) {
 		// Keep TTY false explicit.
 	}
 	cols, rows := ClampTermSize(opts.Cols, opts.Rows)
-	prog, args := buildShellCmdAndArgs(opts.Command, opts.Shell)
-
-	cmd := exec.Command(prog, args...)
+	cmd := newShellCmd(opts.Shell, opts.Command)
 	if opts.Cwd != "" {
 		cmd.Dir = opts.Cwd
 	}

@@ -208,7 +208,7 @@ func TestRunnerIntegrationWithMockHub(t *testing.T) {
 				"reqId":   "ce-1",
 				"action":  "start",
 				"taskId":  "task-1",
-				"command": "printf runner-ok",
+				"command": testPrintCmd("runner-ok"),
 			}, "ce-1")
 			_ = conn.SendControl(r.Context(), map[string]any{
 				"type":      "cron_list",

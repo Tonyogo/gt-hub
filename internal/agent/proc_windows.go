@@ -62,4 +62,16 @@ func IsPIDAlive(pid int) bool {
 	return exitCode == stillActiveExitCode
 }
 
+func newShellCmd(shell, command string) *exec.Cmd {
+	effectiveShell := DefaultShell(shell)
+	if strings.Contains(strings.ToLower(effectiveShell), "powershell") {
+		return exec.Command(effectiveShell, "-Command", command)
+	}
+	cmd := exec.Command(effectiveShell)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CmdLine: effectiveShell + ` /s /c "` + command + `"`,
+	}
+	return cmd
+}
+
 func IgnoreSIGHUP() {}

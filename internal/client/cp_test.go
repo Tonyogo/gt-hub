@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -59,7 +60,11 @@ func TestCpParseArgs(t *testing.T) {
 
 func TestCpUploadLocalFile(t *testing.T) {
 	tmpDir := t.TempDir()
-	localFile := filepath.Join(tmpDir, `bad"name.txt`)
+	filename := `bad"name.txt`
+	if runtime.GOOS == "windows" {
+		filename = `bad_name.txt`
+	}
+	localFile := filepath.Join(tmpDir, filename)
 	payload := bytes.Repeat([]byte("hello-gt-cp-"), 200)
 	if err := os.WriteFile(localFile, payload, 0o600); err != nil {
 		t.Fatal(err)

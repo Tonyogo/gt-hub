@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -147,10 +148,16 @@ func TestTaskManagerLifecycle(t *testing.T) {
 	defer tm.Shutdown()
 
 	// 1. StartTask + persistence + OnFinish
+	printCmd := testPrintCmd("hello-1")
+	if runtime.GOOS == "windows" {
+		printCmd = "<nul set /p =hello-1& echo.& <nul set /p =hello-2& echo."
+	} else {
+		printCmd = "printf 'hello-1\\nhello-2\\n'"
+	}
 	finishedCh := make(chan TaskFinishedEvent, 1)
 	res, err := tm.StartTask(TaskStartOpts{
 		TaskID:              "t1",
-		Command:             "printf 'hello-1\\nhello-2\\n'",
+		Command:             printCmd,
 		IncludeFinishOutput: true,
 		OnFinish: func(ev TaskFinishedEvent) {
 			finishedCh <- ev
@@ -190,11 +197,14 @@ func TestTaskManagerLifecycle(t *testing.T) {
 		t.Fatalf("incremental output = %q, want hello-2\\n", incRes["output"])
 	}
 
+	sleepCmd, sleepEnv := testSleepCmd(false)
+
 	// 3. TimeoutMs terminates sleep and sets status "timeout"
 	toCh := make(chan TaskFinishedEvent, 1)
 	_, err = tm.StartTask(TaskStartOpts{
 		TaskID:    "t-timeout",
-		Command:   "sleep 10",
+		Command:   sleepCmd,
+		Env:       sleepEnv,
 		TimeoutMs: 120,
 		OnFinish: func(ev TaskFinishedEvent) {
 			toCh <- ev
@@ -216,7 +226,8 @@ func TestTaskManagerLifecycle(t *testing.T) {
 	killCh := make(chan TaskFinishedEvent, 1)
 	_, err = tm.StartTask(TaskStartOpts{
 		TaskID:  "t-kill",
-		Command: "sleep 10",
+		Command: sleepCmd,
+		Env:     sleepEnv,
 		OnFinish: func(ev TaskFinishedEvent) {
 			killCh <- ev
 		},
@@ -275,9 +286,15 @@ func TestStreamSessionManagerPipeAndHistorySync(t *testing.T) {
 	)
 	defer mgr.CloseAll()
 
+	catCmd, _ := testCatCmd()
+	var catEnvMap map[string]string
+	if runtime.GOOS == "windows" {
+		catEnvMap = map[string]string{"GT_TEST_HELPER": "1"}
+	}
 	err := mgr.StartStream(StreamStartOpts{
 		TaskID:    "pane-p1",
-		Command:   "cat",
+		Command:   catCmd,
+		Env:       catEnvMap,
 		TTY:       false,
 		ForcePipe: true,
 	})

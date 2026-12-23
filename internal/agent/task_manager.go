@@ -599,18 +599,7 @@ func (tm *TaskManager) StartTask(opts TaskStartOpts) (map[string]any, error) {
 	}
 
 	shell := DefaultShell(opts.Env["SHELL"])
-	var shellArgs []string
-	if runtime.GOOS == "windows" {
-		if strings.Contains(strings.ToLower(shell), "powershell") {
-			shellArgs = []string{"-Command", opts.Command}
-		} else {
-			shellArgs = []string{"/c", opts.Command}
-		}
-	} else {
-		shellArgs = []string{"-c", opts.Command}
-	}
-
-	cmd := exec.Command(shell, shellArgs...)
+	cmd := newShellCmd(shell, opts.Command)
 	cmd.Dir = workingDir
 	cmd.Env = buildTaskEnv(opts.Env)
 	SetDetachedProcessAttr(cmd)

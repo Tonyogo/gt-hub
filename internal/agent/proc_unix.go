@@ -76,6 +76,11 @@ func IsPIDAlive(pid int) bool {
 	return err == syscall.EPERM
 }
 
+func newShellCmd(shell, command string) *exec.Cmd {
+	prog, args := buildShellCmdAndArgs(command, shell)
+	return exec.Command(prog, args...)
+}
+
 func IgnoreSIGHUP() {
 	signal.Ignore(syscall.SIGHUP)
 }

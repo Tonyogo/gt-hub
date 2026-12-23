@@ -68,9 +68,12 @@ func TestSpawnPipeEchoAndExitCode(t *testing.T) {
 }
 
 func TestSpawnPipeStdinCloseAndNormalization(t *testing.T) {
+	catCmd, catEnv := testCatCmd()
+
 	// 1. CloseStdin triggers EOF on cat
 	p, err := SpawnPipe(SpawnOptions{
-		Command: "cat",
+		Command: catCmd,
+		Env:     catEnv,
 		TTY:     false,
 	})
 	if err != nil {
@@ -96,7 +99,8 @@ func TestSpawnPipeStdinCloseAndNormalization(t *testing.T) {
 
 	// 2. TTY=true && RawBinaryStdin=false normalizes \r -> \n and closes on 0x04
 	pTTY, err := SpawnPipe(SpawnOptions{
-		Command:        "cat",
+		Command:        catCmd,
+		Env:            catEnv,
 		TTY:            true,
 		RawBinaryStdin: false,
 	})
@@ -120,7 +124,8 @@ func TestSpawnPipeStdinCloseAndNormalization(t *testing.T) {
 
 	// 3. RawBinaryStdin=true preserves \r intact and does not close on 0x04
 	pRaw, err := SpawnPipe(SpawnOptions{
-		Command:        "cat",
+		Command:        catCmd,
+		Env:            catEnv,
 		TTY:            false,
 		RawBinaryStdin: true,
 	})

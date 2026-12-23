@@ -24,14 +24,22 @@ func TestCronSchedulerSyncTriggerHubAndConcurrency(t *testing.T) {
 	var mu sync.Mutex
 	var reports []CronExecutionRecord
 
+	scriptName := "hello.sh"
+	scriptContent := "#!/bin/sh\necho \"hub:$1\"\n"
+	if runtime.GOOS == "windows" {
+		scriptName = "hello.cmd"
+		scriptContent = "@echo off\r\necho hub:%~1\r\n"
+	}
+	slowCmd, slowEnv := testSleepCmd(true)
+
 	sched := NewCronScheduler(CronSchedulerOptions{
 		StorageFile: storageFile,
 		HistoryFile: historyFile,
 		CacheDir:    cacheDir,
 		TaskManager: tm,
 		GetScriptContent: func(name string) (string, error) {
-			if name == "hello.sh" {
-				return "#!/bin/sh\necho \"hub:$1\"\n", nil
+			if name == scriptName {
+				return scriptContent, nil
 			}
 			return "", fmt.Errorf("missing %s", name)
 		},
@@ -48,7 +56,7 @@ func TestCronSchedulerSyncTriggerHubAndConcurrency(t *testing.T) {
 			Name:        "cmd-job",
 			Cron:        "0 * * * *",
 			Source:      "command",
-			Command:     "printf cron-cmd-ok",
+			Command:     testPrintCmd("cron-cmd-ok"),
 			Concurrency: "forbid",
 			Status:      "active",
 		},
@@ -73,7 +81,7 @@ func TestCronSchedulerSyncTriggerHubAndConcurrency(t *testing.T) {
 			Name:        "hub-job",
 			Cron:        "*/5 * * * *",
 			Source:      "hub",
-			ScriptName:  "hello.sh",
+			ScriptName:  scriptName,
 			ScriptArgs:  []string{"arg with space"},
 			Concurrency: "forbid",
 			Status:      "active",
@@ -92,7 +100,8 @@ func TestCronSchedulerSyncTriggerHubAndConcurrency(t *testing.T) {
 			Name:        "slow-job",
 			Cron:        "0 * * * *",
 			Source:      "command",
-			Command:     "sleep 0.5",
+			Command:     slowCmd,
+			Env:         slowEnv,
 			Concurrency: "forbid",
 			Status:      "active",
 		},
@@ -138,7 +147,7 @@ func TestCronSchedulerSyncTriggerHubAndConcurrency(t *testing.T) {
 	if recHub.Status != "completed" {
 		t.Fatalf("j-hub trigger failed: %+v", recHub)
 	}
-	cachedPath := filepath.Join(cacheDir, "hello.sh")
+	cachedPath := filepath.Join(cacheDir, scriptName)
 	cst, err := os.Stat(cachedPath)
 	if err != nil {
 		t.Fatalf("expected cached script at %s: %v", cachedPath, err)

@@ -632,7 +632,11 @@ func (s *CronScheduler) executeJob(jobID, mode string, triggerTime int64) CronEx
 
 		quotedArgs := make([]string, 0, len(job.ScriptArgs))
 		for _, a := range job.ScriptArgs {
-			quotedArgs = append(quotedArgs, client.QuoteShellArg(a))
+			if runtime.GOOS == "windows" {
+				quotedArgs = append(quotedArgs, `"`+strings.ReplaceAll(a, `"`, `""`)+`"`)
+			} else {
+				quotedArgs = append(quotedArgs, client.QuoteShellArg(a))
+			}
 		}
 		if len(quotedArgs) > 0 {
 			commandToRun = fmt.Sprintf(`"%s" %s`, scriptPath, strings.Join(quotedArgs, " "))
