@@ -4,25 +4,33 @@ package agent
 
 import (
 	"errors"
+	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/aymanbagabas/go-pty"
 )
 
+const conptyPostExitDrainGrace = 100 * time.Millisecond
+
 type windowsPtyProcess struct {
-	ptyDev pty.Pty
-	cmd    *pty.Cmd
-	doneCh chan struct{}
+	ptyDev  pty.Pty
+	cmd     *pty.Cmd
+	doneCh  chan struct{}
+	closeCh chan struct{}
 
 	waitOnce sync.Once
 	waitCode int
 	waitErr  error
 
-	mu     sync.Mutex
-	closed bool
+	mu        sync.Mutex
+	closed    bool
+	closeDone chan struct{}
+	closeErr  error
 }
 
 func SpawnPTY(opts SpawnOptions) (PtyProcess, string, error) {
@@ -65,9 +73,10 @@ func SpawnPTY(opts SpawnOptions) (PtyProcess, string, error) {
 	}
 
 	p := &windowsPtyProcess{
-		ptyDev: dev,
-		cmd:    cmd,
-		doneCh: make(chan struct{}),
+		ptyDev:  dev,
+		cmd:     cmd,
+		doneCh:  make(chan struct{}),
+		closeCh: make(chan struct{}),
 	}
 
 	go func() {
@@ -82,13 +91,67 @@ func SpawnPTY(opts SpawnOptions) (PtyProcess, string, error) {
 			}
 			close(p.doneCh)
 		})
+
+		// ConPTY's conhost keeps outPipe open even after the child exits until
+		// ClosePseudoConsole is called. Allow a short grace period so trailing
+		// output flushes to outPipe before closing p.ptyDev.
+		timer := time.NewTimer(conptyPostExitDrainGrace)
+		select {
+		case <-timer.C:
+		case <-p.closeCh:
+		}
+		timer.Stop()
+		_ = p.closeDev()
 	}()
 
 	return p, "conpty", nil
 }
 
+func (p *windowsPtyProcess) closeDev() error {
+	p.mu.Lock()
+	if p.closed {
+		done := p.closeDone
+		p.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+		p.mu.Lock()
+		err := p.closeErr
+		p.mu.Unlock()
+		return err
+	}
+	p.closed = true
+	close(p.closeCh)
+	done := make(chan struct{})
+	p.closeDone = done
+	dev := p.ptyDev
+	p.mu.Unlock()
+
+	var err error
+	if dev != nil {
+		err = dev.Close()
+	}
+
+	p.mu.Lock()
+	p.closeErr = err
+	p.mu.Unlock()
+	close(done)
+	return err
+}
+
+func (p *windowsPtyProcess) isClosed() bool {
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	return closed
+}
+
 func (p *windowsPtyProcess) Read(b []byte) (int, error) {
-	return p.ptyDev.Read(b)
+	n, err := p.ptyDev.Read(b)
+	if err != nil && (p.isClosed() || errors.Is(err, os.ErrClosed)) {
+		return n, io.EOF
+	}
+	return n, err
 }
 
 func (p *windowsPtyProcess) Write(b []byte) (int, error) {
@@ -107,12 +170,7 @@ func (p *windowsPtyProcess) CloseStdin() error {
 
 func (p *windowsPtyProcess) Wait() (int, error) {
 	<-p.doneCh
-	p.mu.Lock()
-	if !p.closed {
-		p.closed = true
-		_ = p.ptyDev.Close()
-	}
-	p.mu.Unlock()
+	_ = p.closeDev()
 	return p.waitCode, p.waitErr
 }
 
@@ -123,12 +181,7 @@ func (p *windowsPtyProcess) Kill(sig string) error {
 		return err
 	}
 	pid := p.PID()
-	p.mu.Lock()
-	if !p.closed {
-		p.closed = true
-		_ = p.ptyDev.Close()
-	}
-	p.mu.Unlock()
+	_ = p.closeDev()
 	if pid > 0 {
 		return KillProcessTree(pid, sig)
 	}
