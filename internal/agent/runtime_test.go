@@ -485,6 +485,50 @@ func TestStreamBatcherOrderedAndCloseWaits(t *testing.T) {
 	}
 }
 
+func TestBuildTaskEnvCaseInsensitiveDedupe(t *testing.T) {
+	base := []string{"Path=C:\\old", "TERM=dumb", "Tmux=1", "TMUX_PANE=%0"}
+	overrides := map[string]string{"PATH": "C:\\new"}
+
+	winEnv := buildTaskEnvForOS(base, overrides, true)
+	pathCount := 0
+	var pathVal string
+	hasTerm := false
+	for _, entry := range winEnv {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		uk := strings.ToUpper(k)
+		if uk == "TMUX" || uk == "TMUX_PANE" || uk == "STY" || uk == "WINDOW" || uk == "TERM_SESSION_ID" {
+			t.Fatalf("expected %s to be stripped on Windows, got %q", k, entry)
+		}
+		if uk == "PATH" {
+			pathCount++
+			pathVal = v
+		}
+		if k == "TERM" && v == "dumb" {
+			hasTerm = true
+		}
+	}
+	if pathCount != 1 || pathVal != "C:\\new" {
+		t.Fatalf("windows PATH entries = count:%d val:%q, want count:1 val:C:\\new (env=%v)", pathCount, pathVal, winEnv)
+	}
+	if !hasTerm {
+		t.Fatalf("expected TERM=dumb to be preserved, env=%v", winEnv)
+	}
+
+	unixEnv := buildTaskEnvForOS([]string{"Path=/old", "TERM=dumb"}, map[string]string{"PATH": "/new"}, false)
+	seen := map[string]string{}
+	for _, entry := range unixEnv {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			seen[k] = v
+		}
+	}
+	if seen["Path"] != "/old" || seen["PATH"] != "/new" {
+		t.Fatalf("unix case-sensitive env = %v, want both Path=/old and PATH=/new", seen)
+	}
+}
+
 func TestStreamSessionManagerRegistersBeforeTimer(t *testing.T) {
 	exitCh := make(chan map[string]any, 1)
 	mgr := NewStreamSessionManager(nil, func(ctrl map[string]any) {

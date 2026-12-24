@@ -679,34 +679,70 @@ func (tm *TaskManager) StartTask(opts TaskStartOpts) (map[string]any, error) {
 }
 
 func buildTaskEnv(overrides map[string]string) []string {
+	return buildTaskEnvForOS(os.Environ(), overrides, runtime.GOOS == "windows")
+}
+
+func buildTaskEnvForOS(base []string, overrides map[string]string, caseInsensitive bool) []string {
+	norm := func(k string) string {
+		if caseInsensitive {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
 	merged := map[string]string{}
-	for _, entry := range os.Environ() {
+	index := map[string]string{}
+	setKey := func(k, v string) {
+		nk := norm(k)
+		if prev, ok := index[nk]; ok && prev != k {
+			delete(merged, prev)
+		}
+		index[nk] = k
+		merged[k] = v
+	}
+	delKey := func(k string) {
+		nk := norm(k)
+		if prev, ok := index[nk]; ok {
+			delete(merged, prev)
+			delete(index, nk)
+		}
+	}
+	getKey := func(k string) string {
+		if prev, ok := index[norm(k)]; ok {
+			return merged[prev]
+		}
+		return ""
+	}
+
+	for _, entry := range base {
 		if k, v, ok := strings.Cut(entry, "="); ok {
-			merged[k] = v
+			setKey(k, v)
 		}
 	}
 	for k, v := range overrides {
-		merged[k] = v
+		setKey(k, v)
 	}
-	delete(merged, "TMUX")
-	delete(merged, "TMUX_PANE")
-	delete(merged, "STY")
-	delete(merged, "WINDOW")
-	delete(merged, "TERM_SESSION_ID")
+	for _, stripped := range []string{"TMUX", "TMUX_PANE", "STY", "WINDOW", "TERM_SESSION_ID"} {
+		delKey(stripped)
+	}
 
-	if merged["TERM"] == "" {
-		merged["TERM"] = "xterm-256color"
+	if getKey("TERM") == "" {
+		setKey("TERM", "xterm-256color")
 	}
-	if merged["COLORTERM"] == "" {
-		merged["COLORTERM"] = "truecolor"
+	if getKey("COLORTERM") == "" {
+		setKey("COLORTERM", "truecolor")
 	}
 	locale := resolveUTF8Locale(merged)
-	merged["LANG"] = locale
-	merged["LC_CTYPE"] = locale
+	setKey("LANG", locale)
+	setKey("LC_CTYPE", locale)
 
-	out := make([]string, 0, len(merged))
-	for k, v := range merged {
-		out = append(out, k+"="+v)
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+merged[k])
 	}
 	return out
 }

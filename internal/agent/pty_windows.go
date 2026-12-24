@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/aymanbagabas/go-pty"
 )
@@ -43,6 +44,12 @@ func SpawnPTY(opts SpawnOptions) (PtyProcess, string, error) {
 	_ = dev.Resize(cols, rows)
 
 	cmd := dev.Command(prog, args...)
+	lowerProg := strings.ToLower(prog)
+	if !strings.Contains(lowerProg, "powershell") && !strings.Contains(lowerProg, "pwsh") {
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			CmdLine: buildWindowsShellCmdLine(prog, opts.Command),
+		}
+	}
 	if opts.Cwd != "" {
 		cmd.Dir = opts.Cwd
 	}

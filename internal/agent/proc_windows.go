@@ -14,7 +14,28 @@ const (
 	createNewProcessGroup = 0x00000200
 	detachedProcess       = 0x00000008
 	processQueryLimited   = 0x1000
+	synchronizeAccess     = 0x00100000
 	stillActiveExitCode   = 259
+	ctrlBreakEvent        = 1
+)
+
+var (
+	kernel32DLL                  = syscall.NewLazyDLL("kernel32.dll")
+	procGenerateConsoleCtrlEvent = kernel32DLL.NewProc("GenerateConsoleCtrlEvent")
+
+	generateConsoleCtrlEventFn = func(event, groupID uint32) error {
+		r1, _, err := procGenerateConsoleCtrlEvent.Call(uintptr(event), uintptr(groupID))
+		if r1 == 0 {
+			if err != nil && err != syscall.Errno(0) {
+				return err
+			}
+			return syscall.EINVAL
+		}
+		return nil
+	}
+	runTaskkillFn = func(pid int) error {
+		return buildTaskkillCmd(pid).Run()
+	}
 )
 
 func DefaultShell(override string) string {
@@ -50,19 +71,43 @@ func SetChildProcessAttr(cmd *exec.Cmd) {
 	cmd.SysProcAttr.HideWindow = true
 }
 
+func buildTaskkillCmd(pid int) *exec.Cmd {
+	cmd := exec.Command("taskkill", "/pid", strconv.Itoa(pid), "/T", "/F")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	return cmd
+}
+
 func KillProcessTree(pid int, sig string) error {
 	if pid <= 0 {
 		return nil
 	}
-	cmd := exec.Command("taskkill", "/pid", strconv.Itoa(pid), "/T", "/F")
-	return cmd.Run()
+	if strings.EqualFold(strings.TrimSpace(sig), "SIGINT") {
+		return generateConsoleCtrlEventFn(ctrlBreakEvent, uint32(pid))
+	}
+	return runTaskkillFn(pid)
 }
 
 func IsPIDAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	h, err := syscall.OpenProcess(processQueryLimited, false, uint32(pid))
+	h, err := syscall.OpenProcess(synchronizeAccess|processQueryLimited, false, uint32(pid))
+	if err == nil {
+		defer syscall.CloseHandle(h)
+		event, werr := syscall.WaitForSingleObject(h, 0)
+		if werr == nil {
+			return event == syscall.WAIT_TIMEOUT
+		}
+		var exitCode uint32
+		if gerr := syscall.GetExitCodeProcess(h, &exitCode); gerr != nil {
+			return false
+		}
+		return exitCode == stillActiveExitCode
+	}
+	if err == syscall.ERROR_ACCESS_DENIED {
+		return true
+	}
+	h, err = syscall.OpenProcess(processQueryLimited, false, uint32(pid))
 	if err != nil {
 		return err == syscall.ERROR_ACCESS_DENIED
 	}
@@ -77,12 +122,17 @@ func IsPIDAlive(pid int) bool {
 
 func newShellCmd(shell, command string) *exec.Cmd {
 	effectiveShell := DefaultShell(shell)
-	if strings.Contains(strings.ToLower(effectiveShell), "powershell") {
+	trimmed := strings.TrimSpace(command)
+	lowerShell := strings.ToLower(effectiveShell)
+	if isInteractiveWindowsShell(trimmed, effectiveShell) {
+		return exec.Command(effectiveShell)
+	}
+	if strings.Contains(lowerShell, "powershell") || strings.Contains(lowerShell, "pwsh") {
 		return exec.Command(effectiveShell, "-Command", command)
 	}
 	cmd := exec.Command(effectiveShell)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CmdLine: effectiveShell + ` /s /c "` + command + `"`,
+		CmdLine: buildWindowsShellCmdLine(effectiveShell, command),
 	}
 	return cmd
 }
