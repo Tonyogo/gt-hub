@@ -365,7 +365,7 @@ func runExecWS(
 					"type":   "exec_kill",
 					"signal": sigName,
 				})
-				sendCtx, cancelSend := context.WithTimeout(context.Background(), 100*time.Millisecond)
+				sendCtx, cancelSend := context.WithTimeout(context.Background(), 1*time.Second)
 				_ = conn.SendText(sendCtx, string(killMsg))
 				cancelSend()
 				if sig == syscall.SIGTERM {
@@ -374,6 +374,11 @@ func runExecWS(
 					sigForceClosed = true
 					sigMu.Unlock()
 					restoreTerminal()
+					// Perform a graceful WS close handshake so exec_kill is not dropped by a TCP RST
+					// when unread frames (e.g. exec_started) sit in the receive buffer on Windows.
+					graceTimer := time.AfterFunc(250*time.Millisecond, cancelWS)
+					_ = conn.Close(websocket.StatusNormalClosure, "SIGTERM")
+					graceTimer.Stop()
 					cancelWS()
 					return
 				}
