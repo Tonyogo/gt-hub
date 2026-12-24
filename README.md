@@ -1,38 +1,90 @@
 # gt-hub
 
-Centralized WebSocket Hub and WebTerminal Service for Gemini Terminal (`gt`).
+Centralized WebSocket Hub, WebTerminal service, reverse agent cluster manager, and MCP server for Gemini Terminal (`gt`).
+
+Built as a single static `CGO_ENABLED=0` Go binary (`gt`) that embeds the React 18 + Vite Web UI (`internal/web/dist`) and serves the Hub server, host Agent daemon, CLI, and Model Context Protocol (MCP) server from one executable.
 
 ## Features
-- **Centralized WebSocket Hub**: Multiplexed WebSocket endpoints for web clients, agent connections, and CLI streaming execution.
-- **Web Terminal**: Built-in full-featured web terminal with multi-host management, file explorer, command audit logs.
-- **CLI (`gt`)**: Modern commander-based standalone CLI for multi-context Hub management, remote execution, streaming, host listing, and file transfers.
 
-## Getting Started
+- **Single Static Binary (`gt`)**: Zero runtime dependencies — includes Hub, reverse Agent, CLI, and embedded Web UI.
+- **Centralized WebSocket Hub (`gt hub`)**: Multiplexed WebSocket endpoints for browser terminals, reverse agent tunnels, CLI streaming exec, and TCP/HTTP reverse proxy forwarding.
+- **Web Terminal UI**: Built-in React 18 + xterm.js + Monaco Editor SPA with multi-host management, split panes, file manager, script drawer, cron scheduler, and audit logs.
+- **Docker/kubectl-style CLI (`gt`)**: Multi-context Hub management, remote streaming/interactive command execution, resumable file copy, background task management, distributed cron, port forwarding, network speedtest, and MCP server (`stdio` & HTTP).
 
-### Installation
+## Installation
+
+### macOS / Linux (One-Line Installer)
+
+Install from a running Hub (automatically configures Hub context):
 ```bash
-npm install
-npm run build
+curl -fsSL http://<hub-host>:8000/install.sh | bash
 ```
 
-### Running the Server
+Or install directly from GitHub Releases:
 ```bash
-npm start
+curl -fsSL https://raw.githubusercontent.com/Tonyogo/gt-hub/main/scripts/install-gt.sh | bash
 ```
 
-### gt CLI Overview
+Optional environment variables:
+- `GT_VERSION`: Pin a release version (e.g. `v2.0.0`, default `latest`).
+- `GT_INSTALL_DIR`: Custom install directory (defaults to `/usr/local/bin` when writable, otherwise `~/.local/bin`).
+- `GT_NO_MODIFY_PATH=1`: Skip adding `GT_INSTALL_DIR` to shell profile.
 
-The `gt` CLI is bundled as a self-contained, zero-dependency executable (`dist/gt.js`) with Docker/kubectl-style ergonomic commands.
+### Windows (PowerShell Installer)
 
-```bash
-npm run gt -- --help
-# Or link globally:
-npm link
-gt --help
+From a running Hub:
+```powershell
+irm "http://<hub-host>:8000/install.ps1" | iex
 ```
 
-#### Authentication (`gt auth`)
-Manage authentication credentials against target Hub instances:
+Or directly from GitHub Releases:
+```powershell
+irm "https://raw.githubusercontent.com/Tonyogo/gt-hub/main/scripts/install-gt.ps1" | iex
+```
+
+### Manual Download
+
+Prebuilt archives and `SHA256SUMS.txt` for `linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`, `win32-x64`, and `win32-arm64` are published on [GitHub Releases](https://github.com/Tonyogo/gt-hub/releases).
+
+### Build from Source
+
+Requires Go 1.26+ and Node.js 20+ (only to build the `frontend/` SPA bundle).
+
+```bash
+# Build frontend + embed into host single binary (./dist/gt)
+bash scripts/build-go.sh
+
+# Build all 6 platform release archives + SHA256SUMS.txt under dist/releases/
+bash scripts/build-go.sh --all
+
+# Skip frontend rebuild during Go-only iteration
+bash scripts/build-go.sh --skip-frontend
+```
+
+## Running the Hub Server
+
+```bash
+# Start Hub server on default port 8000
+gt hub
+
+# Alias: gt server
+gt hub --host 0.0.0.0 --port 8000 --key <your-strong-secret>
+```
+
+Available flags for `gt hub` (and `gt server`):
+- `--host`: Bind host address (default: `GT_HOST` env or `0.0.0.0`)
+- `-p, --port`: Listen port (default: `PORT` env or `8000`)
+- `-k, --key`: Admin secret key (default: `ADMIN_SECRET_KEY` / `GT_KEY` env or `gt-hub`)
+- `--no-ui`: Disable Web UI static hosting
+- `--log-level`: Log level (default: `LOG_LEVEL` env or `info`)
+- `--time-zone`: Server timezone (default: `TIME_ZONE` / `TZ` env or `Asia/Shanghai`)
+
+> **Production Security**: When `NODE_ENV=production` or `GT_ENV=production` is set, `gt hub` refuses to start with an empty or default (`gt-hub`) secret key unless `GT_ALLOW_INSECURE_NO_AUTH=true` is explicitly provided.
+
+## CLI Overview
+
+### Authentication (`gt auth`, `gt login`, `gt logout`)
+
 ```bash
 # Authenticate against Hub server and save credentials
 gt auth login http://localhost:8000 <secret-key>
@@ -48,8 +100,8 @@ gt auth logout
 gt auth logout --all
 ```
 
-#### Multi-Context Management (`gt config`)
-Switch environments seamlessly with `kubectl`-style multi-context architecture:
+### Multi-Context Management (`gt config`)
+
 ```bash
 # List all configured contexts (* marks active context)
 gt config get-contexts
@@ -70,24 +122,15 @@ gt config delete-context staging
 gt config view
 ```
 
-#### Remote Cluster Management (`gt nodes`, `gt exec`, `gt cp`, `gt task`)
-Manage and interact with remote agent hosts connected to the Hub:
+### Remote Cluster Management (`gt nodes`, `gt ps`, `gt exec`, `gt cp`, `gt task`)
+
 ```bash
 # List connected hosts (shortcut: gt ps)
 gt nodes
 gt ps                       # Shortcut for gt nodes
 gt nodes -a                 # Include offline nodes
 gt nodes prune              # Remove offline hosts
-```
 
-Example tabular output:
-```text
-NODE ID             NAME                     STATUS      VERSION     PLATFORM    IP                 LAST SEEN
----------------------------------------------------------------------------------------------------------------
-c4d930fe86a7        worker-bj                online      1.0.0       linux       192.168.1.10       Just now
-```
-
-```bash
 # Execute command on a remote host (streaming output with exit code forwarding)
 gt exec my-server uptime
 gt exec -it my-server bash
@@ -103,50 +146,68 @@ gt task logs -f my-server <task-id>
 gt task kill my-server <task-id>
 ```
 
-#### Version Information & Diagnostics (`gt -v`, `gt version`)
-Display local CLI version or diagnostic client/server environment info:
+### Distributed Cron (`gt cron`)
+
 ```bash
-# Ultra-fast local client version
+gt cron ls my-server
+gt cron add my-server --name daily-check --cron "0 2 * * *" --cmd "df -h"
+gt cron pause my-server <job-id>
+gt cron resume my-server <job-id>
+gt cron run my-server <job-id>
+gt cron logs -f my-server <job-id>
+gt cron rm my-server <job-id>
+```
+
+### Reverse Proxy, Port Forwarding & Speedtest (`gt forward`, `gt proxy`, `gt speedtest`)
+
+```bash
+# Forward local port(s) to a remote node or target service
+gt forward my-server 8080:80
+
+# Start a local HTTP/HTTPS forward proxy routing through a remote node
+gt proxy my-server -p 1080
+
+# Benchmark latency, jitter, bandwidth, and outbound connectivity
+gt speedtest my-server
+```
+
+### Local Machine Agent (`gt agent`)
+
+```bash
+gt agent name [new-name] # View or configure persistent agent node name
+gt agent start           # Start the background reverse agent daemon
+gt agent stop            # Stop the running agent daemon
+gt agent restart         # Restart the agent daemon
+gt agent status          # View daemon status (running/stopped, PID, version)
+gt agent logs -f         # Follow daemon logs
+```
+
+### Version Information & Diagnostics (`gt -v`, `gt version`)
+
+```bash
+# Fast local client version
 gt -v
-# Output: gt version 1.0.0 (commit: abcdef1, built: 2026-10-10T12:00:00Z, linux/x64)
 
 # Full diagnostic output querying active target Hub server
 gt version
 
-# Query offline / client-only local version
+# Offline client-only version / JSON output
 gt version --client
-
-# Machine-readable JSON output for CI/CD and automation
 gt version --json
-gt version --client --json
-
-# Query specific Hub server or context
-gt version -s http://staging-hub:8000 -k <secret>
-gt version -c prod
 ```
 
-#### Local Machine Agent Management (`gt agent`)
-Manage the singleton reverse agent daemon on the local host:
-```bash
-gt agent start           # Start the background reverse agent daemon
-gt agent stop            # Stop the running agent daemon
-gt agent restart         # Restart the agent daemon
-gt agent status          # View daemon status (running/stopped, PID, uptime)
-gt agent logs -f         # Follow daemon logs
-gt agent name [new-name] # View or configure the persistent agent node name
-```
+### Model Context Protocol (`gt mcp`)
 
-## Release Workflow & Versioning
-
-`package.json` serves as the single source of truth for versioning. To release a new version:
+Expose cluster management, remote execution, file operations, and cron tools over MCP (`stdio` or Hub HTTP `/api/terminal/mcp`). See [docs/mcp.md](docs/mcp.md).
 
 ```bash
-# Bump version (updates package.json and creates git tag)
-npm version patch   # or minor, major
-
-# Build release artifacts with injected metadata
-npm run build
-
-# Verify build
-./dist/gt.js -v
+gt mcp
+gt mcp --read-only --nodes web-1,web-2
 ```
+
+## Release & Versioning
+
+Git tags (`vX.Y.Z`) are the single source of truth for versioning:
+
+- Local builds (`bash scripts/build-go.sh`) resolve the version from `git describe --tags --abbrev=0` (stripping leading `v`), falling back to `dev`, or `--version <ver>` when overridden.
+- Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) with [`.goreleaser.yaml`](.goreleaser.yaml) to build all 6 platform archives + `SHA256SUMS.txt` and publish the GitHub Release to `Tonyogo/gt-hub`.

@@ -1,6 +1,6 @@
 # `gt` Client / Hub / Agent Protocol Standard (`PROTOCOL_VERSION = 2`)
 
-> Authoritative specification for the Gemini Terminal (`gt`) WebSocket & HTTP communication protocol implemented across `src/shared/protocol/*`, `src/terminal/*`, `src/agent/*`, `src/client/*`, and `frontend/*`.
+> Authoritative specification for the Gemini Terminal (`gt`) WebSocket & HTTP communication protocol implemented across `internal/protocol/*`, `internal/terminal/*`, `internal/agent/*`, `internal/client/*`, `internal/server/*`, `internal/security/*`, and `frontend/*`.
 
 ---
 
@@ -8,7 +8,7 @@
 
 | Constant / Field | Value | Source |
 |---|---|---|
-| `PROTOCOL_VERSION` | `2` | `src/shared/protocol/events.ts` |
+| `PROTOCOL_VERSION` | `2` | `internal/protocol/protocol.go` (`ProtocolVersion`) |
 | Legacy Fallback | `1` | Implicit when peer omits `protocolVersion` or `capabilities` |
 
 Protocol v2 introduces explicit capability negotiation while maintaining **100% wire backward compatibility** with v1 agents, hubs, CLI mocks, and browser clients:
@@ -20,7 +20,7 @@ Protocol v2 introduces explicit capability negotiation while maintaining **100% 
 
 ## 2. Transport Endpoints & Authentication
 
-### 2.1 WebSocket Multiplexing (`src/terminal/routes/terminalWs.ts`)
+### 2.1 WebSocket Multiplexing (`internal/server/ws.go`)
 
 HTTP `Upgrade` requests are matched strictly by normalized pathname (supporting both `/api/terminal/*` and `/api/admin/terminal/*` aliases):
 
@@ -31,18 +31,17 @@ HTTP `Upgrade` requests are matched strictly by normalized pathname (supporting 
 | `/api/terminal/exec-ws` | CLI (`gt exec`) <-> Hub | Streaming remote command execution (`?hostId=<id>&binaryControl=0\|1`) |
 | `/api/terminal/proxy-ws` | CLI (`gt proxy`) <-> Hub | Reverse TCP port-forwarding tunnel (`?hostId=<id>&binaryControl=0\|1`) |
 
-**WebSocket Deflate Settings (`src/shared/protocol/wsOptions.ts`)**:
-- `perMessageDeflate.threshold = 1024`
-- `zlibDeflateOptions.level = 3`
-- `clientNoContextTakeover = true`, `serverNoContextTakeover = true`
-- Control packets and pre-compressed/small binary frames pass `compress: false` via `sendWsSafe`.
+**WebSocket Deflate Settings (`internal/protocol/ws.go`)**:
+- `CompressionThreshold = 1024`
+- `CompressionNoContextTakeover` (no context takeover on client or server)
+- Control packets and pre-compressed/small binary frames are sent cleanly via `protocol.Conn` (`SendControl` / `SendBinary` / `SendText`).
 
 ### 2.2 Authentication & Redaction
 
-1. **Header Authentication (Preferred)**: All Node.js clients (`gt` CLI and `gt agent`) send credentials in HTTP request header `x-admin-key`, verified with timing-safe comparison (`safeCompareSecret` in `src/shared/utils/security.ts`).
-2. **WS Query Parameter Exclusion**: Node WebSocket clients (`daemon.ts`, `exec.ts`, `interactiveExec.ts`, `proxy.ts`, `resolveWsEndpointUrl` / `resolveWebSocketUrl`) MUST NOT append `key` or `x-admin-key` to WS URLs. Only browser/native `globalThis.WebSocket` fallback in `NativeWebSocketAdapter` (`src/shared/utils/wsAdapter.ts`) translates `headers['x-admin-key']` to `?x-admin-key=` because browser `WebSocket` cannot set custom upgrade headers. Subpath base URLs (e.g. `https://example.com/gt-hub`) are preserved by `resolveEndpointUrl` and `resolveWsEndpointUrl`.
-3. **Browser One-Time Tickets & Proxy Sessions**: Browser terminals exchange admin auth for short-lived tickets (`?ticket=...`), and HTTP proxy routes (`/api/proxy/*`) use HMAC-signed HTTP-only cookie `gt_proxy_session` (`proxyAuthMiddleware` in `src/terminal/routes/proxyRoutes.ts`).
-4. **Log Redaction**: Unauthenticated WebSocket upgrades (`401 Unauthorized`) log paths sanitized by `redactWsUrlSecrets` (masking `key`, `x-admin-key`, `admin_key`, `ticket` as `***`). Failed auth attempts are rate-limited (`429 Too Many Requests`).
+1. **Header Authentication (Preferred)**: CLI and Agent clients (`gt` CLI and `gt agent`) send credentials in HTTP request header `x-admin-key`, verified with timing-safe comparison (`SafeCompareSecret` in `internal/security/auth.go`).
+2. **WS Query Parameter Exclusion**: Go WebSocket clients (`internal/agent/runner.go`, `internal/client/exec.go`, `internal/client/proxy.go`, using `ResolveWSURL` in `internal/client/helpers.go`) send `x-admin-key` via HTTP Upgrade header and MUST NOT append `key` or `x-admin-key` to WS URLs. Only browser `WebSocket` clients use `?x-admin-key=` / `?ticket=` because browser `WebSocket` cannot set custom upgrade headers. Subpath base URLs (e.g. `https://example.com/gt-hub`) are preserved by `ResolveURL` and `ResolveWSURL`.
+3. **Browser One-Time Tickets & Proxy Sessions**: Browser terminals exchange admin auth for short-lived tickets (`?ticket=...`), and HTTP proxy routes (`/api/proxy/*`) use HMAC-signed HTTP-only cookie `gt_proxy_session` (`proxyAuthMiddleware` in `internal/server/proxy_routes.go`).
+4. **Log Redaction**: Unauthenticated WebSocket upgrades (`401 Unauthorized`) log paths sanitized by `RedactWSURLSecrets` in `internal/server/ws.go` (masking `key`, `x-admin-key`, `admin_key`, `ticket` as `***`). Failed auth attempts are rate-limited (`429 Too Many Requests`).
 
 ---
 
@@ -50,7 +49,7 @@ HTTP `Upgrade` requests are matched strictly by normalized pathname (supporting 
 
 ### 3.1 Agent Registration (`/api/terminal/agent-ws`)
 
-**Request URL Query Parameters** (sent by `daemon.ts` via `resolveWebSocketUrl`):
+**Request URL Query Parameters** (sent by `internal/agent/runner.go`):
 - Identity/Metadata: `hostId`, `name`, `hostname`, `ip`, `platform`, `machineId`, `version`, `startTime` (keys `key`, `x-admin-key`, `timezone`, `timeZone` are explicitly stripped).
 - Capability Advertisement:
   - `protocolVersion=2`
@@ -58,9 +57,9 @@ HTTP `Upgrade` requests are matched strictly by normalized pathname (supporting 
   - `binaryFile=1`
   - `framedTerminal=1`
 
-**Hub Evaluation (`negotiateProtocolCapabilities` in `src/shared/protocol/binaryProtocol.ts`)**:
-- Computes `protocolVersion = min(clientVersion, PROTOCOL_VERSION)` and boolean flags (`binaryControl`, `binaryFile`, `framedTerminal`, `stdinEof`, `binaryExec`).
-- Checks host name conflicts in `terminalHostManager.registerAgent(...)`:
+**Hub Evaluation (`NegotiateCapabilities` in `internal/protocol/protocol.go`)**:
+- Computes `protocolVersion = min(clientVersion, ProtocolVersion)` and boolean flags (`binaryControl`, `binaryFile`, `framedTerminal`, `stdinEof`, `binaryExec`).
+- Checks host name conflicts in `HostManager.RegisterAgent(...)` (`internal/terminal/host_manager.go`):
   - **On conflict**: Hub sends `rejected` control frame (`{ type: "rejected", reason, code: 4009 }`) and closes with WS code `4009`. Agent exits with status `1` without reconnecting.
   - **On success**: Hub sends `registered`:
     ```json
@@ -78,11 +77,11 @@ HTTP `Upgrade` requests are matched strictly by normalized pathname (supporting 
     }
     ```
 
-**Agent Handshake Settlement (`src/agent/daemon.ts`)**:
-- Initial socket flags `_binaryControl`, `_binaryFile`, `_framedTerminal` start as `false`.
-- Main PTY output generated between `ws.open` and capability confirmation is queued in `pendingOutputQueue`, and initial `isFirstSpawn` PTY `reset` & `resize` notifications are deferred until the handshake settles so they respect negotiated `_binaryControl`.
-- Upon receiving `registered`, Agent applies the server-confirmed `capabilities` flags, marks `_handshakeSettled = true`, emits any deferred initial `reset`/`resize`, flushes queued PTY output using `TERMINAL_RAW` (`id = "main"`) if `framedTerminal === true` (or raw binary if `false`), and sends history sync on reconnection.
-- If talking to a legacy mock Hub that never sends `registered`, a 3000ms `.unref()` grace timer settles `_handshakeSettled = true` with v1 unframed defaults.
+**Agent Handshake Settlement (`internal/agent/runner.go`)**:
+- Initial socket flags `binaryControl`, `binaryFile`, `framedTerminal` start as `false`.
+- Main PTY output generated between WebSocket open and capability confirmation is queued in `pendingOutputQueue`, and initial `isFirstSpawn` PTY `reset` & `resize` notifications are deferred until the handshake settles so they respect negotiated `binaryControl`.
+- Upon receiving `registered`, Agent applies the server-confirmed `capabilities` flags, marks `handshakeSettled = true`, emits any deferred initial `reset`/`resize`, flushes queued PTY output using `TERMINAL_RAW` (`id = "main"`) if `framedTerminal === true` (or raw binary if `false`), and sends history sync on reconnection.
+- If talking to a legacy mock Hub that never sends `registered`, a 3000ms grace timer settles `handshakeSettled = true` with v1 unframed defaults.
 
 ### 3.2 CLI Exec Negotiation (`/api/terminal/exec-ws`)
 
@@ -101,7 +100,7 @@ HTTP `Upgrade` requests are matched strictly by normalized pathname (supporting 
      "rows": 24
    }
    ```
-2. Hub (`terminalExecBridge.ts`) verifies that the host exists, is online, and has an active `agentWs` (`readyState === OPEN`), dispatches `cmd_exec` (`action: "start_stream"`, `stdinEof: true`) to the agent, and replies to CLI:
+2. Hub (`internal/terminal/exec_bridge.go`) verifies that the host exists, is online, and has an active `agentPeer`, dispatches `cmd_exec` (`action: "start_stream"`, `stdinEof: true`) to the agent, and replies to CLI:
    ```json
    {
      "type": "exec_started",
@@ -121,15 +120,14 @@ HTTP `Upgrade` requests are matched strictly by normalized pathname (supporting 
 
 ## 4. Wire Framing & Collision Prevention
 
-### 4.1 Binary vs Text Frame Discrimination (`isBinaryMessageFrame`)
+### 4.1 Binary vs Text Frame Discrimination (`isBinary` / `coder/websocket` `MessageType`)
 
-In Node `ws` v8+, **both** WebSocket text frames and binary frames deliver `Buffer` instances to `'message'` listeners; only the `isBinary` flag distinguishes frame opcode (`0x1` text vs `0x2` binary).
+In standard WebSocket framing (`coder/websocket` `MessageText` vs `MessageBinary` in Go), both text and binary frames carry byte slices (`[]byte`), and only the WebSocket frame opcode (`0x1` text vs `0x2` binary, exposed as `isBinary bool` by `protocol.Conn.ReadMessage`) distinguishes them.
 
-- **`isBinary === true`**: Frame is treated strictly as binary wire protocol (or raw binary stdin on `exec-ws` / raw PTY on unframed v1 connections).
-- **`isBinary === false`**: Frame is ALWAYS UTF-8 text (e.g., terminal keystrokes such as `Ctrl+A` = `0x01`, `Ctrl+C` = `0x03`, `Ctrl+H` = `0x08`, `Tab` = `0x09`, or `JSON:<payload>` text control). Text frames MUST NEVER enter binary packet tag (`0x01..0x0a`) decoding.
-- **`isBinary === undefined`** (legacy adapters/test mocks): `isBinaryMessageFrame` treats `Buffer` / `ArrayBuffer` / `ArrayBufferView` as binary-capable while bridges inspect known packet headers and `JSON:` prefixes defensively so unit-test `EventEmitter` mocks omitting `isBinary` remain compatible.
+- **`isBinary === true` (`websocket.MessageBinary`)**: Frame is treated strictly as binary wire protocol (or raw binary stdin on `exec-ws` / raw PTY on unframed v1 connections).
+- **`isBinary === false` (`websocket.MessageText`)**: Frame is ALWAYS UTF-8 text (e.g., terminal keystrokes such as `Ctrl+A` = `0x01`, `Ctrl+C` = `0x03`, `Ctrl+H` = `0x08`, `Tab` = `0x09`, or `JSON:<payload>` text control). Text frames MUST NEVER enter binary packet tag (`0x01..0x0a`) decoding.
 
-### 4.2 Binary Packet Envelope (`src/shared/protocol/binaryProtocol.ts`)
+### 4.2 Binary Packet Envelope (`internal/protocol/protocol.go`)
 
 All structured binary protocol packets use the following compact big-endian framing layout:
 
@@ -171,8 +169,8 @@ Used for zero-Base64 chunked file upload (`FILE_CHUNK_REQ`, `action: "upload_chu
 - **Inbound Filtering & Host Isolation**:
   - `isValidControlPayload(obj)` validates `obj` is a non-null, non-array object whose `type` is in the strict `VALID_CONTROL_TYPES` whitelist.
   - On `/api/terminal/ws`, malformed `CONTROL_JSON` packets and unrecognized `isBinary === true` frames under `_binaryControl === true` are dropped rather than forwarded to `session.write(...)`.
-  - On `/api/terminal/exec-ws`, control parsing uses the dedicated `EXEC_WS_CONTROL_TYPES` set (`exec_start`, `resize`, `exec_stdin_eof`, `exec_kill`, `ping`) ONLY on non-binary or pre-start frames so user JSON stdin (even `{ "type": "custom" }` or `{ "type": "exec_stdin_eof" }` inside a binary stdin pipe) is never swallowed. `TerminalExecBridge.handleAgentStreamMessage` enforces `session.hostId === hostId` before relaying `STREAM_OUTPUT`, `cmd_stream_data`, or `cmd_stream_exit`.
-  - On `/api/terminal/proxy-ws`, unrecognized `isBinary === true` frames are dropped without UTF-8 `JSON:` fallback (in both `terminalProxyBridge.ts` and `CliTcpTunnelClient`), TCP streams are scoped per `(hostId, streamId)`, and `handleAgentBinaryFrame` / `handleAgentControlMessage` verify `state.hostId === hostId` / `pending.hostId === hostId`.
+  - On `/api/terminal/exec-ws`, control parsing uses the dedicated `execControlTypes` set (`exec_start`, `resize`, `exec_stdin_eof`, `exec_kill`, `ping`) ONLY on non-binary or pre-start frames so user JSON stdin (even `{ "type": "custom" }` or `{ "type": "exec_stdin_eof" }` inside a binary stdin pipe) is never swallowed. `ExecBridge` (`internal/terminal/exec_bridge.go`) enforces `session.hostID == hostID` before relaying `STREAM_OUTPUT`, `cmd_stream_data`, or `cmd_stream_exit`.
+  - On `/api/terminal/proxy-ws`, unrecognized `isBinary === true` frames are dropped without UTF-8 `JSON:` fallback (in both `internal/terminal/proxy_bridge.go` and `internal/client/proxy.go`), TCP streams are scoped per `(hostId, streamId)`, and `HandleAgentBinaryFrame` / `HandleAgentControlMessage` verify `state.hostID == hostID` / `pending.hostID == hostID`.
   - On browser clients (`WebTerminalView.tsx`, `useTerminalWebSocket.ts`, `frontend/src/utils/terminalProtocol.ts`), connections advertise `binaryControl=1`, send an initial `ping` on `open`, decode both `ArrayBuffer` and `Uint8Array` binary `CONTROL_JSON` (`0x08`) frames, and once binary `CONTROL_JSON` is confirmed from Hub (`binaryControlConfirmed`), ignore inbound text `JSON:` control prefixes so even literal `JSON:{"type":"reset"}` terminal output renders cleanly in xterm.js; prior to binary confirmation (v1 Hub fallback), `JSON:` text parsing still applies ONLY to known browser terminal control types (`agent_offline`, `pane_exit`, `pong`, `reset`, `status/exit`).
 
 ---
@@ -223,7 +221,7 @@ Used for zero-Base64 chunked file upload (`FILE_CHUNK_REQ`, `action: "upload_chu
 
 **CLI Exec WebSocket (`/api/terminal/exec-ws`)**:
 - CLI -> Hub: `exec_start`, `resize`, `exec_stdin_eof`, `exec_kill`, `ping`, plus raw stdin bytes sent strictly as binary WebSocket frames (`binary: true`).
-  - Both `runStreamExec` (`exec.ts`) and `runInteractiveExec` (`interactiveExec.ts`) wait for `exec_started` (with a 3000ms `.unref()` fallback for legacy/mock servers) before attaching `process.stdin` and streaming input live, avoiding UTF-8 pre-buffering and capability races. In `runStreamExec`, stdin is attached whenever `options.interactive` or `!process.stdin.isTTY`; if `!options.interactive && process.stdin.isTTY`, EOF (`exec_stdin_eof` or `0x04` fallback) is sent immediately after `exec_started`.
+  - Both `RunStreamExec` and `RunInteractiveExec` (`internal/client/exec.go`) wait for `exec_started` (with a 3000ms fallback for legacy/mock servers) before attaching `stdin` and streaming input live, avoiding UTF-8 pre-buffering and capability races. In `RunStreamExec`, stdin is attached whenever `options.interactive` or `!isTTY`; if `!options.interactive && isTTY`, EOF (`exec_stdin_eof` or `0x04` fallback) is sent immediately after `exec_started`.
   - On `process.stdin` `end`/`close` (when `!tty || !isTTY`), CLI sends `exec_stdin_eof` when `exec_started.capabilities.stdinEof === true`, falling back to `Buffer.from([0x04])` only when conversing with a v1 server/mock omitting `capabilities.stdinEof`.
   - On `SIGINT`/`SIGTERM`, both streaming and interactive exec forward `exec_kill` (`SIGINT` / `SIGTERM`) before closing the WebSocket and exiting (`130` / `143`), and route `[Host Offline]` / `[Agent Disconnected]` notifications to `process.stderr`.
   - `runStreamExec` separates pre-`exec_started` transport/upgrade failures (which may fall back to HTTP polling) from HTTP `401`/`403`/`429` upgrade rejections (`unexpected-response`), `1008` rejections, and post-`exec_started` disconnects (`1001` server shutdown, `1005` statusless close without `exec_exit`, `1012` agent disconnect, socket error/close), which MUST NOT re-execute the command via HTTP polling or falsely exit `0`.
@@ -243,7 +241,7 @@ Used for zero-Base64 chunked file upload (`FILE_CHUNK_REQ`, `action: "upload_chu
   - `proxy_tcp_connect`: `{ streamId, host, port }` — `streamId` MUST be non-empty ASCII <= 255 bytes; `port` MUST be integer `1..65535`.
   - `proxy_tcp_connected`: `{ streamId }` — triggers buffered pre-connect write flush (`pendingWrites`, capped at 2 MB per stream in `CliTcpTunnelClient`).
   - `proxy_tcp_close`: `{ streamId, error?, code? }`
-  - `terminalProxyBridge.ts` dynamically looks up the current `agentWs` per message/stream rather than capturing a stale initial socket reference.
+  - `internal/terminal/proxy_bridge.go` dynamically looks up the current `agentPeer` per message/stream rather than capturing a stale initial socket reference.
 - Discovery & Probe RPCs: `proxy_list_ports` / `proxy_list_ports_res`, `proxy_net_ping` / `proxy_net_ping_res`, `proxy_net_probe` / `proxy_net_probe_res`.
 
 ### 5.6 Distributed Cron
@@ -259,10 +257,10 @@ Used for zero-Base64 chunked file upload (`FILE_CHUNK_REQ`, `action: "upload_chu
 
 | Link | Probe Interval | Timeout | Action on Timeout |
 |---|---|---|---|
-| Agent -> Hub (`daemon.ts`) | 15s (`ws.ping()` + control `ping`) | 60s (`2x = 120s` while `activeFileRpcCount > 0`) | `ws.terminate()` -> exponential backoff reconnect (1s..30s) |
-| Hub -> Agent (`terminalWs.ts`) | 30s default (`agentHeartbeatIntervalMs`, native `ws.ping()` + control `ping`) | 75s default (`agentHeartbeatTimeoutMs`) | `ws.terminate()` -> triggers `handleAgentDisconnected` for exec & proxy bridges |
-| CLI Exec WS (`exec.ts`, `interactiveExec.ts`) | 15s (`ws.ping()` + `{ type: "ping" }`) | 45s inactivity | `ws.terminate()` / `ws.close()`, restore TTY raw mode & remove process listeners |
-| CLI Proxy WS (`proxy.ts`) | 15s (`ws.ping()` + `JSON:{ type: "ping" }`) | 45s inactivity | `ws.terminate()` / `ws.close()`, fail active TCP streams |
+| Agent -> Hub (`internal/agent/runner.go`) | 15s (control `ping`) | 60s (`2x = 120s` while `activeFileRpcCount > 0`) | Close/terminate -> exponential backoff reconnect (1s..30s) |
+| Hub -> Agent (`internal/server/ws.go`) | 30s default (`agentHeartbeatIntervalDefault`, control `ping`) | 75s default (`agentHeartbeatTimeoutDefault`) | Close -> triggers `HandleAgentDisconnected` for exec & proxy bridges |
+| CLI Exec WS (`internal/client/exec.go`) | 15s (control `ping`) | 45s inactivity | Close connection, restore TTY raw mode & stop signal handlers |
+| CLI Proxy WS (`internal/client/proxy.go`) | 15s (`JSON:{ type: "ping" }`) | 45s inactivity | Close connection, fail active TCP streams |
 
 **Defined WebSocket Close Codes**:
 - `1000`: Normal process/session exit.
@@ -275,9 +273,9 @@ Used for zero-Base64 chunked file upload (`FILE_CHUNK_REQ`, `action: "upload_chu
 
 ## 7. HTTP Client & Resumable File Transfer Contracts
 
-1. **`makeRequest` & `resolveHost` (`src/client/utils/terminalUI.ts`)**:
-   - Uses `resolveEndpointUrl` to preserve configured server subpath bases, sends `Accept-Encoding: gzip, deflate`, decompresses `gzip`/`deflate` (with `inflateRaw` fallback) response bodies before JSON parsing, accumulates raw `Buffer` chunks to protect multi-byte UTF-8 boundaries, validates `res.complete` / `res.on('close')` / `res.on('error')` / `req.on('close')` with a `settled` guard against premature termination, enforces `30000ms` default socket timeout, and resolves hosts cleanly in `resolveHost` (exact ID -> exact-case name -> case-insensitive name, throwing on duplicate online matches).
-2. **`gt cp` (`src/client/commands/cp.ts`) & `gt proxy` Speedtest (`src/client/commands/proxy.ts`)**:
+1. **`Request` & `ResolveHost` (`internal/client/helpers.go`)**:
+   - Uses `ResolveURL` to preserve configured server subpath bases, supports `gzip`/`deflate` response decompression before JSON parsing, protects multi-byte UTF-8 boundaries, validates complete response bodies against premature termination, enforces `30000ms` default request timeout, and resolves hosts cleanly in `ResolveHost` (exact ID -> exact-case name -> case-insensitive name, returning an error on duplicate online matches).
+2. **`gt cp` (`internal/client/cp.go`) & `gt proxy`/`speedtest` (`internal/client/proxy.go`)**:
    - **Upload**: Uses `resolveEndpointUrl`, multipart `Content-Disposition` sanitizes `"` / `\r` / `\n` in filenames (`_`), streams chunks with backpressure and `settled` guards across `readStream` callbacks, enforces a 60s socket inactivity timeout, and guards premature connection/response teardown.
    - **Download**: Uses `resolveEndpointUrl`, resumes via HTTP `Range: bytes=<offset>-` with `.part` staging, validates `Content-Range` / `Content-Length`, handles `res.on('close')` (`!res.complete`) across both `200`/`206` and `>=400` branches, resets on `416`, retries transient `5xx`/`429`/socket errors up to 10 times (500ms..3000ms backoff), rejects immediately on local disk `writeStream` errors, and enforces a 60s socket inactivity timeout.
    - **Speedtest & Tunnel Client**: `CliTcpTunnelClient.connect()` handles `unexpected-response` and pre-open `close` without hanging; `runSpeedtestBenchmark` uses `resolveEndpointUrl`, sends `Accept-Encoding: gzip, deflate` with decompression, validates `res.complete` + `res.on('close')` + `req.on('close')` across ping, probe, download, and upload phases, and enforces 30s (ping/probe) / 120s (download/upload) request timeouts.
