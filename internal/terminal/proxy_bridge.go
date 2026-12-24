@@ -159,6 +159,7 @@ type activeHTTPRequestState struct {
 
 	mu               sync.Mutex
 	cond             *sync.Cond
+	headersReceived  bool
 	statusCode       int
 	statusMsg        string
 	respHeaders      http.Header
@@ -688,13 +689,16 @@ func (s *activeHTTPRequestState) finish(err error) {
 	}
 	s.ended = true
 	s.endErr = err
+	headersReceived := s.headersReceived
 	s.cond.Broadcast()
 	s.mu.Unlock()
 
 	if err != nil {
-		select {
-		case s.headersErr <- err:
-		default:
+		if !headersReceived {
+			select {
+			case s.headersErr <- err:
+			default:
+			}
 		}
 	} else {
 		select {
@@ -1064,19 +1068,24 @@ func (pb *ProxyBridge) HandleHTTPProxyRequest(w http.ResponseWriter, r *http.Req
 		})
 		return
 	case err := <-state.headersErr:
-		status := http.StatusBadGateway
-		code := ""
-		var pe *proxyUpstreamError
-		if errors.As(err, &pe) {
-			status = pe.status
-			code = pe.code
+		state.mu.Lock()
+		received := state.headersReceived
+		state.mu.Unlock()
+		if !received {
+			status := http.StatusBadGateway
+			code := ""
+			var pe *proxyUpstreamError
+			if errors.As(err, &pe) {
+				status = pe.status
+				code = pe.code
+			}
+			resp := map[string]any{"error": err.Error()}
+			if code != "" {
+				resp["code"] = code
+			}
+			writeProxyJSON(w, status, resp)
+			return
 		}
-		resp := map[string]any{"error": err.Error()}
-		if code != "" {
-			resp["code"] = code
-		}
-		writeProxyJSON(w, status, resp)
-		return
 	case <-state.headersCh:
 	}
 
@@ -1235,6 +1244,7 @@ func (pb *ProxyBridge) HandleAgentControlMessage(hostID string, msg map[string]a
 			if sm, ok := msg["statusMessage"].(string); ok {
 				state.statusMsg = sm
 			}
+			state.headersReceived = true
 			select {
 			case <-state.headersCh:
 			default:
