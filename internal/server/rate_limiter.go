@@ -22,29 +22,51 @@ type failureRecord struct {
 	seq     uint64
 }
 
-func ParseTrustProxy(raw string) bool {
+func ParseTrustProxyConfig(raw string) (bool, int) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "false" || trimmed == "0" {
-		return false
+	if trimmed == "" {
+		return false, 0
 	}
-	if strings.EqualFold(trimmed, "true") {
-		return true
+	lower := strings.ToLower(trimmed)
+	switch lower {
+	case "false", "0", "no", "off", "none":
+		return false, 0
+	case "true":
+		return true, 0
 	}
-	if n, err := strconv.Atoi(trimmed); err == nil {
-		return n > 0
+	if n, err := strconv.Atoi(trimmed); err == nil && n > 0 {
+		return true, n
 	}
-	return true
+	return false, 0
 }
 
-func ExtractClientIP(r *http.Request, trustProxy bool) string {
+func ParseTrustProxy(raw string) bool {
+	enabled, _ := ParseTrustProxyConfig(raw)
+	return enabled
+}
+
+func ExtractClientIPWithHops(r *http.Request, enabled bool, hops int) string {
 	if r == nil {
 		return "unknown"
 	}
-	if trustProxy {
+	if enabled {
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			parts := strings.Split(xff, ",")
-			if first := strings.TrimSpace(parts[0]); first != "" {
-				return first
+			rawParts := strings.Split(xff, ",")
+			parts := make([]string, 0, len(rawParts))
+			for _, p := range rawParts {
+				if trimmed := strings.TrimSpace(p); trimmed != "" {
+					parts = append(parts, trimmed)
+				}
+			}
+			if len(parts) > 0 {
+				if hops > 0 {
+					idx := len(parts) - hops
+					if idx < 0 {
+						idx = 0
+					}
+					return parts[idx]
+				}
+				return parts[0]
 			}
 		}
 	}
@@ -56,6 +78,10 @@ func ExtractClientIP(r *http.Request, trustProxy bool) string {
 		return host
 	}
 	return remote
+}
+
+func ExtractClientIP(r *http.Request, trustProxy bool) string {
+	return ExtractClientIPWithHops(r, trustProxy, 0)
 }
 
 type AuthRateLimiter struct {

@@ -413,3 +413,25 @@ func TestSecondaryPanePtyManager(t *testing.T) {
 		t.Fatalf("expected pane_exit control message on ClosePane, got %s", rawCtrl)
 	}
 }
+
+func TestTaskManagerRejectsTraversalTaskID(t *testing.T) {
+	dir := t.TempDir()
+	tm := NewTaskManager(dir, true)
+	defer tm.Shutdown()
+
+	badIDs := []string{"../../arbitrary", "../x", "a/b", `a\b`, "..", "."}
+	for _, id := range badIDs {
+		if res, err := tm.StartTask(TaskStartOpts{TaskID: id, Command: "echo hi"}); err == nil || res["success"] != false {
+			t.Fatalf("StartTask(%q) expected error, got res=%v err=%v", id, res, err)
+		}
+		if res, _ := tm.GetTask(id, 0); res["success"] != false {
+			t.Fatalf("GetTask(%q) expected success=false, got %v", id, res)
+		}
+		if res, _ := tm.KillTask(id, "SIGTERM"); res["success"] != false {
+			t.Fatalf("KillTask(%q) expected success=false, got %v", id, res)
+		}
+		if lp := tm.logFilePath(id); lp != "" {
+			t.Fatalf("logFilePath(%q) = %q, want empty", id, lp)
+		}
+	}
+}

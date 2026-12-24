@@ -815,12 +815,19 @@ func (r *agentRunner) handleWSFrame(
 		}
 
 	case "file_rpc":
+		sanitizedCtrl := make(map[string]any, len(control))
+		for k, v := range control {
+			sanitizedCtrl[k] = v
+		}
+		delete(sanitizedCtrl, "permissionMode")
+		delete(sanitizedCtrl, "workspace")
 		r.activeFileRPC.Add(1)
 		go func() {
 			defer r.activeFileRPC.Add(-1)
-			HandleFileRPC(control, nil, FileRPCOptions{
+			HandleFileRPC(sanitizedCtrl, nil, FileRPCOptions{
 				DefaultPermissionMode: r.permMode,
 				DefaultWorkspace:      r.opts.Workspace,
+				TrustCallerPolicy:     false,
 				BinaryFile:            conn.BinaryFile,
 				SendControl:           func(msg map[string]any, id string) { r.sendControl(msg, id) },
 				SendBinary:            func(b []byte) { r.sendBinary(b) },

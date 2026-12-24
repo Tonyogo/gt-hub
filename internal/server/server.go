@@ -103,9 +103,10 @@ func New(cfg config.HubConfig, opts ...Option) *Server {
 	fileSvc := terminal.NewFileService(hm)
 	cronSvc := terminal.NewCronService(o.cronDir, cfg.TimeZone, hm)
 	proxyBridge := terminal.NewProxyBridge(hm)
+	proxyBridge.SetHubSecretKey(cfg.AdminSecretKey)
 	mcpAdapter := terminal.NewDirectMCPAdapter(hm, execSvc, fileSvc, cronSvc)
 
-	trustProxy := ParseTrustProxy(os.Getenv("TRUST_PROXY"))
+	trustProxy, trustProxyHops := ParseTrustProxyConfig(os.Getenv("TRUST_PROXY"))
 	rateLimiter := NewAuthRateLimiter(AuthRateLimiterOptions{
 		Window:      time.Minute,
 		MaxFailures: 15,
@@ -113,10 +114,11 @@ func New(cfg config.HubConfig, opts ...Option) *Server {
 	})
 	tickets := NewTicketManager(30*time.Second, time.Minute)
 	authMod := NewAuthModule(AuthConfig{
-		SecretKey:   cfg.AdminSecretKey,
-		TrustProxy:  trustProxy,
-		RateLimiter: rateLimiter,
-		Tickets:     tickets,
+		SecretKey:      cfg.AdminSecretKey,
+		TrustProxy:     trustProxy,
+		TrustProxyHops: trustProxyHops,
+		RateLimiter:    rateLimiter,
+		Tickets:        tickets,
 	})
 
 	forwardProxy := terminal.NewHTTPForwardProxy(cfg.ForwardProxyEnabled, cfg.ForwardProxyLanNoAuth, cfg.AdminSecretKey, hm, proxyBridge)
@@ -211,19 +213,21 @@ func (s *Server) HostManager() *terminal.HostManager {
 	return s.hm
 }
 
-func ValidateSecurityConfig(secretKey string) {
+func ValidateSecurityConfig(secretKey string) error {
 	isProd := os.Getenv("NODE_ENV") == "production" || os.Getenv("GT_ENV") == "production"
 	allowInsecure := os.Getenv("GT_ALLOW_INSECURE_NO_AUTH") == "true"
 	trimmed := strings.TrimSpace(secretKey)
 	if isProd && (trimmed == "" || trimmed == config.DefaultAdminSecretKey) {
 		if allowInsecure {
 			log.Printf("[Security] WARNING: Default or empty GT_KEY in production! Insecure access explicitly enabled via GT_ALLOW_INSECURE_NO_AUTH=true.")
-		} else {
-			log.Printf("[Security] WARNING: Default GT_KEY (%q) used in production mode. Set GT_KEY to a strong secret.", config.DefaultAdminSecretKey)
+			return nil
 		}
-	} else if trimmed == "" || trimmed == config.DefaultAdminSecretKey {
+		return fmt.Errorf("default or empty GT_KEY (%q) is not allowed in production mode; set GT_KEY to a strong secret or set GT_ALLOW_INSECURE_NO_AUTH=true to explicitly allow insecure access", config.DefaultAdminSecretKey)
+	}
+	if trimmed == "" || trimmed == config.DefaultAdminSecretKey {
 		log.Printf("[Security] Notice: Using default GT_KEY (%q). Set GT_KEY for production deployments.", config.DefaultAdminSecretKey)
 	}
+	return nil
 }
 
 func localLanIP() string {
@@ -255,7 +259,9 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		ctx = context.Background()
 	}
 
-	ValidateSecurityConfig(s.cfg.AdminSecretKey)
+	if err := ValidateSecurityConfig(s.cfg.AdminSecretKey); err != nil {
+		return err
+	}
 
 	addr := fmt.Sprintf("%s:%d", s.cfg.Host, s.listenPort())
 	srv := &http.Server{

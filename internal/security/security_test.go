@@ -160,3 +160,48 @@ func TestCheckPathPermission(t *testing.T) {
 		}
 	}
 }
+
+func TestPathGuardSymlinkHomeCaseAndLoop(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix symlink test")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasDir := t.TempDir()
+	homeAlias := filepath.Join(aliasDir, "home_alias")
+	if err := os.Symlink(home, homeAlias); err != nil {
+		t.Fatal(err)
+	}
+	if res := CheckPathPermission(filepath.Join(homeAlias, ".ssh", "id_rsa"), PermissionDefault, ""); res.Allowed {
+		t.Fatal("symlinked HOME alias to .ssh/id_rsa must be denied")
+	}
+
+	if runtime.GOOS == "darwin" {
+		if res := CheckPathPermission(filepath.Join(home, ".SSH", "new_key"), PermissionDefault, ""); res.Allowed {
+			t.Fatal("case-folded ~/.SSH/new_key must be denied on darwin")
+		}
+		if res := CheckPathPermission(filepath.Join(home, ".GT", "config.json"), PermissionDefault, ""); res.Allowed {
+			t.Fatal("case-folded ~/.GT/config.json must be denied on darwin")
+		}
+	}
+
+	// 25-hop symlink chain must fail closed
+	chainDir := t.TempDir()
+	target := filepath.Join(chainDir, "leaf.txt")
+	if err := os.WriteFile(target, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prev := target
+	for i := 0; i < 25; i++ {
+		next := filepath.Join(chainDir, "link_"+strings.Repeat("a", i+1))
+		if err := os.Symlink(prev, next); err != nil {
+			t.Fatal(err)
+		}
+		prev = next
+	}
+	if res := CheckPathPermission(prev, PermissionDefault, chainDir); res.Allowed {
+		t.Fatal("25-hop symlink chain must fail closed")
+	}
+}

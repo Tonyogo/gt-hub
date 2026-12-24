@@ -438,3 +438,37 @@ func TestFullGoLoopHubAgentCLIAndShutdown(t *testing.T) {
 
 // Keep unused terminal import check clean.
 var _ = terminal.OfflineHostTTL
+
+func TestValidateSecurityConfig(t *testing.T) {
+	t.Setenv("NODE_ENV", "production")
+	t.Setenv("GT_ENV", "")
+	t.Setenv("GT_ALLOW_INSECURE_NO_AUTH", "")
+	if err := ValidateSecurityConfig(""); err == nil {
+		t.Fatal("expected error for empty key in NODE_ENV=production")
+	}
+	if err := ValidateSecurityConfig("gt-hub"); err == nil {
+		t.Fatal("expected error for default key in NODE_ENV=production")
+	}
+	if err := ValidateSecurityConfig("strong-secret"); err != nil {
+		t.Fatalf("expected nil for strong secret, got %v", err)
+	}
+
+	t.Setenv("NODE_ENV", "")
+	t.Setenv("GT_ENV", "production")
+	if err := ValidateSecurityConfig("gt-hub"); err == nil {
+		t.Fatal("expected error for default key in GT_ENV=production")
+	}
+	t.Setenv("GT_ALLOW_INSECURE_NO_AUTH", "true")
+	if err := ValidateSecurityConfig("gt-hub"); err != nil {
+		t.Fatalf("expected nil with GT_ALLOW_INSECURE_NO_AUTH=true, got %v", err)
+	}
+
+	t.Setenv("GT_ENV", "")
+	t.Setenv("GT_ALLOW_INSECURE_NO_AUTH", "")
+	if err := ValidateSecurityConfig(""); err != nil {
+		t.Fatalf("expected nil for empty key outside production, got %v", err)
+	}
+	if err := ValidateSecurityConfig("gt-hub"); err != nil {
+		t.Fatalf("expected nil for default key outside production, got %v", err)
+	}
+}

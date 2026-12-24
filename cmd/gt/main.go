@@ -1006,6 +1006,10 @@ func newHubCmd() *cobra.Command {
 				cfg.TimeZone = timeZone
 			}
 
+			if err := server.ValidateSecurityConfig(cfg.AdminSecretKey); err != nil {
+				fmt.Fprintf(os.Stderr, "[Security] FATAL: %v\n", err)
+				return err
+			}
 			srv := server.New(cfg)
 			ctx, stop := signalContext(cmd.Context())
 			defer stop()

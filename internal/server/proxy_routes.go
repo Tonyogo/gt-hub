@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -12,6 +13,38 @@ import (
 
 	"github.com/Tonyogo/gt-hub/internal/terminal"
 )
+
+func validateProxyTargetHost(raw string) (string, error) {
+	host := strings.TrimSpace(raw)
+	if host == "" {
+		return "127.0.0.1", nil
+	}
+	if strings.ContainsAny(host, "/?#@\\ \t\r\n") {
+		return "", fmt.Errorf("Invalid target host")
+	}
+	for i := 0; i < len(host); i++ {
+		if host[i] < 0x20 || host[i] == 0x7f {
+			return "", fmt.Errorf("Invalid target host")
+		}
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		inner := host[1 : len(host)-1]
+		if ip := net.ParseIP(inner); ip != nil && ip.To4() == nil {
+			return host, nil
+		}
+		return "", fmt.Errorf("Invalid bracketed IPv6 target host")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.To4() == nil {
+			return "[" + host + "]", nil
+		}
+		return host, nil
+	}
+	if strings.ContainsAny(host, "[]") {
+		return "", fmt.Errorf("Invalid target host")
+	}
+	return host, nil
+}
 
 func RegisterProxyRoutes(mux *http.ServeMux, s *Server) {
 	wrap := func(h http.HandlerFunc) http.Handler {
@@ -183,6 +216,7 @@ func RegisterProxyRoutes(mux *http.ServeMux, s *Server) {
 			if qProto := strings.TrimSpace(q.Get("_gt_proto")); qProto != "" {
 				targetProto = qProto
 			}
+			q.Del("admin_key")
 			q.Del("key")
 			q.Del("x-admin-key")
 			q.Del("ticket")
@@ -198,6 +232,12 @@ func RegisterProxyRoutes(mux *http.ServeMux, s *Server) {
 			return
 		}
 
+		formattedHost, err := validateProxyTargetHost(targetHost)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+			return
+		}
+
 		timeoutMs := 0
 		if rawTO := r.Header.Get("x-gt-timeout"); rawTO != "" {
 			if n, err := strconv.Atoi(rawTO); err == nil && n > 0 {
@@ -207,7 +247,7 @@ func RegisterProxyRoutes(mux *http.ServeMux, s *Server) {
 		insHeader := r.Header.Get("x-gt-insecure")
 		insecure := insHeader == "1" || insHeader == "true"
 
-		targetURL := fmt.Sprintf("%s://%s:%d%s%s", targetProto, targetHost, port, subpath, queryString)
+		targetURL := fmt.Sprintf("%s://%s:%d%s%s", targetProto, formattedHost, port, subpath, queryString)
 		s.proxyBridge.HandleHTTPProxyRequest(w, r, terminal.HTTPProxyOpts{
 			HostID:    hostID,
 			TargetURL: targetURL,

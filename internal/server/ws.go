@@ -245,7 +245,7 @@ func (h *wsHub) serveAgentWS(ctx context.Context, peer *wsPeer, r *http.Request)
 	}
 	name := strings.TrimSpace(q.Get("name"))
 	hostname := strings.TrimSpace(q.Get("hostname"))
-	ip := ExtractClientIP(r, h.s.auth.trustProxy)
+	ip := ExtractClientIPWithHops(r, h.s.auth.trustProxy, h.s.auth.trustProxyHops)
 	if ip == "unknown" || ip == "" {
 		ip = strings.TrimSpace(q.Get("ip"))
 	}

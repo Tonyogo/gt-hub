@@ -8,11 +8,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Tonyogo/gt-hub/internal/security"
 )
 
 const (
@@ -202,11 +205,25 @@ func (tm *TaskManager) tasksJSONPath() string {
 	return filepath.Join(tm.storageDir, "tasks.json")
 }
 
+var taskIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+func validateTaskID(id string) error {
+	if id == "" || id == "." || id == ".." || strings.Contains(id, "..") || !taskIDPattern.MatchString(id) {
+		return fmt.Errorf("Invalid taskId: %q", id)
+	}
+	return nil
+}
+
 func (tm *TaskManager) logFilePath(taskID string) string {
-	if tm.storageDir == "" {
+	if tm.storageDir == "" || validateTaskID(taskID) != nil {
 		return ""
 	}
-	return filepath.Join(tm.storageDir, "logs", taskID+".log")
+	logsDir := filepath.Join(tm.storageDir, "logs")
+	candidate := filepath.Join(logsDir, taskID+".log")
+	if !security.IsSubpath(logsDir, candidate) {
+		return ""
+	}
+	return candidate
 }
 
 func (tm *TaskManager) loadFromDisk() {
@@ -522,6 +539,9 @@ func ifStr(cond bool, s string) string {
 }
 
 func (tm *TaskManager) StartTask(opts TaskStartOpts) (map[string]any, error) {
+	if err := validateTaskID(opts.TaskID); err != nil {
+		return map[string]any{"success": false, "error": err.Error()}, err
+	}
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 
@@ -912,6 +932,9 @@ func (tm *TaskManager) handleTimeout(taskID string, timeoutMs int) {
 }
 
 func (tm *TaskManager) GetTask(taskID string, offset int) (map[string]any, error) {
+	if err := validateTaskID(taskID); err != nil {
+		return map[string]any{"success": false, "error": err.Error()}, nil
+	}
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 
@@ -992,6 +1015,9 @@ func (tm *TaskManager) GetTask(taskID string, offset int) (map[string]any, error
 }
 
 func (tm *TaskManager) KillTask(taskID, signal string) (map[string]any, error) {
+	if err := validateTaskID(taskID); err != nil {
+		return map[string]any{"success": false, "error": err.Error()}, nil
+	}
 	tm.mu.Lock()
 	rec, ok := tm.tasks[taskID]
 	if !ok {

@@ -300,10 +300,10 @@ type ExecCallbackService struct {
 }
 
 func NewExecCallbackService(hm *HostManager) *ExecCallbackService {
-	blockPrivate := os.Getenv("GT_WEBHOOK_BLOCK_PRIVATE_IP") == "true"
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			blockPrivate := os.Getenv("GT_WEBHOOK_BLOCK_PRIVATE_IP") == "true"
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
 				return nil, err
@@ -311,6 +311,9 @@ func NewExecCallbackService(hm *HostManager) *ExecCallbackService {
 			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 			if err != nil {
 				return nil, err
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("Webhook host resolved to no IP addresses: %s", host)
 			}
 			for _, ip := range ips {
 				if reason := IsBlockedCallbackHost(ip.IP.String(), blockPrivate); reason != "" {
@@ -323,9 +326,21 @@ func NewExecCallbackService(hm *HostManager) *ExecCallbackService {
 	return &ExecCallbackService{
 		hm:            hm,
 		retryDelaysMs: []int{1000, 5000, 15000, 30000, 60000},
-		httpClient:    &http.Client{Transport: tr},
-		pending:       make(map[string]*pendingCallbackEntry),
+		httpClient: &http.Client{
+			Transport: tr,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		pending: make(map[string]*pendingCallbackEntry),
 	}
+}
+
+func (s *ExecCallbackService) logger() *LogService {
+	s.mu.Lock()
+	ls := s.logs
+	s.mu.Unlock()
+	return ls
 }
 
 func (s *ExecCallbackService) SetLogService(ls *LogService) {
@@ -556,22 +571,22 @@ func (s *ExecCallbackService) deliverWithRetry(entry *pendingCallbackEntry, payl
 		cancel()
 
 		if reqErr == nil && statusCode >= 200 && statusCode < 300 {
-			if s.logs != nil {
-				s.logs.AddLog("info", fmt.Sprintf("[ExecCallback] Webhook delivered for task %s to %s (status: %d, attempt: %d)", entry.taskID, entry.callback.URL, statusCode, attempt))
+			if ls := s.logger(); ls != nil {
+				ls.AddLog("info", fmt.Sprintf("[ExecCallback] Webhook delivered for task %s to %s (status: %d, attempt: %d)", entry.taskID, entry.callback.URL, statusCode, attempt))
 			}
 			return
 		}
 
 		if statusCode >= 400 && statusCode < 500 && statusCode != 408 && statusCode != 429 {
-			if s.logs != nil {
-				s.logs.AddLog("error", fmt.Sprintf("[ExecCallback] Webhook delivery client error %d for task %s to %s (no retry)", statusCode, entry.taskID, entry.callback.URL))
+			if ls := s.logger(); ls != nil {
+				ls.AddLog("error", fmt.Sprintf("[ExecCallback] Webhook delivery client error %d for task %s to %s (no retry)", statusCode, entry.taskID, entry.callback.URL))
 			}
 			return
 		}
 
 		if attempt >= maxAttempts {
-			if s.logs != nil {
-				s.logs.AddLog("error", fmt.Sprintf("[ExecCallback] Webhook delivery failed after %d attempts for task %s to %s", attempt, entry.taskID, entry.callback.URL))
+			if ls := s.logger(); ls != nil {
+				ls.AddLog("error", fmt.Sprintf("[ExecCallback] Webhook delivery failed after %d attempts for task %s to %s", attempt, entry.taskID, entry.callback.URL))
 			}
 			return
 		}

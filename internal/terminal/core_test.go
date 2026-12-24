@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -481,5 +484,58 @@ func TestDirectMCPAdapter(t *testing.T) {
 	}
 	if len(nodes) != 1 || nodes[0].ID != "mcp-node-1" {
 		t.Fatalf("unexpected nodes: %+v", nodes)
+	}
+}
+
+func TestExecCallbackNoRedirectAndLogsRace(t *testing.T) {
+	var secondHits atomic.Int64
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secondHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer second.Close()
+
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, second.URL, http.StatusTemporaryRedirect)
+	}))
+	defer first.Close()
+
+	svc := NewExecCallbackService(nil)
+	svc.retryDelaysMs = []int{1, 1}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 50; i++ {
+			svc.SetLogService(NewLogService())
+		}
+	}()
+
+	svc.deliverWithRetry(&pendingCallbackEntry{
+		taskID:  "cb-1",
+		command: "echo hi",
+		callback: CallbackConfig{
+			URL:        first.URL,
+			Method:     http.MethodPost,
+			TimeoutMs:  2000,
+			MaxRetries: 0,
+		},
+	}, ExecCallbackPayload{
+		Event:     "task.finished",
+		Timestamp: time.Now().UnixMilli(),
+	})
+	<-done
+
+	if secondHits.Load() != 0 {
+		t.Fatalf("expected 0 redirect hits, got %d", secondHits.Load())
+	}
+
+	// Dynamic GT_WEBHOOK_BLOCK_PRIVATE_IP check after construction
+	t.Setenv("GT_WEBHOOK_BLOCK_PRIVATE_IP", "true")
+	req, err := http.NewRequest(http.MethodPost, second.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.httpClient.Do(req); err == nil {
+		t.Fatal("expected loopback dial to be blocked when GT_WEBHOOK_BLOCK_PRIVATE_IP=true")
 	}
 }

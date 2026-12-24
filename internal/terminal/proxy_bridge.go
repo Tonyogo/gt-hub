@@ -21,6 +21,7 @@ import (
 
 	"github.com/Tonyogo/gt-hub/internal/agent"
 	"github.com/Tonyogo/gt-hub/internal/protocol"
+	"github.com/Tonyogo/gt-hub/internal/security"
 )
 
 const (
@@ -119,6 +120,7 @@ type HTTPProxyOpts struct {
 	TimeoutMs             int
 	Insecure              bool
 	PreserveCustomHeaders bool
+	HubSecretKey          string
 }
 
 type TCPStreamConsumer struct {
@@ -207,6 +209,7 @@ type ProxyBridge struct {
 	hm *HostManager
 
 	mu                   sync.Mutex
+	hubSecretKey         string
 	activeHTTPRequests   map[string]*activeHTTPRequestState
 	hostToHTTPRequests   map[string]map[string]bool
 	activeTCPStreams     map[string]*activeTCPStreamState
@@ -256,6 +259,12 @@ func NewProxyBridge(hm *HostManager) *ProxyBridge {
 			ch     chan probeRPCResult
 		}),
 	}
+}
+
+func (pb *ProxyBridge) SetHubSecretKey(key string) {
+	pb.mu.Lock()
+	pb.hubSecretKey = key
+	pb.mu.Unlock()
 }
 
 func newRandomProxyID(prefix string) string {
@@ -834,14 +843,30 @@ func (pb *ProxyBridge) HandleHTTPProxyRequest(w http.ResponseWriter, r *http.Req
 
 	reqID := newRandomProxyID("hpx")
 
+	pb.mu.Lock()
+	hubSecret := opts.HubSecretKey
+	if hubSecret == "" {
+		hubSecret = pb.hubSecretKey
+	}
+	pb.mu.Unlock()
+
 	outboundHeaders := make(map[string]string)
 	for key, vals := range r.Header {
 		lower := strings.ToLower(key)
 		if hopByHopHeaders[lower] {
 			continue
 		}
-		if !opts.PreserveCustomHeaders && (lower == "x-admin-key" || strings.HasPrefix(lower, "x-gt-")) {
+		if lower == "x-admin-key" || strings.HasPrefix(lower, "x-gt-") {
 			continue
+		}
+		if lower == "authorization" && hubSecret != "" && len(vals) > 0 {
+			authVal := strings.TrimSpace(vals[0])
+			if len(authVal) >= 7 && strings.EqualFold(authVal[:7], "bearer ") {
+				tok := strings.TrimSpace(authVal[7:])
+				if security.SafeCompareSecret(tok, hubSecret) {
+					continue
+				}
+			}
 		}
 		if lower == "cookie" {
 			sanitized := StripProxySessionCookie(strings.Join(vals, "; "))

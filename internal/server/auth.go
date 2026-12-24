@@ -13,17 +13,19 @@ import (
 )
 
 type AuthConfig struct {
-	SecretKey   string
-	TrustProxy  bool
-	RateLimiter *AuthRateLimiter
-	Tickets     *TicketManager
+	SecretKey      string
+	TrustProxy     bool
+	TrustProxyHops int
+	RateLimiter    *AuthRateLimiter
+	Tickets        *TicketManager
 }
 
 type AuthModule struct {
-	secretKey   string
-	trustProxy  bool
-	rateLimiter *AuthRateLimiter
-	tickets     *TicketManager
+	secretKey      string
+	trustProxy     bool
+	trustProxyHops int
+	rateLimiter    *AuthRateLimiter
+	tickets        *TicketManager
 }
 
 func NewAuthModule(cfg AuthConfig) *AuthModule {
@@ -36,10 +38,11 @@ func NewAuthModule(cfg AuthConfig) *AuthModule {
 		tm = NewTicketManager(30*time.Second, time.Minute)
 	}
 	return &AuthModule{
-		secretKey:   cfg.SecretKey,
-		trustProxy:  cfg.TrustProxy,
-		rateLimiter: rl,
-		tickets:     tm,
+		secretKey:      cfg.SecretKey,
+		trustProxy:     cfg.TrustProxy,
+		trustProxyHops: cfg.TrustProxyHops,
+		rateLimiter:    rl,
+		tickets:        tm,
 	}
 }
 
@@ -101,7 +104,7 @@ func (a *AuthModule) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	providedKey := security.ExtractAdminKeyFromRequest(r)
 	if providedKey != "" {
-		clientIP := ExtractClientIP(r, a.trustProxy)
+		clientIP := ExtractClientIPWithHops(r, a.trustProxy, a.trustProxyHops)
 		if limited, retryAfter := a.rateLimiter.IsRateLimited(clientIP); limited {
 			w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfter))
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{
@@ -136,7 +139,7 @@ func (a *AuthModule) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientIP := ExtractClientIP(r, a.trustProxy)
+	clientIP := ExtractClientIPWithHops(r, a.trustProxy, a.trustProxyHops)
 	if limited, retryAfter := a.rateLimiter.IsRateLimited(clientIP); limited {
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfter))
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{
@@ -198,7 +201,7 @@ func (a *AuthModule) AdminAuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		clientIP := ExtractClientIP(r, a.trustProxy)
+		clientIP := ExtractClientIPWithHops(r, a.trustProxy, a.trustProxyHops)
 		if limited, retryAfter := a.rateLimiter.IsRateLimited(clientIP); limited {
 			w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfter))
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{
@@ -255,7 +258,7 @@ func (a *AuthModule) ProxyAuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		clientIP := ExtractClientIP(r, a.trustProxy)
+		clientIP := ExtractClientIPWithHops(r, a.trustProxy, a.trustProxyHops)
 		if limited, retryAfter := a.rateLimiter.IsRateLimited(clientIP); limited {
 			w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfter))
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{
@@ -316,7 +319,7 @@ func (a *AuthModule) AuthenticateWS(r *http.Request) (ok bool, status int, retry
 	if a.secretKey == "" {
 		return true, http.StatusOK, 0, ""
 	}
-	clientIP := ExtractClientIP(r, a.trustProxy)
+	clientIP := ExtractClientIPWithHops(r, a.trustProxy, a.trustProxyHops)
 	if limited, ra := a.rateLimiter.IsRateLimited(clientIP); limited {
 		return false, http.StatusTooManyRequests, ra, "Rate limited"
 	}

@@ -608,5 +608,6 @@ func (fp *HTTPForwardProxy) handleForwardHTTP(w http.ResponseWriter, r *http.Req
 		HostID:                auth.canonicalHostID,
 		TargetURL:             parsedURL.String(),
 		PreserveCustomHeaders: true,
+		HubSecretKey:          fp.secretKey,
 	})
 }

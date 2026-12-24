@@ -484,3 +484,78 @@ func TestHTTPForwardProxyConnectAndHTTP(t *testing.T) {
 		t.Fatalf("expected ActiveConnectCount == 0 after CloseAll, got %d", fp.ActiveConnectCount())
 	}
 }
+
+func TestHTTPProxyTargetedCredentialStripping(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	pb := NewProxyBridge(hm)
+	const hubSecret = "super-hub-secret"
+	pb.SetHubSecretKey(hubSecret)
+
+	var mu sync.Mutex
+	var seenHeaders []map[string]string
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	agentPeer.onControl = func(ctrl map[string]any) {
+		if ctrl["type"] == "proxy_http_start" {
+			hdrs := map[string]string{}
+			if m, ok := ctrl["headers"].(map[string]string); ok {
+				for k, v := range m {
+					hdrs[k] = v
+				}
+			}
+			mu.Lock()
+			seenHeaders = append(seenHeaders, hdrs)
+			mu.Unlock()
+			reqID, _ := ctrl["reqId"].(string)
+			go func() {
+				pb.HandleAgentControlMessage("strip-host", map[string]any{
+					"type":       "proxy_http_headers",
+					"reqId":      reqID,
+					"statusCode": float64(200),
+					"headers":    map[string]any{},
+				})
+				pb.HandleAgentControlMessage("strip-host", map[string]any{
+					"type":  "proxy_http_end",
+					"reqId": reqID,
+				})
+			}()
+		}
+	}
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "strip-host", AgentPeer: agentPeer})
+
+	cases := []struct {
+		name      string
+		auth      string
+		wantAuth  string
+	}{
+		{"matching Bearer stripped", "Bearer " + hubSecret, ""},
+		{"lowercase bearer extra space stripped", "bearer   " + hubSecret, ""},
+		{"non-matching Bearer preserved", "Bearer other-token", "Bearer other-token"},
+		{"Basic preserved", "Basic dXNlcjpwYXNz", "Basic dXNlcjpwYXNz"},
+	}
+
+	for i, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/test", nil)
+		req.Header.Set("Authorization", tc.auth)
+		req.Header.Set("x-admin-key", hubSecret)
+		req.Header.Set("x-gt-custom", "secret-meta")
+		rec := httptest.NewRecorder()
+		pb.HandleHTTPProxyRequest(rec, req, HTTPProxyOpts{
+			HostID:                "strip-host",
+			TargetURL:             "http://127.0.0.1:8080/test",
+			PreserveCustomHeaders: true,
+		})
+		mu.Lock()
+		got := seenHeaders[i]
+		mu.Unlock()
+		if got["authorization"] != tc.wantAuth {
+			t.Fatalf("%s: authorization = %q, want %q", tc.name, got["authorization"], tc.wantAuth)
+		}
+		if _, exists := got["x-admin-key"]; exists {
+			t.Fatalf("%s: x-admin-key was not stripped", tc.name)
+		}
+		if _, exists := got["x-gt-custom"]; exists {
+			t.Fatalf("%s: x-gt-custom was not stripped", tc.name)
+		}
+	}
+}
