@@ -775,15 +775,13 @@ func (s *ReleaseService) EnsureReleaseAsset(ctx context.Context, versionParam, a
 }
 
 type DownloadHandlerOptions struct {
-	ReleaseService      *ReleaseService
-	ResolveScriptPath   func(filename string) string
-	ResolveGtBundlePath func() string
+	ReleaseService    *ReleaseService
+	ResolveScriptPath func(filename string) string
 }
 
 type DownloadHandler struct {
-	release             *ReleaseService
-	resolveScriptPath   func(filename string) string
-	resolveGtBundlePath func() string
+	release           *ReleaseService
+	resolveScriptPath func(filename string) string
 }
 
 func NewDownloadHandler(opts DownloadHandlerOptions) *DownloadHandler {
@@ -795,14 +793,9 @@ func NewDownloadHandler(opts DownloadHandlerOptions) *DownloadHandler {
 	if scriptRes == nil {
 		scriptRes = defaultResolveScriptPath
 	}
-	gtRes := opts.ResolveGtBundlePath
-	if gtRes == nil {
-		gtRes = defaultResolveGtBundlePath
-	}
 	return &DownloadHandler{
-		release:             rel,
-		resolveScriptPath:   scriptRes,
-		resolveGtBundlePath: gtRes,
+		release:           rel,
+		resolveScriptPath: scriptRes,
 	}
 }
 
@@ -818,23 +811,6 @@ func defaultResolveScriptPath(filename string) string {
 		filepath.Join(exeDir, "scripts", filename),
 		filepath.Join(exeDir, "..", "dist", filename),
 		filepath.Join(exeDir, "..", "scripts", filename),
-	}
-	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && st.Mode().IsRegular() {
-			return c
-		}
-	}
-	return ""
-}
-
-func defaultResolveGtBundlePath() string {
-	cwd, _ := os.Getwd()
-	exe, _ := os.Executable()
-	exeDir := filepath.Dir(exe)
-	candidates := []string{
-		filepath.Join(cwd, "dist", "gt.js"),
-		filepath.Join(exeDir, "dist", "gt.js"),
-		filepath.Join(exeDir, "..", "dist", "gt.js"),
 	}
 	for _, c := range candidates {
 		if st, err := os.Stat(c); err == nil && st.Mode().IsRegular() {
@@ -941,9 +917,6 @@ func (h *DownloadHandler) RegisterRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /gt/releases/{version}/{asset}", h.handleReleaseAsset)
 	mux.HandleFunc("GET /api/terminal/gt/releases/{version}/{asset}", h.handleReleaseAsset)
-
-	mux.HandleFunc("GET /gt", h.handleGtBundle)
-	mux.HandleFunc("GET /api/terminal/gt", h.handleGtBundle)
 }
 
 func (h *DownloadHandler) handleInstallSh(w http.ResponseWriter, r *http.Request) {
@@ -1040,14 +1013,4 @@ func (h *DownloadHandler) handleReleaseAsset(w http.ResponseWriter, r *http.Requ
 		w.Header().Set("Cache-Control", "no-cache")
 	}
 	http.ServeFile(w, r, res.FilePath)
-}
-
-func (h *DownloadHandler) handleGtBundle(w http.ResponseWriter, r *http.Request) {
-	bundle := h.resolveGtBundlePath()
-	if bundle == "" {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = io.WriteString(w, "gt.js bundle is not built yet. Run npm run build:gt or use /install.sh for native binaries.")
-		return
-	}
-	http.ServeFile(w, r, bundle)
 }

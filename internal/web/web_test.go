@@ -17,7 +17,7 @@ func TestWebHandlerPlaceholderAndSPA(t *testing.T) {
 	hNil := NewHandler(nil, true)
 	rec := httptest.NewRecorder()
 	hNil.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
-	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "UI not built yet. Run npm run build.") {
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "UI not built yet. Run bash scripts/build-go.sh.") {
 		t.Fatalf("nil FS got %d %q", rec.Code, rec.Body.String())
 	}
 
