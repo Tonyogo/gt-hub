@@ -16,7 +16,7 @@ Usage: scripts/build-go.sh [--all] [--skip-frontend] [--version <ver>] [--out <d
 Options:
   --all             Build and archive all 6 target platforms + SHA256SUMS.txt
   --skip-frontend   Skip frontend build and copy to internal/web/dist
-  --version <ver>   Override version (default: package.json version)
+  --version <ver>   Override version (default: latest git tag, or dev)
   --out <dir>       Output directory for release archives (default: dist/releases)
 USAGE
 }
@@ -64,15 +64,13 @@ resolve_version() {
     printf '%s' "${VERSION_OVERRIDE#v}"
     return
   fi
-  if [ -f "package.json" ] && command -v node >/dev/null 2>&1; then
-    node -p "require('./package.json').version" | tr -d '[:space:]' | sed 's/^v//'
+  local tag=""
+  tag="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+  if [ -n "$tag" ]; then
+    printf '%s' "${tag#v}"
     return
   fi
-  if [ -f "package.json" ]; then
-    sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' package.json | head -n 1 | sed 's/^v//'
-    return
-  fi
-  printf '0.0.0-dev'
+  printf 'dev'
 }
 
 VERSION="$(resolve_version)"

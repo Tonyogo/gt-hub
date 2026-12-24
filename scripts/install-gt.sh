@@ -48,46 +48,6 @@ TMP_DIR=$(mktemp -d 2>/dev/null || mktemp -d /tmp/gt-install.XXXXXX)
 
 echo -e "${BLUE}=== Installing Gemini Terminal CLI (gt) ===${NC}"
 
-# Function to print Node.js installation instructions tailored to OS (used only in Node fallback mode)
-print_node_guide() {
-  echo -e "\n${RED}[Error] Node.js 18+ is required to run gt CLI in Node fallback mode.${NC}" >&2
-  echo -e "Current environment does not meet the requirements." >&2
-  echo -e "Please install or upgrade Node.js on your system:\n" >&2
-
-  if [[ "${OSTYPE:-}" == "darwin"* ]] || command -v sw_vers >/dev/null 2>&1; then
-    echo -e "  ${YELLOW}macOS (Homebrew):${NC}" >&2
-    echo -e "  brew install node@20\n" >&2
-  elif [ -f /etc/os-release ]; then
-    OS_ID=$(grep -E '^ID=' /etc/os-release 2>/dev/null | cut -d= -f2 | tr -d '"' | tr -d "'" || true)
-    OS_LIKE=$(grep -E '^ID_LIKE=' /etc/os-release 2>/dev/null | cut -d= -f2 | tr -d '"' | tr -d "'" || true)
-    OS_COMBINED="$OS_ID $OS_LIKE"
-    case "$OS_COMBINED" in
-      *ubuntu*|*debian*|*raspbian*)
-        echo -e "  ${YELLOW}Debian / Ubuntu:${NC}" >&2
-        echo -e "  curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - && sudo apt-get install -y nodejs\n" >&2
-        ;;
-      *rhel*|*centos*|*rocky*|*almalinux*|*fedora*)
-        echo -e "  ${YELLOW}RHEL / CentOS / Rocky / Fedora:${NC}" >&2
-        echo -e "  curl -fsSL https://rpm.nodesource.com/setup_20.x | sudo bash - && sudo yum install -y nodejs\n" >&2
-        ;;
-      *)
-        echo -e "  ${YELLOW}Linux (Debian / Ubuntu):${NC}" >&2
-        echo -e "  curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - && sudo apt-get install -y nodejs\n" >&2
-        echo -e "  ${YELLOW}Linux (RHEL / CentOS / Rocky):${NC}" >&2
-        echo -e "  curl -fsSL https://rpm.nodesource.com/setup_20.x | sudo bash - && sudo yum install -y nodejs\n" >&2
-        ;;
-    esac
-  else
-    echo -e "  ${YELLOW}Linux (Debian / Ubuntu):${NC}" >&2
-    echo -e "  curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - && sudo apt-get install -y nodejs\n" >&2
-    echo -e "  ${YELLOW}Linux (RHEL / CentOS / Rocky):${NC}" >&2
-    echo -e "  curl -fsSL https://rpm.nodesource.com/setup_20.x | sudo bash - && sudo yum install -y nodejs\n" >&2
-  fi
-
-  echo -e "Official Node.js downloads & guide: https://nodejs.org" >&2
-  exit 1
-}
-
 http_get() {
   local target_url="$1"
   local dest="$2"
@@ -238,7 +198,7 @@ download_release_file() {
   return 1
 }
 
-try_install_rust() {
+install_native_binary() {
   if [ -z "$PLATFORM" ] && [ -z "$GT_DOWNLOAD_URL" ]; then
     echo -e "${YELLOW}[Warning] Unsupported OS/architecture for native gt binary: $(uname -s)/$(uname -m).${NC}" >&2
     return 1
@@ -343,89 +303,17 @@ try_install_rust() {
   return 0
 }
 
-install_node_bundle() {
-  if ! command -v node >/dev/null 2>&1; then
-    echo -e "${RED}[Error] Node.js is not found on your system.${NC}" >&2
-    print_node_guide
-  fi
-
-  local node_raw_ver NODE_MAJOR
-  node_raw_ver=$(node -v 2>/dev/null || echo "")
-  NODE_MAJOR=$(echo "$node_raw_ver" | sed -E 's/^v//' | cut -d. -f1)
-
-  if [ -z "$NODE_MAJOR" ] || ! [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] || [ "$NODE_MAJOR" -lt 18 ]; then
-    echo -e "${RED}[Error] Node.js version is $node_raw_ver. gt CLI requires Node.js v18 or later.${NC}" >&2
-    print_node_guide
-  fi
-
-  echo -e "${GREEN}✓ Detected Node.js $node_raw_ver (Node fallback runtime)${NC}"
-
-  if command -v python3 >/dev/null 2>&1; then
-    echo -e "${GREEN}✓ Detected Python 3 runtime (PTY fallback with dynamic resize supported)${NC}"
-  fi
-
-  local bundle_url
-  if [ -n "$GT_DOWNLOAD_URL" ]; then
-    bundle_url="$GT_DOWNLOAD_URL"
-  elif [ -n "$HUB_URL" ]; then
-    bundle_url="${HUB_URL}/gt"
-  else
-    echo -e "${RED}[Error] Hub URL is required for Node fallback bundle (/gt). Set GT_SERVER_URL or GT_DOWNLOAD_URL.${NC}" >&2
-    exit 1
-  fi
-
-  echo -e "Downloading gt Node bundle from ${BLUE}$bundle_url${NC}..."
-  if ! http_get "$bundle_url" "$TMP_DIR/gt"; then
-    echo -e "${RED}[Error] Failed to download gt bundle from $bundle_url.${NC}" >&2
-    exit 1
-  fi
-
-  if [ -n "$GT_SHA256" ]; then
-    verify_sha256 "$TMP_DIR/gt" "$GT_SHA256" || exit 1
-  fi
-
-  if ! grep -q "gt (Gemini Terminal)" "$TMP_DIR/gt"; then
-    echo -e "${RED}[Error] Downloaded bundle failed gt signature verification.${NC}" >&2
-    exit 1
-  fi
-
-  chmod +x "$TMP_DIR/gt"
-  if ! "$TMP_DIR/gt" -v >/dev/null 2>&1; then
-    echo -e "${RED}[Error] Downloaded gt bundle failed self-check ('$TMP_DIR/gt -v').${NC}" >&2
-    exit 1
-  fi
-}
-
 PLATFORM=$(detect_platform)
 
 case "$GT_RUNTIME" in
-  auto)
-    if [ -n "$GT_DOWNLOAD_URL" ] || [ -n "$PLATFORM" ]; then
-      if ! try_install_rust; then
-        if [ -n "$HUB_URL" ] && [ -z "$GT_DOWNLOAD_URL" ]; then
-          echo -e "${YELLOW}[Warning] Failed to acquire native gt binary. Falling back to Node.js JS bundle from ${HUB_URL}/gt...${NC}" >&2
-          install_node_bundle
-        else
-          echo -e "${RED}[Error] Failed to acquire native gt binary and no Hub URL is available for Node fallback.${NC}" >&2
-          exit 1
-        fi
-      fi
-    else
-      echo -e "${YELLOW}[Warning] No prebuilt native binary for $(uname -s)/$(uname -m). Falling back to Node.js JS bundle...${NC}" >&2
-      install_node_bundle
-    fi
-    ;;
-  go|rust)
-    if ! try_install_rust; then
+  auto|go|rust)
+    if ! install_native_binary; then
       echo -e "${RED}[Error] Failed to install native gt binary (GT_RUNTIME=$GT_RUNTIME).${NC}" >&2
       exit 1
     fi
     ;;
-  node)
-    install_node_bundle
-    ;;
   *)
-    echo -e "${RED}[Error] Invalid GT_RUNTIME='$GT_RUNTIME'. Expected auto, go, rust, or node.${NC}" >&2
+    echo -e "${RED}[Error] Invalid GT_RUNTIME='$GT_RUNTIME'. Expected auto, go, or rust.${NC}" >&2
     exit 1
     ;;
 esac
