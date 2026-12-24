@@ -340,7 +340,7 @@ func NewHandler(fsys fs.FS, enabled bool) http.Handler {
 		if fsys == nil {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte("UI not built yet. Run npm run build."))
+			_, _ = w.Write([]byte("UI not built yet. Run bash scripts/build-go.sh."))
 			return
 		}
 
@@ -365,7 +365,7 @@ func NewHandler(fsys fs.FS, enabled bool) http.Handler {
 		if err != nil {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte("UI not built yet. Run npm run build."))
+			_, _ = w.Write([]byte("UI not built yet. Run bash scripts/build-go.sh."))
 			return
 		}
 		info, err := idx.Stat()
@@ -373,7 +373,7 @@ func NewHandler(fsys fs.FS, enabled bool) http.Handler {
 		if err != nil || info.IsDir() {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte("UI not built yet. Run npm run build."))
+			_, _ = w.Write([]byte("UI not built yet. Run bash scripts/build-go.sh."))
 			return
 		}
 		if tryServeCompressed(w, r, fsys, "index.html", info, "no-cache", cache) {

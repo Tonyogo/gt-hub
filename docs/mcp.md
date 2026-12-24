@@ -25,7 +25,7 @@
 
 1. **双传输协议支持**：
    - **本地 Stdio 模式（`gt mcp`）**：单文件打包无外部重依赖，基于标准输入/输出通信，极速响应，适合本地 Claude Desktop / Cursor / Claude Code。
-   - **远程 HTTP 模式（`/api/terminal/mcp`）**：基于 Express 服务端内存直调，受 `adminAuthMiddleware` 保护，无需在客户端安装 CLI，适合云端 Agent 平台（如 Dify、FastGPT、n8n、飞书/企微 Bot）。
+   - **远程 HTTP 模式（`/api/terminal/mcp`）**：基于 Go Hub 服务端内存直调，受 admin 鉴权中间件保护，无需在客户端安装 CLI，适合云端 Agent 平台（如 Dify、FastGPT、n8n、飞书/企微 Bot）。
 2. **多环境无缝切换**：直接复用本地 `~/.gt/config.json` 多 Context 配置（通过 `-c <context>`）。
 3. **输出防撑爆保护**：内置 `maxOutputChars` 字符截断，防止大文件内容或海量任务日志挤占大模型上下文窗口，并附带分页 `offset` 提示。
 4. **智能节点匹配**：支持精确匹配节点 ID、大小写不敏感的主机名称（name），以及唯一前缀模糊解析（遇多节点重名前缀自动报错拦截，避免误操作）。
@@ -74,13 +74,7 @@
      }
    }
    ```
-   > 若 `gt` 未加进全局系统环境变量，可使用绝对路径（如 `/usr/local/bin/gt`）或使用 `node` 执行编译出的产物：
-   > ```json
-   > {
-   >   "command": "node",
-   >   "args": ["/Users/yourname/github/gt-hub/dist/gt.js", "mcp"]
-   > }
-   > ```
+   > 若 `gt` 未加进全局系统环境变量，可使用绝对路径（如 `/usr/local/bin/gt`）。
 3. **重启 Claude Desktop**。在输入框右下方可看到 🔨 图标，展开即可看到全部 17 个可用工具。
 
 ---

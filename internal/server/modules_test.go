@@ -394,7 +394,6 @@ func TestReleaseServiceAndDownloadHandler(t *testing.T) {
 			}
 			return ""
 		},
-		ResolveGtBundlePath: func() string { return "" },
 	})
 
 	dlMux := http.NewServeMux()
@@ -425,11 +424,13 @@ func TestReleaseServiceAndDownloadHandler(t *testing.T) {
 		t.Fatalf("unexpected /install.ps1 output: %s", recPs.Body.String())
 	}
 
-	// /gt when bundle absent -> 503
-	recGt := httptest.NewRecorder()
-	dlMux.ServeHTTP(recGt, httptest.NewRequest(http.MethodGet, "/gt", nil))
-	if recGt.Code != http.StatusServiceUnavailable {
-		t.Fatalf("/gt without bundle = %d, want 503", recGt.Code)
+	// Legacy /gt bundle routes are removed -> 404
+	for _, legacyPath := range []string{"/gt", "/api/terminal/gt"} {
+		recGt := httptest.NewRecorder()
+		dlMux.ServeHTTP(recGt, httptest.NewRequest(http.MethodGet, legacyPath, nil))
+		if recGt.Code != http.StatusNotFound {
+			t.Fatalf("%s code = %d, want 404", legacyPath, recGt.Code)
+		}
 	}
 }
 
