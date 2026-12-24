@@ -299,10 +299,8 @@ func newExecCmd(gf *globalFlags, stdin io.Reader, stdout, stderr io.Writer) *cob
 				}
 			}
 
-			ctx, stop := signalContext(cmd.Context())
-			defer stop()
 			env := newClientEnv(gf, cliServer, cliKey, cliContext, stdin, stdout, stderr)
-			return client.RunExec(ctx, env, cleanArgs, jsonOut || gf.jsonOut)
+			return client.RunExec(cmd.Context(), env, cleanArgs, jsonOut || gf.jsonOut)
 		},
 	}
 	return cmd

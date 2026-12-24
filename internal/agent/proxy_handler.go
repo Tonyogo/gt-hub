@@ -229,11 +229,18 @@ type httpProxyState struct {
 }
 
 type tcpProxyState struct {
-	streamID string
-	conn     net.Conn
-	writer   *protocol.AsyncWriter
-	closed   atomic.Bool
+	streamID          string
+	mu                sync.Mutex
+	conn              net.Conn
+	writer            *protocol.AsyncWriter
+	connecting        bool
+	cancelDial        context.CancelFunc
+	pendingWrites     [][]byte
+	pendingWriteBytes int
+	closed            atomic.Bool
 }
+
+const maxPendingTCPDialBytes = 1 * 1024 * 1024
 
 type ProxyHandler struct {
 	opts          ProxyHandlerOptions
@@ -421,11 +428,50 @@ func (p *ProxyHandler) HandleBinaryFrame(pkt protocol.BinaryPacket) bool {
 			if p.opts.OnActivity != nil {
 				p.opts.OnActivity()
 			}
-			if len(pkt.Payload) > 0 && st.writer != nil {
-				if !st.writer.Enqueue(protocol.AsyncFrame{Binary: true, Data: pkt.Payload}) {
+			if len(pkt.Payload) > 0 {
+				st.mu.Lock()
+				if st.closed.Load() {
+					st.mu.Unlock()
+					return true
+				}
+				if st.connecting {
+					if st.pendingWriteBytes+len(pkt.Payload) > maxPendingTCPDialBytes {
+						st.closed.Store(true)
+						st.pendingWrites = nil
+						st.pendingWriteBytes = 0
+						cancelDial := st.cancelDial
+						st.mu.Unlock()
+						if cancelDial != nil {
+							cancelDial()
+						}
+						p.mu.Lock()
+						if p.tcpSockets[pkt.ID] == st {
+							delete(p.tcpSockets, pkt.ID)
+						}
+						p.mu.Unlock()
+						p.sendControl(map[string]any{
+							"type":     "proxy_tcp_close",
+							"streamId": pkt.ID,
+							"error":    "TCP pre-connect buffer overflow",
+							"code":     "ENOBUFS",
+						}, pkt.ID)
+						return true
+					}
+					cp := append([]byte(nil), pkt.Payload...)
+					st.pendingWrites = append(st.pendingWrites, cp)
+					st.pendingWriteBytes += len(cp)
+					st.mu.Unlock()
+					return true
+				}
+				w := st.writer
+				conn := st.conn
+				st.mu.Unlock()
+				if w != nil && !w.Enqueue(protocol.AsyncFrame{Binary: true, Data: pkt.Payload}) {
 					st.closed.Store(true)
-					st.writer.Close(false)
-					_ = st.conn.Close()
+					w.Close(false)
+					if conn != nil {
+						_ = conn.Close()
+					}
 					p.mu.Lock()
 					if p.tcpSockets[pkt.ID] == st {
 						delete(p.tcpSockets, pkt.ID)
@@ -946,10 +992,29 @@ func (p *ProxyHandler) handleTCPConnect(msg map[string]any) {
 		return
 	}
 
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	st := &tcpProxyState{
+		streamID:   streamID,
+		connecting: true,
+		cancelDial: cancelDial,
+	}
+
 	p.mu.Lock()
+	if _, dup := p.tcpSockets[streamID]; dup {
+		p.mu.Unlock()
+		cancelDial()
+		p.sendControl(map[string]any{
+			"type":     "proxy_tcp_close",
+			"streamId": streamID,
+			"error":    "Duplicate streamId",
+			"code":     "EEXIST",
+		}, streamID)
+		return
+	}
 	active := len(p.httpReqs) + len(p.tcpSockets)
-	p.mu.Unlock()
 	if active >= p.maxConcurrent {
+		p.mu.Unlock()
+		cancelDial()
 		p.sendControl(map[string]any{
 			"type":     "proxy_tcp_close",
 			"streamId": streamID,
@@ -958,28 +1023,35 @@ func (p *ProxyHandler) handleTCPConnect(msg map[string]any) {
 		}, streamID)
 		return
 	}
+	p.tcpSockets[streamID] = st
+	p.mu.Unlock()
 
 	go func() {
+		defer cancelDial()
 		addr := net.JoinHostPort(host, strconv.FormatInt(port, 10))
-		conn, err := net.DialTimeout("tcp", addr, time.Duration(timeoutMs)*time.Millisecond)
+		var dialer net.Dialer
+		conn, err := dialer.DialContext(dialCtx, "tcp", addr)
 		if err != nil {
-			p.sendControl(map[string]any{
-				"type":     "proxy_tcp_close",
-				"streamId": streamID,
-				"error":    err.Error(),
-				"code":     "ECONNRESET",
-			}, streamID)
+			p.mu.Lock()
+			if p.tcpSockets[streamID] == st {
+				delete(p.tcpSockets, streamID)
+			}
+			p.mu.Unlock()
+			if !st.closed.Load() {
+				p.sendControl(map[string]any{
+					"type":     "proxy_tcp_close",
+					"streamId": streamID,
+					"error":    err.Error(),
+					"code":     "ECONNRESET",
+				}, streamID)
+			}
 			return
 		}
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.SetNoDelay(true)
 		}
 
-		st := &tcpProxyState{
-			streamID: streamID,
-			conn:     conn,
-		}
-		st.writer = protocol.NewAsyncWriter(protocol.AsyncWriterOptions{
+		writer := protocol.NewAsyncWriter(protocol.AsyncWriterOptions{
 			MaxBytes: protocol.DefaultStreamQueueMaxBytes,
 			WriteFn: func(frame protocol.AsyncFrame) error {
 				_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
@@ -995,9 +1067,44 @@ func (p *ProxyHandler) handleTCPConnect(msg map[string]any) {
 				_ = conn.Close()
 			},
 		})
-		p.mu.Lock()
-		p.tcpSockets[streamID] = st
-		p.mu.Unlock()
+
+		st.mu.Lock()
+		if st.closed.Load() {
+			st.pendingWrites = nil
+			st.pendingWriteBytes = 0
+			st.connecting = false
+			st.mu.Unlock()
+			writer.Close(false)
+			_ = conn.Close()
+			return
+		}
+		st.conn = conn
+		st.writer = writer
+		pending := st.pendingWrites
+		st.pendingWrites = nil
+		st.pendingWriteBytes = 0
+		st.connecting = false
+		st.mu.Unlock()
+
+		for _, chunk := range pending {
+			if !writer.Enqueue(protocol.AsyncFrame{Binary: true, Data: chunk}) {
+				st.closed.Store(true)
+				writer.Close(false)
+				_ = conn.Close()
+				p.mu.Lock()
+				if p.tcpSockets[streamID] == st {
+					delete(p.tcpSockets, streamID)
+				}
+				p.mu.Unlock()
+				p.sendControl(map[string]any{
+					"type":     "proxy_tcp_close",
+					"streamId": streamID,
+					"error":    "TCP stream buffer overflow",
+					"code":     "ENOBUFS",
+				}, streamID)
+				return
+			}
+		}
 
 		if p.opts.OnActivity != nil {
 			p.opts.OnActivity()
@@ -1022,14 +1129,12 @@ func (p *ProxyHandler) handleTCPConnect(msg map[string]any) {
 		}
 
 		p.mu.Lock()
-		_, stillActive := p.tcpSockets[streamID]
+		stillActive := p.tcpSockets[streamID] == st
 		if stillActive {
 			delete(p.tcpSockets, streamID)
 		}
 		p.mu.Unlock()
-		if st.writer != nil {
-			st.writer.Close(false)
-		}
+		writer.Close(false)
 		_ = conn.Close()
 
 		if stillActive && !st.closed.Load() {
@@ -1051,10 +1156,22 @@ func (p *ProxyHandler) handleTCPClose(msg map[string]any) {
 	p.mu.Unlock()
 	if st != nil {
 		st.closed.Store(true)
-		if st.writer != nil {
-			st.writer.Close(false)
+		st.mu.Lock()
+		cancelDial := st.cancelDial
+		writer := st.writer
+		conn := st.conn
+		st.pendingWrites = nil
+		st.pendingWriteBytes = 0
+		st.mu.Unlock()
+		if cancelDial != nil {
+			cancelDial()
 		}
-		_ = st.conn.Close()
+		if writer != nil {
+			writer.Close(false)
+		}
+		if conn != nil {
+			_ = conn.Close()
+		}
 	}
 }
 

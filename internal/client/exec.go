@@ -277,13 +277,20 @@ func runExecWS(
 	defer cancelWS()
 
 	// Restore terminal state if interactive + TTY raw mode is enabled
-	var rawState *term.State
-	var stdinFD int
-	var restoreOnce sync.Once
+	var (
+		termMu      sync.Mutex
+		rawState    *term.State
+		stdinFD     int
+		restoreOnce sync.Once
+	)
 	restoreTerminal := func() {
 		restoreOnce.Do(func() {
-			if rawState != nil {
-				_ = term.Restore(stdinFD, rawState)
+			termMu.Lock()
+			st := rawState
+			fd := stdinFD
+			termMu.Unlock()
+			if st != nil {
+				_ = term.Restore(fd, st)
 			}
 			if interactiveMode && opts.TTY {
 				_, _ = io.WriteString(streams.Out, "\x1b[?25h\x1b[0m")
@@ -316,12 +323,17 @@ func runExecWS(
 	}
 
 	// Signal forwarding (SIGINT / SIGTERM)
+	var (
+		sigMu          sync.Mutex
+		sigExitCode    int
+		sigForceClosed bool
+	)
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
 	go func() {
-		terminated := false
+		sigintCount := 0
 		for {
 			select {
 			case <-wsCtx.Done():
@@ -331,12 +343,18 @@ func runExecWS(
 				if sig == syscall.SIGTERM {
 					sigName = "SIGTERM"
 				}
-				if terminated && sig == os.Interrupt {
-					restoreTerminal()
-					cancelWS()
-					return
+				if sig == os.Interrupt {
+					sigintCount++
+					if sigintCount >= 2 {
+						sigMu.Lock()
+						sigExitCode = 130
+						sigForceClosed = true
+						sigMu.Unlock()
+						restoreTerminal()
+						cancelWS()
+						return
+					}
 				}
-				terminated = true
 				killMsg, _ := json.Marshal(map[string]any{
 					"type":   "exec_kill",
 					"signal": sigName,
@@ -345,6 +363,10 @@ func runExecWS(
 				_ = conn.SendText(sendCtx, string(killMsg))
 				cancelSend()
 				if sig == syscall.SIGTERM {
+					sigMu.Lock()
+					sigExitCode = 143
+					sigForceClosed = true
+					sigMu.Unlock()
 					restoreTerminal()
 					cancelWS()
 					return
@@ -429,9 +451,12 @@ func runExecWS(
 
 			if interactiveMode && opts.TTY && streams.IsTTY {
 				if f, ok := streams.In.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
-					stdinFD = int(f.Fd())
-					if st, rErr := term.MakeRaw(stdinFD); rErr == nil {
+					fd := int(f.Fd())
+					if st, rErr := term.MakeRaw(fd); rErr == nil {
+						termMu.Lock()
+						stdinFD = fd
 						rawState = st
+						termMu.Unlock()
 					}
 				}
 			}
@@ -475,6 +500,13 @@ func runExecWS(
 	for {
 		isBin, data, err := conn.ReadMessage(wsCtx)
 		if err != nil {
+			sigMu.Lock()
+			forced := sigForceClosed
+			forcedCode := sigExitCode
+			sigMu.Unlock()
+			if forced {
+				return forcedCode, nil
+			}
 			if ctx.Err() != nil {
 				return 130, nil
 			}
@@ -676,6 +708,9 @@ func runPollExecWithStdin(
 				return exitCode, nil
 			}
 		} else {
+			if ctx.Err() != nil {
+				continue
+			}
 			consecutiveErrors++
 			if consecutiveErrors >= maxConsecutiveErrors {
 				return 1, fmt.Errorf("<<< [%s] Connection lost after %d retries while streaming task [%s]. Aborting.", hostID, maxConsecutiveErrors, taskID)
@@ -750,7 +785,9 @@ func RunExec(ctx context.Context, c *ClientEnv, cmdArgs []string, jsonOut bool) 
 	}
 
 	if parsed.Options.Detach || parsed.Options.Mode == "poll" {
-		code, err := runPollExecWithStdin(ctx, c, hostID, parsed.FullCommand, parsed.Options, stdinPayload, startTime, jsonOut)
+		pollCtx, pollStop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer pollStop()
+		code, err := runPollExecWithStdin(pollCtx, c, hostID, parsed.FullCommand, parsed.Options, stdinPayload, startTime, jsonOut)
 		if err != nil {
 			return &ExitError{Code: 1, Msg: err.Error()}
 		}
@@ -769,7 +806,9 @@ func RunExec(ctx context.Context, c *ClientEnv, cmdArgs []string, jsonOut bool) 
 		if parsed.Options.Interactive && !parsed.Options.TTY && stdinPayload == nil {
 			stdinPayload = readAllStdin()
 		}
-		code, pollErr := runPollExecWithStdin(ctx, c, hostID, parsed.FullCommand, parsed.Options, stdinPayload, startTime, jsonOut)
+		pollCtx, pollStop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer pollStop()
+		code, pollErr := runPollExecWithStdin(pollCtx, c, hostID, parsed.FullCommand, parsed.Options, stdinPayload, startTime, jsonOut)
 		if pollErr != nil {
 			return &ExitError{Code: 1, Msg: pollErr.Error()}
 		}

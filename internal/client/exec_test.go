@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -251,4 +252,36 @@ func TestExecRunPollAndFallbackBehavior(t *testing.T) {
 			t.Fatalf("must not fallback after exec_started: err=%v postHits=%d", err, postHits)
 		}
 	})
+}
+
+func TestPollExecChecksCtxOnLastRetry(t *testing.T) {
+	var killed atomic.Bool
+	var hits atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/kill") {
+			killed.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+			return
+		}
+		if r.Method == http.MethodPost {
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "taskId": "t-retry"})
+			return
+		}
+		if hits.Add(1) >= 1 {
+			cancel()
+		}
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	env, _, _ := newTestClientEnv(t, srv.URL, "k")
+	code, err := runPollExecWithStdin(ctx, env, "h1", "echo hi", ExecOptions{Mode: "poll", PollIntervalMs: 10}, nil, time.Now(), false)
+	if err != nil || code != 130 {
+		t.Fatalf("expected (130, nil), got (%d, %v)", code, err)
+	}
+	if !killed.Load() {
+		t.Fatal("expected SIGTERM kill request on ctx cancel")
+	}
 }

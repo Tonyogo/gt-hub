@@ -201,3 +201,26 @@ func TestWebHandlerGzipCacheETagAndRange(t *testing.T) {
 		t.Fatalf("huge decompressed mismatch: err=%v len=%d/%d", err, len(hugeOut), len(hugeJS))
 	}
 }
+
+func TestAcceptsGzipQValues(t *testing.T) {
+	cases := []struct {
+		hdr  string
+		want bool
+	}{
+		{"gzip;q=0", false},
+		{"gzip;q=0.0000", false},
+		{"gzip;q=0;level=1", false},
+		{"gzip;foo=bar;q=0", false},
+		{"gzip;q=0.5", true},
+		{"gzip;level=1;q=1", true},
+		{"br, gzip", true},
+		{"br", false},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Accept-Encoding", tc.hdr)
+		if got := acceptsGzip(req); got != tc.want {
+			t.Fatalf("Accept-Encoding=%q got %v, want %v", tc.hdr, got, tc.want)
+		}
+	}
+}

@@ -464,3 +464,67 @@ func TestAgentProxyRejectsDuplicateReqID(t *testing.T) {
 		t.Fatal("existing dup request was removed by rejected duplicate")
 	}
 }
+
+func TestAgentTCPBuffersEarlyDataAndCancelAndLimit(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	received := make(chan string, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 64)
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _ := c.Read(buf)
+		received <- string(buf[:n])
+	}()
+
+	ph := NewProxyHandler(ProxyHandlerOptions{Enabled: true, MaxConcurrent: 2})
+	ph.HandleControlMessage(map[string]any{
+		"type":     "proxy_tcp_connect",
+		"streamId": "early-1",
+		"host":     "127.0.0.1",
+		"port":     port,
+	})
+	ph.HandleBinaryFrame(protocol.BinaryPacket{
+		MsgType: protocol.MsgProxyTCPData,
+		ID:      "early-1",
+		Payload: []byte("early-hello"),
+	})
+
+	select {
+	case got := <-received:
+		if got != "early-hello" {
+			t.Fatalf("got %q, want early-hello", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for early TCP data")
+	}
+	ph.HandleControlMessage(map[string]any{"type": "proxy_tcp_close", "streamId": "early-1"})
+
+	// Connecting entries count toward MaxConcurrent
+	closeCh := make(chan map[string]any, 4)
+	phLimit := NewProxyHandler(ProxyHandlerOptions{
+		Enabled:       true,
+		MaxConcurrent: 1,
+		SendControl: func(msg map[string]any, id string) {
+			if msg["type"] == "proxy_tcp_close" {
+				closeCh <- msg
+			}
+		},
+	})
+	phLimit.HandleControlMessage(map[string]any{"type": "proxy_tcp_connect", "streamId": "c1", "host": "192.0.2.1", "port": 12345, "timeoutMs": 5000})
+	phLimit.HandleControlMessage(map[string]any{"type": "proxy_tcp_connect", "streamId": "c2", "host": "192.0.2.1", "port": 12345, "timeoutMs": 5000})
+	ev := <-closeCh
+	if ev["streamId"] != "c2" || ev["code"] != "EMFILE" {
+		t.Fatalf("expected c2 rejected with EMFILE, got %+v", ev)
+	}
+	phLimit.HandleControlMessage(map[string]any{"type": "proxy_tcp_close", "streamId": "c1"})
+}

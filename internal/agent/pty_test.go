@@ -254,3 +254,39 @@ func TestSpawnPTYUnix(t *testing.T) {
 		t.Fatalf("expected pty-ok in output, got %q", buf.String())
 	}
 }
+
+func TestUnixPTYKillClosesPTMXWithChildHoldingSlave(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix only")
+	}
+	p, drv, err := SpawnPTY(SpawnOptions{
+		Command: "sleep 30 & exit 0",
+		TTY:     true,
+		Cols:    80,
+		Rows:    24,
+	})
+	if err != nil {
+		t.Fatalf("SpawnPTY: %v", err)
+	}
+	if drv != "pty" {
+		t.Skipf("got driver %s", drv)
+	}
+	time.Sleep(80 * time.Millisecond)
+	_ = p.Kill("SIGKILL")
+
+	readDone := make(chan struct{})
+	go func() {
+		buf := make([]byte, 128)
+		for {
+			if _, err := p.Read(buf); err != nil {
+				close(readDone)
+				return
+			}
+		}
+	}()
+	select {
+	case <-readDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ptmx Read did not unblock after Kill(SIGKILL)")
+	}
+}

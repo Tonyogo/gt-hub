@@ -1,12 +1,14 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Tonyogo/gt-hub/internal/version"
 )
@@ -234,5 +236,35 @@ func TestRestAdapterHeadersAndEndpoints(t *testing.T) {
 		seenPaths[2] != "GET /api/terminal/files/h1/content?path=%2Fetc%2Fhosts" ||
 		seenPaths[3] != "GET /api/terminal/cron/h1" {
 		t.Fatalf("unexpected seenPaths: %+v", seenPaths)
+	}
+}
+
+func TestRestAdapterHTTPStatusAndSizeLimit(t *testing.T) {
+	defaultAdapter := NewRestAdapter("http://127.0.0.1:8000", "k", nil)
+	if defaultAdapter.client.Timeout != 90*time.Second {
+		t.Fatalf("default timeout = %v, want 90s", defaultAdapter.client.Timeout)
+	}
+
+	for _, code := range []int{401, 429, 500} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(`{"error":"bad"}`))
+		}))
+		ra := NewRestAdapter(srv.URL, "k", nil)
+		_, err := ra.ListNodes(context.Background())
+		srv.Close()
+		if err == nil {
+			t.Fatalf("expected error for HTTP %d", code)
+		}
+	}
+
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		_, _ = w.Write(bytes.Repeat([]byte("a"), maxRestResponseBytes+10))
+	}))
+	defer bigSrv.Close()
+	raBig := NewRestAdapter(bigSrv.URL, "k", nil)
+	if _, err := raBig.ListNodes(context.Background()); err == nil {
+		t.Fatal("expected error for oversized response body")
 	}
 }

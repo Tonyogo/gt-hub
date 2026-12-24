@@ -205,7 +205,31 @@ func (s *ExecCLISession) HandleMessage(isBinary bool, data []byte) {
 			"rows":        rows,
 			"stdinEof":    true,
 		}
-		_ = s.bridge.hm.SendControlToAgent(s.canonicalHost, payload)
+		if err := s.bridge.hm.SendControlToAgent(s.canonicalHost, payload); err != nil {
+			s.bridge.mu.Lock()
+			delete(s.bridge.activeSessions, newTaskID)
+			if set := s.bridge.hostToTasks[s.canonicalHost]; set != nil {
+				delete(set, newTaskID)
+				if len(set) == 0 {
+					delete(s.bridge.hostToTasks, s.canonicalHost)
+				}
+			}
+			s.bridge.mu.Unlock()
+			s.mu.Lock()
+			if s.assignedTaskID == newTaskID {
+				s.assignedTaskID = ""
+			}
+			s.mu.Unlock()
+			errJSON, _ := json.Marshal(map[string]any{
+				"type":  "exec_error",
+				"error": err.Error(),
+				"code":  "ECONNRESET",
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = s.cliPeer.SendText(ctx, string(errJSON))
+			cancel()
+			return
+		}
 
 		startedJSON, _ := json.Marshal(map[string]any{
 			"type":            "exec_started",

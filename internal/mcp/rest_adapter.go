@@ -19,9 +19,11 @@ type RestAdapter struct {
 	client    *http.Client
 }
 
+const maxRestResponseBytes = 16 * 1024 * 1024
+
 func NewRestAdapter(serverURL, adminKey string, client *http.Client) *RestAdapter {
 	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
+		client = &http.Client{Timeout: 90 * time.Second}
 	}
 	base := strings.TrimRight(strings.TrimSpace(serverURL), "/")
 	if base != "" && !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
@@ -60,16 +62,51 @@ func (a *RestAdapter) doJSON(ctx context.Context, method, endpoint string, body 
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(resp.Body)
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxRestResponseBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(bytes.TrimSpace(respBytes)) == 0 {
-		return map[string]any{}, nil
+	if len(respBytes) > maxRestResponseBytes {
+		return nil, fmt.Errorf("response body exceeds %d byte limit", maxRestResponseBytes)
 	}
+
 	var out map[string]any
-	if err := json.Unmarshal(respBytes, &out); err != nil {
-		return nil, fmt.Errorf("invalid JSON response (HTTP %d): %w", resp.StatusCode, err)
+	if len(bytes.TrimSpace(respBytes)) > 0 {
+		if err := json.Unmarshal(respBytes, &out); err != nil {
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				snippet := strings.TrimSpace(string(respBytes))
+				if len(snippet) > 256 {
+					snippet = snippet[:256]
+				}
+				return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet)
+			}
+			return nil, fmt.Errorf("invalid JSON response (HTTP %d): %w", resp.StatusCode, err)
+		}
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := ""
+		if out != nil {
+			if e, ok := out["error"].(string); ok && e != "" {
+				msg = e
+			} else if m, ok := out["message"].(string); ok && m != "" {
+				msg = m
+			}
+		}
+		if msg == "" {
+			msg = strings.TrimSpace(string(respBytes))
+			if len(msg) > 256 {
+				msg = msg[:256]
+			}
+		}
+		if msg == "" {
+			msg = http.StatusText(resp.StatusCode)
+		}
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg)
+	}
+
+	if out == nil {
+		return map[string]any{}, nil
 	}
 	return out, nil
 }

@@ -82,6 +82,7 @@ func hasIncompleteTuiFrame(b []byte) bool {
 
 type StreamBatcher struct {
 	mu             sync.Mutex
+	flushMu        sync.Mutex
 	buf            []byte
 	timer          *time.Timer
 	holdCount      int
@@ -170,7 +171,9 @@ func (b *StreamBatcher) Push(chunk []byte) {
 		copied := append([]byte(nil), chunk...)
 		b.timer = time.AfterFunc(b.window, b.onTimerTick)
 		fn := b.flushFn
+		b.flushMu.Lock()
 		b.mu.Unlock()
+		defer b.flushMu.Unlock()
 		if fn != nil {
 			fn(copied)
 		}
@@ -239,7 +242,9 @@ func (b *StreamBatcher) flushLocked() {
 	out := b.buf
 	b.buf = nil
 	fn := b.flushFn
+	b.flushMu.Lock()
 	b.mu.Unlock()
+	defer b.flushMu.Unlock()
 	if fn != nil {
 		fn(out)
 	}
@@ -249,4 +254,7 @@ func (b *StreamBatcher) Close() {
 	b.mu.Lock()
 	b.closed = true
 	b.flushLocked()
+	// Wait for any in-flight flushFn started before closed=true to finish.
+	b.flushMu.Lock()
+	b.flushMu.Unlock()
 }

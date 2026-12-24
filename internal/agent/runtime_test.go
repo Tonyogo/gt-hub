@@ -435,3 +435,79 @@ func TestTaskManagerRejectsTraversalTaskID(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamBatcherOrderedAndCloseWaits(t *testing.T) {
+	inFlight := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var mu sync.Mutex
+	concurrent := 0
+	maxConcurrent := 0
+
+	b := NewStreamBatcher(func(data []byte) {
+		mu.Lock()
+		concurrent++
+		if concurrent > maxConcurrent {
+			maxConcurrent = concurrent
+		}
+		mu.Unlock()
+		select {
+		case inFlight <- struct{}{}:
+		default:
+		}
+		<-release
+		mu.Lock()
+		concurrent--
+		mu.Unlock()
+	}, 10*time.Millisecond, 100, 10)
+
+	go b.Push([]byte("hi"))
+	<-inFlight
+	doneClose := make(chan struct{})
+	go func() {
+		b.Close()
+		close(doneClose)
+	}()
+	select {
+	case <-doneClose:
+		t.Fatal("Close() returned while flushFn was still running")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-doneClose:
+	case <-time.After(time.Second):
+		t.Fatal("Close() did not return after flushFn finished")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if maxConcurrent > 1 {
+		t.Fatalf("flushFn ran concurrently (%d)", maxConcurrent)
+	}
+}
+
+func TestStreamSessionManagerRegistersBeforeTimer(t *testing.T) {
+	exitCh := make(chan map[string]any, 1)
+	mgr := NewStreamSessionManager(nil, func(ctrl map[string]any) {
+		if ctrl["type"] == "cmd_stream_exit" {
+			exitCh <- ctrl
+		}
+	}, 64*1024)
+	defer mgr.CloseAll()
+
+	sleepCmd, sleepEnv := testSleepCmd(false)
+	if err := mgr.StartStream(StreamStartOpts{
+		TaskID:    "fast-to",
+		Command:   sleepCmd,
+		Env:       sleepEnv,
+		TTY:       false,
+		ForcePipe: true,
+		TimeoutMs: 50,
+	}); err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	select {
+	case <-exitCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected timeout timer to terminate stream")
+	}
+}

@@ -107,6 +107,8 @@ type agentRunner struct {
 	myPID      int
 
 	mu               sync.Mutex
+	flushMu          sync.Mutex
+	daemonCtx        context.Context
 	conn             *protocol.Conn
 	handshakeSettled bool
 	ptyProc          PtyProcess
@@ -221,6 +223,7 @@ func RunDaemon(ctx context.Context, opts DaemonStartOpts) error {
 		myPID:     os.Getpid(),
 		ptyCols:   80,
 		ptyRows:   24,
+		daemonCtx: ctx,
 	}
 
 	r.secPanes = NewSecondaryPanePtyManager(
@@ -364,6 +367,9 @@ func (r *agentRunner) sendMainTerminalChunk(c *protocol.Conn, chunk []byte) erro
 }
 
 func (r *agentRunner) flushPendingOutput() {
+	r.flushMu.Lock()
+	defer r.flushMu.Unlock()
+
 	r.mu.Lock()
 	c := r.conn
 	settled := r.handshakeSettled
@@ -376,8 +382,22 @@ func (r *agentRunner) flushPendingOutput() {
 	r.pendingOutBytes = 0
 	r.mu.Unlock()
 
-	for _, chunk := range queue {
+	for i, chunk := range queue {
 		if err := r.sendMainTerminalChunk(c, chunk); err != nil {
+			rem := queue[i:]
+			remBytes := 0
+			for _, b := range rem {
+				remBytes += len(b)
+			}
+			r.mu.Lock()
+			r.pendingOut = append(rem, r.pendingOut...)
+			r.pendingOutBytes += remBytes
+			for r.pendingOutBytes > maxPendingQueue && len(r.pendingOut) > 0 {
+				dropped := r.pendingOut[0]
+				r.pendingOut = r.pendingOut[1:]
+				r.pendingOutBytes -= len(dropped)
+			}
+			r.mu.Unlock()
 			return
 		}
 	}
@@ -431,6 +451,9 @@ func (r *agentRunner) spawnMainPTY(ctx context.Context) {
 
 	batcher := NewStreamBatcher(func(batch []byte) {
 		r.mainHist.Push(batch)
+
+		r.flushMu.Lock()
+		defer r.flushMu.Unlock()
 
 		r.mu.Lock()
 		c := r.conn
@@ -925,7 +948,13 @@ func (r *agentRunner) handleWSFrame(
 			r.secPanes.Reset(paneID)
 			return nil
 		}
-		r.spawnMainPTY(connCtx)
+		r.mu.Lock()
+		dCtx := r.daemonCtx
+		r.mu.Unlock()
+		if dCtx == nil {
+			dCtx = context.Background()
+		}
+		r.spawnMainPTY(dCtx)
 		r.mu.Lock()
 		cols, rows := r.ptyCols, r.ptyRows
 		r.mu.Unlock()

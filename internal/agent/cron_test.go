@@ -275,3 +275,32 @@ func TestCronHandlerControls(t *testing.T) {
 		t.Fatalf("unexpected history res: %+v", sent[3])
 	}
 }
+
+func TestCronTimerReplaceAndAllowUniqueIDs(t *testing.T) {
+	dir := t.TempDir()
+	tm := NewTaskManager(filepath.Join(dir, "tasks"), false)
+	defer tm.Shutdown()
+
+	sched := NewCronScheduler(CronSchedulerOptions{
+		StorageFile: filepath.Join(dir, "cron.json"),
+		HistoryFile: filepath.Join(dir, "history.json"),
+		CacheDir:    filepath.Join(dir, "cache"),
+		TaskManager: tm,
+	})
+	printCmd, printEnv := testPrintCmd("ok")
+	sched.SyncJobs([]CronJobConfig{{
+		ID:          "allow-job",
+		Name:        "allow-job",
+		Cron:        "* * * * *",
+		Source:      "command",
+		Command:     printCmd,
+		Env:         printEnv,
+		Concurrency: "allow",
+		Status:      "active",
+	}}, "UTC")
+	r1 := sched.TriggerJob("allow-job")
+	r2 := sched.TriggerJob("allow-job")
+	if r1.ExecutionID == r2.ExecutionID {
+		t.Fatalf("expected distinct executionIDs for concurrent allow runs, both=%q", r1.ExecutionID)
+	}
+}

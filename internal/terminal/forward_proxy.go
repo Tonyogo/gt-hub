@@ -452,7 +452,9 @@ func (fp *HTTPForwardProxy) handleConnect(w http.ResponseWriter, r *http.Request
 	closedCh := make(chan struct{})
 	var connectOnce sync.Once
 	var cleanOnce sync.Once
+	var handleMu sync.Mutex
 	var handle *LocalTCPStreamHandle
+	var cleaned bool
 
 	var clientWriter *protocol.AsyncWriter
 	var cleanup func(closeSock bool)
@@ -462,11 +464,15 @@ func (fp *HTTPForwardProxy) handleConnect(w http.ResponseWriter, r *http.Request
 			fp.mu.Lock()
 			delete(fp.connectConn, conn)
 			fp.mu.Unlock()
+			handleMu.Lock()
+			cleaned = true
+			h := handle
+			handleMu.Unlock()
 			if clientWriter != nil {
 				clientWriter.Close(false)
 			}
-			if handle != nil {
-				handle.Close()
+			if h != nil {
+				h.Close()
 			}
 			if closeSock {
 				_ = conn.Close()
@@ -536,7 +542,14 @@ func (fp *HTTPForwardProxy) handleConnect(w http.ResponseWriter, r *http.Request
 		cleanup(false)
 		return
 	}
+	handleMu.Lock()
 	handle = h
+	alreadyCleaned := cleaned
+	handleMu.Unlock()
+	if alreadyCleaned {
+		h.Close()
+		return
+	}
 
 	timer := time.NewTimer(fp.connectTimeout)
 	select {

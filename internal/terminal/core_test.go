@@ -9,10 +9,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 
@@ -537,5 +539,90 @@ func TestExecCallbackNoRedirectAndLogsRace(t *testing.T) {
 	}
 	if _, err := svc.httpClient.Do(req); err == nil {
 		t.Fatal("expected loopback dial to be blocked when GT_WEBHOOK_BLOCK_PRIVATE_IP=true")
+	}
+}
+
+func TestExecServiceWaitHonorsContextCancel(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	agentPeer.onControl = func(ctrl map[string]any) {
+		if ctrl["type"] == "cmd_exec" && ctrl["action"] == "start" {
+			reqID, _ := ctrl["reqId"].(string)
+			taskID, _ := ctrl["taskId"].(string)
+			go hm.HandleAgentCmdRPCResponse(map[string]any{
+				"type":    "cmd_exec_res",
+				"reqId":   reqID,
+				"success": true,
+				"data":    map[string]any{"taskId": taskID, "status": "running", "startTime": float64(time.Now().UnixMilli())},
+			})
+		}
+	}
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "wait-host", AgentPeer: agentPeer})
+	es := NewExecService(hm, NewLogService(), NewExecCallbackService(hm), nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(30*time.Millisecond, cancel)
+	start := time.Now()
+	res := es.StartExecution(ctx, "wait-host", StartExecutionOptions{Command: "sleep 10", WaitMs: 10000})
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("StartExecution did not honor ctx cancel promptly: %v", time.Since(start))
+	}
+	if res["success"] != false {
+		t.Fatalf("expected failure on cancel, got %+v", res)
+	}
+}
+
+func TestSessionUTF8BoundaryBuffering(t *testing.T) {
+	sess := NewTerminalSession("u-host", nil, "main")
+	defer sess.Destroy()
+	peer := newMockPeer(protocol.Capabilities{})
+	sess.Attach(peer)
+
+	emoji := []byte("hi🎉end") // 🎉 is 4 bytes at indices 2..5
+	sess.broadcastToClients(emoji[:4])
+	sess.broadcastToClients(emoji[4:])
+
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	var combined strings.Builder
+	for _, txt := range peer.texts {
+		if !utf8.ValidString(txt) || strings.ContainsRune(txt, '\uFFFD') {
+			t.Fatalf("corrupted UTF-8 frame: %q", txt)
+		}
+		combined.WriteString(txt)
+	}
+	if combined.String() != string(emoji) {
+		t.Fatalf("combined = %q, want %q", combined.String(), string(emoji))
+	}
+}
+
+func TestHostManagerReconnectClosedPeerAndCanceledRPC(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+
+	p1 := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	_, err := hm.RegisterAgent(RegisterAgentOpts{HostID: "h-a", MachineID: "m-1", Name: "n1", AgentPeer: p1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mark p1 closed without unregistering yet
+	_ = p1.Close(1000, "gone")
+
+	p2 := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	_, err = hm.RegisterAgent(RegisterAgentOpts{HostID: "h-b", MachineID: "m-1", Name: "n2", AgentPeer: p2})
+	if err != nil {
+		t.Fatalf("expected reconnect with closed existing peer to succeed, got %v", err)
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	resCmd := hm.SendCmdRPC(canceled, "h-b", map[string]any{"action": "list"}, time.Second)
+	if resCmd["success"] != false {
+		t.Fatalf("expected canceled SendCmdRPC failure, got %+v", resCmd)
+	}
+	resFile := hm.SendFileRPC(canceled, "h-b", "list", "/", nil, nil, time.Second)
+	if resFile["success"] != false {
+		t.Fatalf("expected canceled SendFileRPC failure, got %+v", resFile)
 	}
 }

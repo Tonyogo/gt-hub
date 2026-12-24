@@ -1651,7 +1651,19 @@ func (pb *ProxyBridge) handleCLIMessage(cliPeer PeerConn, canonicalHostID string
 		pb.cliToTCPStreams[cliPeer][streamID] = canonicalHostID
 		pb.mu.Unlock()
 
-		_ = targetAgent.SendControl(context.Background(), control, canonicalHostID)
+		if err := targetAgent.SendControl(context.Background(), control, canonicalHostID); err != nil {
+			pb.mu.Lock()
+			pb.cleanupTCPStreamLocked(canonicalHostID, streamID)
+			pb.mu.Unlock()
+			if cliPeer.IsOpen() {
+				_ = cliPeer.SendControl(context.Background(), map[string]any{
+					"type":     "proxy_tcp_close",
+					"streamId": streamID,
+					"error":    err.Error(),
+					"code":     "ECONNRESET",
+				}, canonicalHostID)
+			}
+		}
 
 	case "proxy_tcp_close":
 		streamID, _ := control["streamId"].(string)
