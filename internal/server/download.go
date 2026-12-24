@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Tonyogo/gt-hub/scripts"
 )
 
 const (
@@ -782,6 +784,7 @@ type DownloadHandlerOptions struct {
 type DownloadHandler struct {
 	release           *ReleaseService
 	resolveScriptPath func(filename string) string
+	useEmbedded       bool
 }
 
 func NewDownloadHandler(opts DownloadHandlerOptions) *DownloadHandler {
@@ -790,13 +793,27 @@ func NewDownloadHandler(opts DownloadHandlerOptions) *DownloadHandler {
 		rel = NewReleaseService(ReleaseOptions{})
 	}
 	scriptRes := opts.ResolveScriptPath
+	useEmbedded := scriptRes == nil
 	if scriptRes == nil {
 		scriptRes = defaultResolveScriptPath
 	}
 	return &DownloadHandler{
 		release:           rel,
 		resolveScriptPath: scriptRes,
+		useEmbedded:       useEmbedded,
 	}
+}
+
+func (h *DownloadHandler) loadScript(filename string) ([]byte, error) {
+	if p := h.resolveScriptPath(filename); p != "" {
+		return os.ReadFile(p)
+	}
+	if h.useEmbedded {
+		if raw, ok := scripts.ReadInstallerScript(filename); ok {
+			return raw, nil
+		}
+	}
+	return nil, os.ErrNotExist
 }
 
 func defaultResolveScriptPath(filename string) string {
@@ -920,13 +937,12 @@ func (h *DownloadHandler) RegisterRoutes(mux *http.ServeMux) {
 }
 
 func (h *DownloadHandler) handleInstallSh(w http.ResponseWriter, r *http.Request) {
-	p := h.resolveScriptPath("install-gt.sh")
-	if p == "" {
-		http.Error(w, "Installer script not found.", http.StatusNotFound)
-		return
-	}
-	raw, err := os.ReadFile(p)
+	raw, err := h.loadScript("install-gt.sh")
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			http.Error(w, "Installer script not found.", http.StatusNotFound)
+			return
+		}
 		http.Error(w, "Failed to read installer script.", http.StatusInternalServerError)
 		return
 	}
@@ -951,13 +967,12 @@ func (h *DownloadHandler) handleInstallSh(w http.ResponseWriter, r *http.Request
 }
 
 func (h *DownloadHandler) handleInstallPs1(w http.ResponseWriter, r *http.Request) {
-	p := h.resolveScriptPath("install-gt.ps1")
-	if p == "" {
-		http.Error(w, "PowerShell installer script not found.", http.StatusNotFound)
-		return
-	}
-	raw, err := os.ReadFile(p)
+	raw, err := h.loadScript("install-gt.ps1")
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			http.Error(w, "PowerShell installer script not found.", http.StatusNotFound)
+			return
+		}
 		http.Error(w, "Failed to read PowerShell installer script.", http.StatusInternalServerError)
 		return
 	}

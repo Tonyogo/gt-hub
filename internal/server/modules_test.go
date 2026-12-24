@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Tonyogo/gt-hub/internal/security"
+	"github.com/Tonyogo/gt-hub/scripts"
 )
 
 func TestRateLimiter(t *testing.T) {
@@ -591,5 +592,66 @@ func TestReleaseServiceSingleflightSurvivesCallerCancel(t *testing.T) {
 	}
 	if m := <-resBCh; m == nil || m.Tag != "v1.9.9" {
 		t.Fatalf("caller B manifest = %+v, want v1.9.9", m)
+	}
+}
+
+func TestDownloadHandlerServesEmbeddedInstallers(t *testing.T) {
+	// Whitelist enforcement in embedded scripts helper
+	for _, disallowed := range []string{"build-go.sh", "../go.mod", "embed.go", ""} {
+		if _, ok := scripts.ReadInstallerScript(disallowed); ok {
+			t.Fatalf("ReadInstallerScript(%q) unexpectedly succeeded", disallowed)
+		}
+	}
+
+	// Empty working dir ensures fallback to embedded scripts instead of repo files on disk
+	t.Chdir(t.TempDir())
+
+	dlHandler := NewDownloadHandler(DownloadHandlerOptions{
+		ReleaseService: NewReleaseService(ReleaseOptions{CacheDir: t.TempDir()}),
+	})
+	mux := http.NewServeMux()
+	dlHandler.RegisterRoutes(mux)
+
+	for _, tc := range []struct {
+		path        string
+		contentType string
+		wantLine    string
+	}{
+		{"/install.sh", "text/x-shellscript; charset=utf-8", `INJECTED_HUB_URL="https://hub.example.com"`},
+		{"/api/terminal/install", "text/x-shellscript; charset=utf-8", `INJECTED_HUB_URL="https://hub.example.com"`},
+		{"/install.ps1", "text/plain; charset=utf-8", `$InjectedHubUrl = 'https://hub.example.com'`},
+		{"/api/terminal/install.ps1", "text/plain; charset=utf-8", `$InjectedHubUrl = 'https://hub.example.com'`},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Forwarded-Host", "hub.example.com")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200 (body=%q)", tc.path, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Content-Type"); got != tc.contentType {
+			t.Fatalf("GET %s Content-Type = %q, want %q", tc.path, got, tc.contentType)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("GET %s Cache-Control = %q, want no-store", tc.path, got)
+		}
+		if !strings.Contains(rec.Body.String(), tc.wantLine) {
+			t.Fatalf("GET %s missing %q", tc.path, tc.wantLine)
+		}
+	}
+
+	// Explicit ResolveScriptPath returning "" must not fall back to embedded scripts
+	customHandler := NewDownloadHandler(DownloadHandlerOptions{
+		ReleaseService:    NewReleaseService(ReleaseOptions{CacheDir: t.TempDir()}),
+		ResolveScriptPath: func(string) string { return "" },
+	})
+	customMux := http.NewServeMux()
+	customHandler.RegisterRoutes(customMux)
+	recMiss := httptest.NewRecorder()
+	customMux.ServeHTTP(recMiss, httptest.NewRequest(http.MethodGet, "/install.sh", nil))
+	if recMiss.Code != http.StatusNotFound {
+		t.Fatalf("custom empty ResolveScriptPath /install.sh = %d, want 404", recMiss.Code)
 	}
 }
