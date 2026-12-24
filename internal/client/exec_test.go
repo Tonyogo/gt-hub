@@ -7,8 +7,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -284,4 +287,291 @@ func TestPollExecChecksCtxOnLastRetry(t *testing.T) {
 	if !killed.Load() {
 		t.Fatal("expected SIGTERM kill request on ctx cancel")
 	}
+}
+
+func TestExecFirstSIGINTForwardsAndAllowsTrapExitZero(t *testing.T) {
+	origNotify, origStop := execSignalNotify, execSignalStop
+	defer func() {
+		execSignalNotify = origNotify
+		execSignalStop = origStop
+	}()
+
+	sigTargetCh := make(chan chan<- os.Signal, 1)
+	execSignalNotify = func(c chan<- os.Signal, _ ...os.Signal) {
+		select {
+		case sigTargetCh <- c:
+		default:
+		}
+	}
+	execSignalStop = func(chan<- os.Signal) {}
+
+	killCh := make(chan string, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/terminal/exec-ws" {
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := protocol.Accept(w, r, false)
+		if err != nil {
+			return
+		}
+		defer conn.Close(1000, "")
+
+		ctx := r.Context()
+		_, _, err = conn.ReadMessage(ctx)
+		if err != nil {
+			return
+		}
+		_ = conn.SendText(ctx, `{"type":"exec_started","capabilities":{"stdinEof":true}}`)
+
+		for {
+			isBin, msg, rErr := conn.ReadMessage(ctx)
+			if rErr != nil {
+				return
+			}
+			if !isBin {
+				var ctrl map[string]any
+				if json.Unmarshal(msg, &ctrl) == nil && ctrl["type"] == "exec_kill" {
+					sig, _ := ctrl["signal"].(string)
+					killCh <- sig
+					_ = conn.SendBinary(ctx, []byte("trapped\n"))
+					_ = conn.SendText(ctx, `{"type":"exec_exit","exitCode":0}`)
+					return
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	env := &ClientEnv{
+		Server: srv.URL,
+		Key:    "k",
+		Streams: IOStreams{
+			In:  strings.NewReader(""),
+			Out: &out,
+			Err: &errBuf,
+		},
+	}
+
+	type result struct {
+		code int
+		err  error
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		code, err := RunStreamExec(context.Background(), env, "h1", "trap 'exit 0' INT; sleep 5", ExecOptions{
+			TimeoutMs: 5000,
+			Mode:      "stream",
+		}, time.Now())
+		resCh <- result{code: code, err: err}
+	}()
+
+	var ch chan<- os.Signal
+	select {
+	case ch = <-sigTargetCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for signal listener registration")
+	}
+	ch <- os.Interrupt
+
+	select {
+	case sig := <-killCh:
+		if sig != "SIGINT" {
+			t.Fatalf("forwarded signal = %q, want SIGINT", sig)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for exec_kill(SIGINT)")
+	}
+
+	select {
+	case res := <-resCh:
+		if res.err != nil || res.code != 0 {
+			t.Fatalf("RunStreamExec = (%d, %v), want (0, nil)", res.code, res.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for RunStreamExec return")
+	}
+	if out.String() != "trapped\n" {
+		t.Fatalf("stdout = %q, want trapped\\n", out.String())
+	}
+}
+
+func TestExecSecondSIGINTExits130AndSIGTERMExits143(t *testing.T) {
+	origNotify, origStop := execSignalNotify, execSignalStop
+	defer func() {
+		execSignalNotify = origNotify
+		execSignalStop = origStop
+	}()
+
+	runCase := func(t *testing.T, signals []os.Signal, wantKill string, wantCode int) {
+		t.Helper()
+		sigTargetCh := make(chan chan<- os.Signal, 1)
+		execSignalNotify = func(c chan<- os.Signal, _ ...os.Signal) {
+			select {
+			case sigTargetCh <- c:
+			default:
+			}
+		}
+		execSignalStop = func(chan<- os.Signal) {}
+
+		killCh := make(chan string, 4)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/terminal/exec-ws" {
+				http.NotFound(w, r)
+				return
+			}
+			conn, err := protocol.Accept(w, r, false)
+			if err != nil {
+				return
+			}
+			defer conn.Close(1000, "")
+
+			ctx := r.Context()
+			_, _, err = conn.ReadMessage(ctx)
+			if err != nil {
+				return
+			}
+			_ = conn.SendText(ctx, `{"type":"exec_started","capabilities":{"stdinEof":true}}`)
+			for {
+				isBin, msg, rErr := conn.ReadMessage(ctx)
+				if rErr != nil {
+					return
+				}
+				if !isBin {
+					var ctrl map[string]any
+					if json.Unmarshal(msg, &ctrl) == nil && ctrl["type"] == "exec_kill" {
+						sig, _ := ctrl["signal"].(string)
+						killCh <- sig
+					}
+				}
+			}
+		}))
+		defer srv.Close()
+
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		var out, errBuf bytes.Buffer
+		env := &ClientEnv{
+			Server: srv.URL,
+			Key:    "k",
+			Streams: IOStreams{
+				In:  pr,
+				Out: &out,
+				Err: &errBuf,
+			},
+		}
+
+		type result struct {
+			code int
+			err  error
+		}
+		resCh := make(chan result, 1)
+		go func() {
+			code, err := RunStreamExec(context.Background(), env, "h1", "sleep 60", ExecOptions{
+				Interactive: true,
+				TimeoutMs:   5000,
+				Mode:        "stream",
+			}, time.Now())
+			resCh <- result{code: code, err: err}
+		}()
+
+		var ch chan<- os.Signal
+		select {
+		case ch = <-sigTargetCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for signal listener registration")
+		}
+
+		ch <- signals[0]
+		select {
+		case sig := <-killCh:
+			if sig != wantKill {
+				t.Fatalf("first forwarded signal = %q, want %q", sig, wantKill)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for exec_kill(%s)", wantKill)
+		}
+
+		if len(signals) > 1 {
+			ch <- signals[1]
+		}
+
+		select {
+		case res := <-resCh:
+			if res.err != nil || res.code != wantCode {
+				t.Fatalf("RunStreamExec = (%d, %v), want (%d, nil)", res.code, res.err, wantCode)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for RunStreamExec forced exit")
+		}
+	}
+
+	t.Run("double SIGINT exits 130", func(t *testing.T) {
+		runCase(t, []os.Signal{os.Interrupt, os.Interrupt}, "SIGINT", 130)
+	})
+	t.Run("SIGTERM exits 143", func(t *testing.T) {
+		runCase(t, []os.Signal{syscall.SIGTERM}, "SIGTERM", 143)
+	})
+}
+
+func TestExecFallbackTimerRestoreTerminalNoRace(t *testing.T) {
+	origDelay := execFallbackDelay
+	defer func() {
+		execFallbackDelay = origDelay
+	}()
+	execFallbackDelay = 5 * time.Millisecond
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/terminal/exec-ws" {
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := protocol.Accept(w, r, false)
+		if err != nil {
+			return
+		}
+		defer conn.Close(1000, "")
+		_, _, _ = conn.ReadMessage(r.Context())
+		// Legacy hub: omit exec_started so fallbackTimer races with exit/restoreTerminal.
+		time.Sleep(5 * time.Millisecond)
+		_ = conn.SendText(r.Context(), `{"type":"exec_exit","exitCode":0}`)
+	}))
+	defer srv.Close()
+
+	for i := 0; i < 8; i++ {
+		pr, pw := io.Pipe()
+		var out syncWriterBuffer
+		var errBuf syncWriterBuffer
+		env := &ClientEnv{
+			Server: srv.URL,
+			Key:    "k",
+			Streams: IOStreams{
+				In:  pr,
+				Out: &out,
+				Err: &errBuf,
+			},
+		}
+		code, err := RunInteractiveExec(context.Background(), env, "h1", "sh", ExecOptions{
+			Interactive: true,
+			TTY:         true,
+			TimeoutMs:   5000,
+			Mode:        "stream",
+		})
+		_ = pw.Close()
+		if err != nil || code != 0 {
+			t.Fatalf("iter %d: RunInteractiveExec = (%d, %v), want (0, nil)", i, code, err)
+		}
+	}
+}
+
+type syncWriterBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncWriterBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
 }

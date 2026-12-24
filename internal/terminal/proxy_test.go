@@ -562,6 +562,19 @@ func TestHTTPProxyTargetedCredentialStripping(t *testing.T) {
 	}
 }
 
+type dataReadMockPeer struct {
+	*mockPeer
+}
+
+func (d *dataReadMockPeer) ReadMessage(ctx context.Context) (bool, []byte, error) {
+	select {
+	case <-ctx.Done():
+		return false, nil, ctx.Err()
+	case <-d.closeCh:
+		return false, nil, io.EOF
+	}
+}
+
 func TestAgentDataChannelHeartbeatTimeout(t *testing.T) {
 	hm := NewHostManager(nil)
 	defer hm.Close()
@@ -574,7 +587,7 @@ func TestAgentDataChannelHeartbeatTimeout(t *testing.T) {
 	pb.RegisterAgentSession("hb-host", "sess-hb")
 
 	pingSeen := make(chan struct{}, 1)
-	dataPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	dataPeer := &dataReadMockPeer{mockPeer: newMockPeer(protocol.Capabilities{BinaryControl: true})}
 	dataPeer.onControl = func(ctrl map[string]any) {
 		if ctrl["type"] == "ping" {
 			select {
@@ -597,9 +610,23 @@ func TestAgentDataChannelHeartbeatTimeout(t *testing.T) {
 		t.Fatal("expected ping on idle agent-data-ws channel")
 	}
 
-	// Because mockPeer does not implement ReadMessage, wait directly for closeCh or ctx
-	_ = dataPeer.Close(websocket.StatusNormalClosure, "test done")
-	<-done
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected idle heartbeat timeout to close agent-data-ws channel")
+	}
+	if dataPeer.IsOpen() {
+		t.Fatal("expected dataPeer to be closed on idle timeout")
+	}
+	if dataPeer.closeCode != websocket.StatusGoingAway {
+		t.Fatalf("close code = %d, want %d", dataPeer.closeCode, websocket.StatusGoingAway)
+	}
+	pb.mu.Lock()
+	remaining := len(pb.hostDataChannels["hb-host"])
+	pb.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected 0 remaining hostDataChannels slots, got %d", remaining)
+	}
 }
 
 func TestHTTPProxyHeaderTimeoutAndMidStreamErrorAndWriteError(t *testing.T) {

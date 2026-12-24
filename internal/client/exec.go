@@ -227,6 +227,12 @@ func RunInteractiveExec(ctx context.Context, c *ClientEnv, hostID, fullCommand s
 	return runExecWS(ctx, c, hostID, fullCommand, opts, time.Now(), true)
 }
 
+var (
+	execSignalNotify  = signal.Notify
+	execSignalStop    = signal.Stop
+	execFallbackDelay = 3 * time.Second
+)
+
 func runExecWS(
 	ctx context.Context,
 	c *ClientEnv,
@@ -329,8 +335,8 @@ func runExecWS(
 		sigForceClosed bool
 	)
 	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
+	execSignalNotify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer execSignalStop(sigCh)
 
 	go func() {
 		sigintCount := 0
@@ -487,7 +493,7 @@ func runExecWS(
 	}
 
 	// 3s fallback for legacy Hubs that omit exec_started
-	fallbackTimer := time.AfterFunc(3*time.Second, func() {
+	fallbackTimer := time.AfterFunc(execFallbackDelay, func() {
 		select {
 		case <-wsCtx.Done():
 			return
