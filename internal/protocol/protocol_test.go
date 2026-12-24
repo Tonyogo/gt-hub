@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -216,7 +217,9 @@ func TestWebSocketWrapperRoundTrip(t *testing.T) {
 				return
 			}
 			defer conn.Close(websocket.StatusNormalClosure, "done")
-			conn.BinaryControl = true
+			caps := conn.Caps()
+			caps.BinaryControl = true
+			conn.SetCaps(caps)
 
 			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 			defer cancel()
@@ -272,4 +275,51 @@ func TestWebSocketWrapperRoundTrip(t *testing.T) {
 		cancel()
 		srv.Close()
 	}
+}
+
+func TestConnCapsConcurrentAccess(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := Accept(w, r, false)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		for {
+			if _, _, err := conn.ReadMessage(ctx); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	conn, _, err := Dial(context.Background(), wsURL, nil, false)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			conn.SetCaps(Capabilities{BinaryControl: i%2 == 0, BinaryFile: i%3 == 0, FramedTerminal: i%5 == 0, ProtocolVersion: 2})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			_ = conn.Caps()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			_ = conn.SendControl(context.Background(), map[string]any{"type": "ping", "i": i}, "id1")
+		}
+	}()
+	wg.Wait()
 }

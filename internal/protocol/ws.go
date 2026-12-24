@@ -12,12 +12,11 @@ import (
 const defaultWSReadLimit = 16 * 1024 * 1024
 
 type Conn struct {
-	ws             *websocket.Conn
-	writeMu        sync.Mutex
-	BinaryControl  bool
-	BinaryFile     bool
-	FramedTerminal bool
-	ProtocolVersion int
+	ws      *websocket.Conn
+	writeMu sync.Mutex
+
+	capsMu sync.RWMutex
+	caps   Capabilities
 }
 
 func compressionMode(deflate bool) websocket.CompressionMode {
@@ -39,8 +38,8 @@ func Dial(ctx context.Context, rawURL string, headers http.Header, deflate bool)
 	}
 	ws.SetReadLimit(defaultWSReadLimit)
 	return &Conn{
-		ws:              ws,
-		ProtocolVersion: 1,
+		ws:   ws,
+		caps: Capabilities{ProtocolVersion: 1},
 	}, resp, nil
 }
 
@@ -56,13 +55,26 @@ func Accept(w http.ResponseWriter, r *http.Request, deflate bool) (*Conn, error)
 	}
 	ws.SetReadLimit(defaultWSReadLimit)
 	return &Conn{
-		ws:              ws,
-		ProtocolVersion: 1,
+		ws:   ws,
+		caps: Capabilities{ProtocolVersion: 1},
 	}, nil
 }
 
+func (c *Conn) Caps() Capabilities {
+	c.capsMu.RLock()
+	caps := c.caps
+	c.capsMu.RUnlock()
+	return caps
+}
+
+func (c *Conn) SetCaps(caps Capabilities) {
+	c.capsMu.Lock()
+	c.caps = caps
+	c.capsMu.Unlock()
+}
+
 func (c *Conn) SendControl(ctx context.Context, payload map[string]any, id string) error {
-	if c.BinaryControl {
+	if c.Caps().BinaryControl {
 		safeID := ClampPacketID(id)
 		pkt, err := EncodeControlJSONPacket(payload, safeID)
 		if err != nil {
@@ -99,4 +111,8 @@ func (c *Conn) ReadMessage(ctx context.Context) (bool, []byte, error) {
 
 func (c *Conn) Close(code websocket.StatusCode, reason string) error {
 	return c.ws.Close(code, reason)
+}
+
+func (c *Conn) CloseNow() error {
+	return c.ws.CloseNow()
 }

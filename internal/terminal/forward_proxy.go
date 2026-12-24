@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Tonyogo/gt-hub/internal/protocol"
 	"github.com/Tonyogo/gt-hub/internal/security"
 )
 
@@ -448,15 +449,22 @@ func (fp *HTTPForwardProxy) handleConnect(w http.ResponseWriter, r *http.Request
 
 	connectedCh := make(chan struct{})
 	closedBeforeConnect := make(chan struct{})
+	closedCh := make(chan struct{})
 	var connectOnce sync.Once
 	var cleanOnce sync.Once
 	var handle *LocalTCPStreamHandle
 
-	cleanup := func(closeSock bool) {
+	var clientWriter *protocol.AsyncWriter
+	var cleanup func(closeSock bool)
+	cleanup = func(closeSock bool) {
 		cleanOnce.Do(func() {
+			close(closedCh)
 			fp.mu.Lock()
 			delete(fp.connectConn, conn)
 			fp.mu.Unlock()
+			if clientWriter != nil {
+				clientWriter.Close(false)
+			}
 			if handle != nil {
 				handle.Close()
 			}
@@ -465,8 +473,21 @@ func (fp *HTTPForwardProxy) handleConnect(w http.ResponseWriter, r *http.Request
 			}
 		})
 	}
+	clientWriter = protocol.NewAsyncWriter(protocol.AsyncWriterOptions{
+		MaxBytes: protocol.DefaultStreamQueueMaxBytes,
+		WriteFn: func(frame protocol.AsyncFrame) error {
+			_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			_, err := conn.Write(frame.Data)
+			return err
+		},
+		OnAbort: func() {
+			_ = conn.Close()
+		},
+		OnError: func(error) {
+			cleanup(true)
+		},
+	})
 
-	var writeMu sync.Mutex
 	var established bool
 	var estMu sync.Mutex
 
@@ -483,10 +504,7 @@ func (fp *HTTPForwardProxy) handleConnect(w http.ResponseWriter, r *http.Request
 			if len(payload) == 0 {
 				return
 			}
-			writeMu.Lock()
-			_, wErr := conn.Write(payload)
-			writeMu.Unlock()
-			if wErr != nil {
+			if !clientWriter.Enqueue(protocol.AsyncFrame{Binary: true, Data: payload}) {
 				cleanup(true)
 			}
 		},
@@ -533,10 +551,7 @@ func (fp *HTTPForwardProxy) handleConnect(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	writeMu.Lock()
-	_, wErr := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
-	writeMu.Unlock()
-	if wErr != nil {
+	if !clientWriter.Enqueue(protocol.AsyncFrame{Binary: true, Data: []byte("HTTP/1.1 200 Connection Established\r\n\r\n")}) {
 		cleanup(true)
 		return
 	}
@@ -553,11 +568,12 @@ func (fp *HTTPForwardProxy) handleConnect(w http.ResponseWriter, r *http.Request
 			n, rErr := br.Read(buf)
 			if n > 0 {
 				if !sHandle.Write(buf[:n]) {
-					// Backpressure poll up to brief pause when buffered > 512 KiB
+					// Backpressure poll until buffer drains or stream closes
 					for sHandle.GetBufferedAmount() >= 128*1024 {
-						time.Sleep(10 * time.Millisecond)
-						if fp.pb == nil {
-							break
+						select {
+						case <-closedCh:
+							return
+						case <-time.After(10 * time.Millisecond):
 						}
 					}
 				}

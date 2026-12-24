@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -61,46 +62,99 @@ func RedactWSURLSecrets(rawURL string) string {
 	return u.String()
 }
 
+const wsPeerWriteTimeout = 15 * time.Second
+
+var errWSQueueOverflow = errors.New("websocket outbound queue overflow")
+
 type wsPeer struct {
 	conn     *protocol.Conn
 	caps     protocol.Capabilities
 	endpoint string
+	writer   *protocol.AsyncWriter
 
 	mu     sync.Mutex
 	closed bool
 }
 
 func newWSPeer(conn *protocol.Conn, caps protocol.Capabilities, endpoint string) *wsPeer {
-	conn.BinaryControl = caps.BinaryControl
-	conn.BinaryFile = caps.BinaryFile
-	conn.FramedTerminal = caps.FramedTerminal
-	conn.ProtocolVersion = caps.ProtocolVersion
-	return &wsPeer{
+	conn.SetCaps(caps)
+	p := &wsPeer{
 		conn:     conn,
 		caps:     caps,
 		endpoint: endpoint,
 	}
+	p.writer = protocol.NewAsyncWriter(protocol.AsyncWriterOptions{
+		MaxBytes: protocol.DefaultWSQueueMaxBytes,
+		WriteFn: func(frame protocol.AsyncFrame) error {
+			ctx, cancel := context.WithTimeout(context.Background(), wsPeerWriteTimeout)
+			defer cancel()
+			if frame.Binary {
+				return p.conn.SendBinary(ctx, frame.Data)
+			}
+			return p.conn.SendText(ctx, string(frame.Data))
+		},
+		OnAbort: func() {
+			p.forceClose()
+		},
+		OnError: func(error) {
+			p.forceClose()
+		},
+	})
+	return p
+}
+
+func (p *wsPeer) forceClose() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	p.mu.Unlock()
+	_ = p.conn.CloseNow()
+}
+
+func (p *wsPeer) enqueueFrame(ctx context.Context, frame protocol.AsyncFrame) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if !p.IsOpen() {
+		return errors.New("websocket connection closed")
+	}
+	if !p.writer.Enqueue(frame) {
+		if !p.IsOpen() {
+			return errors.New("websocket connection closed")
+		}
+		go p.forceClose()
+		return errWSQueueOverflow
+	}
+	return nil
 }
 
 func (p *wsPeer) SendControl(ctx context.Context, payload map[string]any, id string) error {
-	if ctx == nil {
-		ctx = context.Background()
+	if p.conn.Caps().BinaryControl {
+		safeID := protocol.ClampPacketID(id)
+		pkt, err := protocol.EncodeControlJSONPacket(payload, safeID)
+		if err != nil {
+			return err
+		}
+		return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: true, Data: pkt})
 	}
-	return p.conn.SendControl(ctx, payload, id)
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: false, Data: []byte(protocol.WSPrefixJSON + string(raw))})
 }
 
 func (p *wsPeer) SendBinary(ctx context.Context, payload []byte) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return p.conn.SendBinary(ctx, payload)
+	return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: true, Data: payload})
 }
 
 func (p *wsPeer) SendText(ctx context.Context, text string) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return p.conn.SendText(ctx, text)
+	return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: false, Data: []byte(text)})
 }
 
 func (p *wsPeer) ReadMessage(ctx context.Context) (bool, []byte, error) {
@@ -115,7 +169,39 @@ func (p *wsPeer) Close(code websocket.StatusCode, reason string) error {
 	}
 	p.closed = true
 	p.mu.Unlock()
+	if p.writer != nil {
+		p.writer.Close(false)
+	}
 	return p.conn.Close(code, reason)
+}
+
+func (p *wsPeer) closeWithDeadline(code websocket.StatusCode, reason string, timeout time.Duration) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	p.mu.Unlock()
+	if p.writer != nil {
+		p.writer.Close(false)
+	}
+	// coder/websocket.Close() acquires an internal closing flag via CAS, so a
+	// subsequent CloseNow() cannot interrupt an in-flight Close() handshake
+	// (which can wait up to 5s per phase). Wait up to timeout, then return.
+	// Wait briefly for the close handshake inside a goroutine; in Shutdown,
+	// we bound total wait with timeout and do not block forever on stalled peers.
+	done := make(chan struct{})
+	go func() {
+		_ = p.conn.Close(code, reason)
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
 }
 
 func (p *wsPeer) IsOpen() bool {
@@ -129,7 +215,10 @@ func (p *wsPeer) Caps() protocol.Capabilities {
 }
 
 func (p *wsPeer) BufferedAmount() int64 {
-	return 0
+	if p.writer == nil {
+		return 0
+	}
+	return p.writer.BufferedBytes()
 }
 
 type wsHub struct {
@@ -174,12 +263,19 @@ func (h *wsHub) CloseAllClients(code websocket.StatusCode, reason string) {
 
 	// Close client sockets before agent tunnels so clients receive 1001 Going Away
 	// instead of a cascading 1012 "Agent disconnected" frame.
-	for _, p := range clients {
-		_ = p.Close(code, reason)
+	closeBatch := func(batch []*wsPeer) {
+		var wg sync.WaitGroup
+		for _, p := range batch {
+			wg.Add(1)
+			go func(peer *wsPeer) {
+				defer wg.Done()
+				peer.closeWithDeadline(code, reason, 2*time.Second)
+			}(p)
+		}
+		wg.Wait()
 	}
-	for _, p := range agents {
-		_ = p.Close(code, reason)
-	}
+	closeBatch(clients)
+	closeBatch(agents)
 }
 
 func (h *wsHub) RegisterRoutes(mux *http.ServeMux) {

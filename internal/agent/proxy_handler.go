@@ -218,6 +218,8 @@ type httpProxyState struct {
 	reqID       string
 	cancel      context.CancelFunc
 	pw          *io.PipeWriter
+	reqWriter   *protocol.AsyncWriter
+	resetIdle   func()
 	isSpeedtest bool
 	aborted     atomic.Bool
 	paused      atomic.Bool
@@ -229,6 +231,7 @@ type httpProxyState struct {
 type tcpProxyState struct {
 	streamID string
 	conn     net.Conn
+	writer   *protocol.AsyncWriter
 	closed   atomic.Bool
 }
 
@@ -382,10 +385,30 @@ func (p *ProxyHandler) HandleBinaryFrame(pkt protocol.BinaryPacket) bool {
 			if p.opts.OnActivity != nil {
 				p.opts.OnActivity()
 			}
+			if st.resetIdle != nil {
+				st.resetIdle()
+			}
 			if st.isSpeedtest {
 				st.recvBytes.Add(int64(len(pkt.Payload)))
-			} else if st.pw != nil && len(pkt.Payload) > 0 {
-				_, _ = st.pw.Write(pkt.Payload)
+			} else if st.reqWriter != nil && len(pkt.Payload) > 0 {
+				if !st.reqWriter.Enqueue(protocol.AsyncFrame{Binary: true, Data: pkt.Payload}) {
+					st.aborted.Store(true)
+					st.reqWriter.Close(false)
+					if st.cancel != nil {
+						st.cancel()
+					}
+					p.mu.Lock()
+					if p.httpReqs[pkt.ID] == st {
+						delete(p.httpReqs, pkt.ID)
+					}
+					p.mu.Unlock()
+					p.sendControl(map[string]any{
+						"type":  "proxy_http_end",
+						"reqId": pkt.ID,
+						"error": "Request body buffer overflow",
+						"code":  "ENOBUFS",
+					}, pkt.ID)
+				}
 			}
 		}
 		return true
@@ -398,8 +421,23 @@ func (p *ProxyHandler) HandleBinaryFrame(pkt protocol.BinaryPacket) bool {
 			if p.opts.OnActivity != nil {
 				p.opts.OnActivity()
 			}
-			if len(pkt.Payload) > 0 {
-				_, _ = st.conn.Write(pkt.Payload)
+			if len(pkt.Payload) > 0 && st.writer != nil {
+				if !st.writer.Enqueue(protocol.AsyncFrame{Binary: true, Data: pkt.Payload}) {
+					st.closed.Store(true)
+					st.writer.Close(false)
+					_ = st.conn.Close()
+					p.mu.Lock()
+					if p.tcpSockets[pkt.ID] == st {
+						delete(p.tcpSockets, pkt.ID)
+					}
+					p.mu.Unlock()
+					p.sendControl(map[string]any{
+						"type":     "proxy_tcp_close",
+						"streamId": pkt.ID,
+						"error":    "TCP stream buffer overflow",
+						"code":     "ENOBUFS",
+					}, pkt.ID)
+				}
 			}
 		}
 		return true
@@ -437,6 +475,16 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 	}
 
 	p.mu.Lock()
+	if _, dup := p.httpReqs[reqID]; dup {
+		p.mu.Unlock()
+		p.sendControl(map[string]any{
+			"type":  "proxy_http_end",
+			"reqId": reqID,
+			"error": "Duplicate proxy reqId",
+			"code":  "EEXIST",
+		}, reqID)
+		return
+	}
 	active := len(p.httpReqs) + len(p.tcpSockets)
 	p.mu.Unlock()
 	if active >= p.maxConcurrent {
@@ -479,18 +527,47 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	idleDur := time.Duration(timeoutMs) * time.Millisecond
+	var timedOut atomic.Bool
+	idleTimer := time.AfterFunc(idleDur, func() {
+		timedOut.Store(true)
+		cancel()
+	})
+	resetIdle := func() {
+		if !timedOut.Load() {
+			idleTimer.Reset(idleDur)
+		}
+	}
 	var bodyReader io.Reader
 	var pw *io.PipeWriter
+	var reqWriter *protocol.AsyncWriter
 	if !bodyEnd {
 		var pr *io.PipeReader
 		pr, pw = io.Pipe()
 		bodyReader = pr
+		reqWriter = protocol.NewAsyncWriter(protocol.AsyncWriterOptions{
+			MaxBytes: protocol.DefaultStreamQueueMaxBytes,
+			WriteFn: func(frame protocol.AsyncFrame) error {
+				_, err := pw.Write(frame.Data)
+				return err
+			},
+			OnAbort: func() {
+				_ = pw.CloseWithError(io.ErrClosedPipe)
+			},
+			OnError: func(err error) {
+				_ = pw.CloseWithError(err)
+			},
+		})
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
 	if err != nil {
+		idleTimer.Stop()
 		cancel()
+		if reqWriter != nil {
+			reqWriter.Close(false)
+		}
 		if pw != nil {
 			_ = pw.Close()
 		}
@@ -523,12 +600,32 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 	}
 
 	st := &httpProxyState{
-		reqID:    reqID,
-		cancel:   cancel,
-		pw:       pw,
-		resumeCh: make(chan struct{}, 1),
+		reqID:     reqID,
+		cancel:    cancel,
+		pw:        pw,
+		reqWriter: reqWriter,
+		resetIdle: resetIdle,
+		resumeCh:  make(chan struct{}, 1),
 	}
 	p.mu.Lock()
+	if _, dup := p.httpReqs[reqID]; dup {
+		p.mu.Unlock()
+		idleTimer.Stop()
+		cancel()
+		if reqWriter != nil {
+			reqWriter.Close(false)
+		}
+		if pw != nil {
+			_ = pw.Close()
+		}
+		p.sendControl(map[string]any{
+			"type":  "proxy_http_end",
+			"reqId": reqID,
+			"error": "Duplicate proxy reqId",
+			"code":  "EEXIST",
+		}, reqID)
+		return
+	}
 	p.httpReqs[reqID] = st
 	p.mu.Unlock()
 
@@ -539,12 +636,18 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 
 	go func() {
 		defer func() {
+			idleTimer.Stop()
 			cancel()
+			if reqWriter != nil {
+				reqWriter.Close(false)
+			}
 			if pw != nil {
 				_ = pw.Close()
 			}
 			p.mu.Lock()
-			delete(p.httpReqs, reqID)
+			if p.httpReqs[reqID] == st {
+				delete(p.httpReqs, reqID)
+			}
 			p.mu.Unlock()
 		}()
 
@@ -554,7 +657,7 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 				return
 			}
 			code := "ECONNRESET"
-			if ctx.Err() == context.DeadlineExceeded {
+			if timedOut.Load() || ctx.Err() == context.DeadlineExceeded {
 				code = "ETIMEDOUT"
 			}
 			p.sendControl(map[string]any{
@@ -567,6 +670,7 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 		}
 		defer resp.Body.Close()
 
+		resetIdle()
 		if p.opts.OnActivity != nil {
 			p.opts.OnActivity()
 		}
@@ -603,6 +707,7 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 			}
 			n, rErr := resp.Body.Read(buf)
 			if n > 0 {
+				resetIdle()
 				if p.opts.OnActivity != nil {
 					p.opts.OnActivity()
 				}
@@ -618,11 +723,15 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 						"reqId": reqID,
 					}, reqID)
 				} else if !st.aborted.Load() {
+					code := "ECONNRESET"
+					if timedOut.Load() {
+						code = "ETIMEDOUT"
+					}
 					p.sendControl(map[string]any{
 						"type":  "proxy_http_end",
 						"reqId": reqID,
 						"error": rErr.Error(),
-						"code":  "ECONNRESET",
+						"code":  code,
 					}, reqID)
 				}
 				return
@@ -773,7 +882,15 @@ func (p *ProxyHandler) handleHTTPReqEnd(msg map[string]any) {
 		}, reqID)
 		return
 	}
-	if st.pw != nil {
+	if st.reqWriter != nil {
+		go func(w *protocol.AsyncWriter, pw *io.PipeWriter) {
+			w.Close(true)
+			w.Wait()
+			if pw != nil {
+				_ = pw.Close()
+			}
+		}(st.reqWriter, st.pw)
+	} else if st.pw != nil {
 		_ = st.pw.Close()
 	}
 }
@@ -862,6 +979,22 @@ func (p *ProxyHandler) handleTCPConnect(msg map[string]any) {
 			streamID: streamID,
 			conn:     conn,
 		}
+		st.writer = protocol.NewAsyncWriter(protocol.AsyncWriterOptions{
+			MaxBytes: protocol.DefaultStreamQueueMaxBytes,
+			WriteFn: func(frame protocol.AsyncFrame) error {
+				_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+				_, err := conn.Write(frame.Data)
+				return err
+			},
+			OnAbort: func() {
+				st.closed.Store(true)
+				_ = conn.Close()
+			},
+			OnError: func(error) {
+				st.closed.Store(true)
+				_ = conn.Close()
+			},
+		})
 		p.mu.Lock()
 		p.tcpSockets[streamID] = st
 		p.mu.Unlock()
@@ -894,6 +1027,9 @@ func (p *ProxyHandler) handleTCPConnect(msg map[string]any) {
 			delete(p.tcpSockets, streamID)
 		}
 		p.mu.Unlock()
+		if st.writer != nil {
+			st.writer.Close(false)
+		}
 		_ = conn.Close()
 
 		if stillActive && !st.closed.Load() {
@@ -915,6 +1051,9 @@ func (p *ProxyHandler) handleTCPClose(msg map[string]any) {
 	p.mu.Unlock()
 	if st != nil {
 		st.closed.Store(true)
+		if st.writer != nil {
+			st.writer.Close(false)
+		}
 		_ = st.conn.Close()
 	}
 }

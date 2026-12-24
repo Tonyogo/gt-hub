@@ -351,7 +351,7 @@ func (r *agentRunner) sendBinary(pkt []byte) {
 
 func (r *agentRunner) sendMainTerminalChunk(c *protocol.Conn, chunk []byte) error {
 	payload := chunk
-	if c.FramedTerminal {
+	if c.Caps().FramedTerminal {
 		var err error
 		payload, err = protocol.EncodeBinaryPacket(protocol.MsgTerminalRaw, "main", chunk)
 		if err != nil {
@@ -681,7 +681,7 @@ func (r *agentRunner) handleWSFrame(
 					HandleFileRPC(reqCtrl, pkt.RawData, FileRPCOptions{
 						DefaultPermissionMode: r.permMode,
 						DefaultWorkspace:      r.opts.Workspace,
-						BinaryFile:            conn.BinaryFile,
+						BinaryFile:            conn.Caps().BinaryFile,
 						SendControl: func(msg map[string]any, id string) {
 							r.sendControl(msg, id)
 						},
@@ -727,7 +727,7 @@ func (r *agentRunner) handleWSFrame(
 				}
 			}
 		}
-		if control == nil && conn.FramedTerminal {
+		if control == nil && conn.Caps().FramedTerminal {
 			return nil
 		}
 	}
@@ -781,15 +781,17 @@ func (r *agentRunner) handleWSFrame(
 		}
 		r.mu.Lock()
 		if caps, ok := control["capabilities"].(map[string]any); ok {
+			cur := conn.Caps()
 			if b, ok := caps["binaryControl"].(bool); ok {
-				conn.BinaryControl = b
+				cur.BinaryControl = b
 			}
 			if b, ok := caps["binaryFile"].(bool); ok {
-				conn.BinaryFile = b
+				cur.BinaryFile = b
 			}
 			if b, ok := caps["framedTerminal"].(bool); ok {
-				conn.FramedTerminal = b
+				cur.FramedTerminal = b
 			}
+			conn.SetCaps(cur)
 		}
 		r.handshakeSettled = true
 		cols, rows := r.ptyCols, r.ptyRows
@@ -811,7 +813,7 @@ func (r *agentRunner) handleWSFrame(
 			if count > 16 {
 				count = 16
 			}
-			r.openDataChannels(connCtx, sessionID, count, conn.BinaryControl)
+			r.openDataChannels(connCtx, sessionID, count, conn.Caps().BinaryControl)
 		}
 
 	case "file_rpc":
@@ -828,7 +830,7 @@ func (r *agentRunner) handleWSFrame(
 				DefaultPermissionMode: r.permMode,
 				DefaultWorkspace:      r.opts.Workspace,
 				TrustCallerPolicy:     false,
-				BinaryFile:            conn.BinaryFile,
+				BinaryFile:            conn.Caps().BinaryFile,
 				SendControl:           func(msg map[string]any, id string) { r.sendControl(msg, id) },
 				SendBinary:            func(b []byte) { r.sendBinary(b) },
 				OnActivity:            func() { r.lastPong.Store(time.Now().UnixMilli()) },
@@ -1010,7 +1012,9 @@ func (r *agentRunner) runDataChannel(ctx context.Context, sessionID, channelID s
 	if err != nil {
 		return
 	}
-	dc.BinaryControl = binaryControl
+	dcCaps := dc.Caps()
+	dcCaps.BinaryControl = binaryControl
+	dc.SetCaps(dcCaps)
 
 	r.mu.Lock()
 	r.dataConns = append(r.dataConns, dc)

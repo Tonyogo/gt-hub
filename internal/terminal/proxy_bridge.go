@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -210,6 +211,8 @@ type ProxyBridge struct {
 
 	mu                   sync.Mutex
 	hubSecretKey         string
+	dataHBInterval       time.Duration
+	dataHBTimeout        time.Duration
 	activeHTTPRequests   map[string]*activeHTTPRequestState
 	hostToHTTPRequests   map[string]map[string]bool
 	activeTCPStreams     map[string]*activeTCPStreamState
@@ -414,6 +417,40 @@ func (pb *ProxyBridge) HandleAgentDataConnection(ctx context.Context, conn PeerC
 
 	defer pb.handleAgentDataChannelDisconnected(ch)
 
+	hbInterval := pb.dataHBInterval
+	if hbInterval <= 0 {
+		hbInterval = dataChannelHeartbeatInterval
+	}
+	hbTimeout := pb.dataHBTimeout
+	if hbTimeout <= 0 {
+		hbTimeout = dataChannelHeartbeatTimeout
+	}
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixMilli())
+	hbDone := make(chan struct{})
+	defer close(hbDone)
+	go func() {
+		ticker := time.NewTicker(hbInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbDone:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				idle := time.Since(time.UnixMilli(lastActivity.Load()))
+				if idle > hbTimeout {
+					_ = conn.Close(websocket.StatusGoingAway, "Data channel heartbeat timeout")
+					return
+				}
+				if idle >= hbInterval {
+					_ = conn.SendControl(ctx, map[string]any{"type": "ping"}, canonicalHostID)
+				}
+			}
+		}
+	}()
+
 	reader, ok := conn.(interface {
 		ReadMessage(context.Context) (bool, []byte, error)
 	})
@@ -427,6 +464,7 @@ func (pb *ProxyBridge) HandleAgentDataConnection(ctx context.Context, conn PeerC
 		if err != nil {
 			return
 		}
+		lastActivity.Store(time.Now().UnixMilli())
 		pb.dispatchAgentDataMessage(canonicalHostID, conn, isBinary, data)
 	}
 }
@@ -950,6 +988,18 @@ func (pb *ProxyBridge) HandleHTTPProxyRequest(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	var abortOnce sync.Once
+	sendAbort := func() {
+		abortOnce.Do(func() {
+			if targetAgent.IsOpen() {
+				_ = targetAgent.SendControl(context.Background(), map[string]any{
+					"type":  "proxy_http_abort",
+					"reqId": reqID,
+				}, canonicalHostID)
+			}
+		})
+	}
+
 	// Stream request body if present
 	if !isBodyless && r.Body != nil {
 		go func() {
@@ -957,6 +1007,15 @@ func (pb *ProxyBridge) HandleHTTPProxyRequest(w http.ResponseWriter, r *http.Req
 			for {
 				n, readErr := r.Body.Read(buf)
 				if n > 0 {
+					for targetAgent.BufferedAmount() > proxyHighWaterMarkBytes {
+						pb.mu.Lock()
+						_, active := pb.activeHTTPRequests[reqID]
+						pb.mu.Unlock()
+						if !active || !targetAgent.IsOpen() || r.Context().Err() != nil {
+							return
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
 					pb.mu.Lock()
 					_, active := pb.activeHTTPRequests[reqID]
 					pb.mu.Unlock()
@@ -985,15 +1044,24 @@ func (pb *ProxyBridge) HandleHTTPProxyRequest(w http.ResponseWriter, r *http.Req
 		}()
 	}
 
-	// Wait for response headers or request cancellation
+	// Wait for response headers, timeout, or request cancellation
+	headerTimeout := time.Duration(opts.TimeoutMs) * time.Millisecond
+	if headerTimeout <= 0 {
+		headerTimeout = 60 * time.Second
+	}
+	headerTimer := time.NewTimer(headerTimeout)
+	defer headerTimer.Stop()
+
 	select {
 	case <-r.Context().Done():
-		if targetAgent.IsOpen() {
-			_ = targetAgent.SendControl(context.Background(), map[string]any{
-				"type":  "proxy_http_abort",
-				"reqId": reqID,
-			}, canonicalHostID)
-		}
+		sendAbort()
+		return
+	case <-headerTimer.C:
+		sendAbort()
+		writeProxyJSON(w, http.StatusGatewayTimeout, map[string]any{
+			"error": fmt.Sprintf("Proxy upstream header timeout after %dms", headerTimeout.Milliseconds()),
+			"code":  "ETIMEDOUT",
+		})
 		return
 	case err := <-state.headersErr:
 		status := http.StatusBadGateway
@@ -1032,17 +1100,12 @@ func (pb *ProxyBridge) HandleHTTPProxyRequest(w http.ResponseWriter, r *http.Req
 
 	stopCancel := context.AfterFunc(r.Context(), func() {
 		state.closeReader()
-		if targetAgent.IsOpen() {
-			_ = targetAgent.SendControl(context.Background(), map[string]any{
-				"type":  "proxy_http_abort",
-				"reqId": reqID,
-			}, canonicalHostID)
-		}
+		sendAbort()
 	})
 	defer stopCancel()
 
 	for {
-		chunk, done, shouldResume, resumeAgent, _ := state.nextChunk()
+		chunk, done, shouldResume, resumeAgent, chunkErr := state.nextChunk()
 		if shouldResume && resumeAgent != nil && resumeAgent.IsOpen() {
 			go func(p PeerConn) {
 				_ = p.SendControl(context.Background(), map[string]any{"type": "proxy_http_resume", "reqId": reqID}, canonicalHostID)
@@ -1050,11 +1113,16 @@ func (pb *ProxyBridge) HandleHTTPProxyRequest(w http.ResponseWriter, r *http.Req
 		}
 		if len(chunk) > 0 {
 			if _, wErr := w.Write(chunk); wErr != nil {
+				sendAbort()
 				return
 			}
 			if flusher != nil {
 				flusher.Flush()
 			}
+		}
+		if chunkErr != nil {
+			sendAbort()
+			panic(http.ErrAbortHandler)
 		}
 		if done {
 			return

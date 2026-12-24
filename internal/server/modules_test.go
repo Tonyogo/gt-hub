@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -524,5 +525,70 @@ func TestParseTrustProxyConfigAndHops(t *testing.T) {
 		if got := ExtractClientIPWithHops(req, true, tc.hops); got != tc.want {
 			t.Fatalf("hops=%d got %q, want %q", tc.hops, got, tc.want)
 		}
+	}
+}
+
+func TestReleaseServiceInvalidManifestTTLFallsBack(t *testing.T) {
+	for _, raw := range []string{"abc", "-5"} {
+		t.Setenv("GT_CLIENT_MANIFEST_TTL_MS", raw)
+		rs := NewReleaseService(ReleaseOptions{CacheDir: t.TempDir()})
+		if rs.manifestTTL != defaultManifestTTL {
+			t.Fatalf("GT_CLIENT_MANIFEST_TTL_MS=%q got %v, want %v", raw, rs.manifestTTL, defaultManifestTTL)
+		}
+	}
+}
+
+func TestReleaseServiceSingleflightSurvivesCallerCancel(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	rs := NewReleaseService(ReleaseOptions{
+		CacheDir: t.TempDir(),
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+				return &http.Response{
+					StatusCode: 302,
+					Header:     http.Header{"Location": {"https://github.com/Tonyogo/gt-hub/releases/tag/v1.9.9"}},
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			}),
+		},
+	})
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	errACh := make(chan error, 1)
+	go func() {
+		_, err := rs.ResolveLatestManifest(ctxA)
+		errACh <- err
+	}()
+	<-started
+
+	resBCh := make(chan *ReleaseManifest, 1)
+	errBCh := make(chan error, 1)
+	go func() {
+		m, err := rs.ResolveLatestManifest(context.Background())
+		resBCh <- m
+		errBCh <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancelA()
+
+	if err := <-errACh; err != context.Canceled {
+		t.Fatalf("caller A err = %v, want context.Canceled", err)
+	}
+	close(release)
+	if err := <-errBCh; err != nil {
+		t.Fatalf("caller B err = %v", err)
+	}
+	if m := <-resBCh; m == nil || m.Tag != "v1.9.9" {
+		t.Fatalf("caller B manifest = %+v, want v1.9.9", m)
 	}
 }

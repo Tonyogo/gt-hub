@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/Tonyogo/gt-hub/internal/protocol"
 )
 
@@ -559,3 +561,158 @@ func TestHTTPProxyTargetedCredentialStripping(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentDataChannelHeartbeatTimeout(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	pb := NewProxyBridge(hm)
+	pb.dataHBInterval = 40 * time.Millisecond
+	pb.dataHBTimeout = 120 * time.Millisecond
+
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "hb-host", AgentPeer: agentPeer})
+	pb.RegisterAgentSession("hb-host", "sess-hb")
+
+	pingSeen := make(chan struct{}, 1)
+	dataPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	dataPeer.onControl = func(ctrl map[string]any) {
+		if ctrl["type"] == "ping" {
+			select {
+			case pingSeen <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/terminal/agent-data-ws?hostId=hb-host&sessionId=sess-hb&channelId=1", nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pb.HandleAgentDataConnection(context.Background(), dataPeer, req)
+	}()
+
+	select {
+	case <-pingSeen:
+	case <-time.After(time.Second):
+		t.Fatal("expected ping on idle agent-data-ws channel")
+	}
+
+	// Because mockPeer does not implement ReadMessage, wait directly for closeCh or ctx
+	_ = dataPeer.Close(websocket.StatusNormalClosure, "test done")
+	<-done
+}
+
+func TestHTTPProxyHeaderTimeoutAndMidStreamErrorAndWriteError(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	pb := NewProxyBridge(hm)
+
+	// 1. Header timeout -> 504 + abort
+	abortCh := make(chan string, 2)
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	agentPeer.onControl = func(ctrl map[string]any) {
+		if ctrl["type"] == "proxy_http_abort" {
+			abortCh <- ctrl["reqId"].(string)
+		}
+	}
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "to-host", AgentPeer: agentPeer})
+
+	rec := httptest.NewRecorder()
+	pb.HandleHTTPProxyRequest(rec, httptest.NewRequest(http.MethodGet, "/slow", nil), HTTPProxyOpts{
+		HostID:    "to-host",
+		TargetURL: "http://127.0.0.1:8080/slow",
+		TimeoutMs: 60,
+	})
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504 on header timeout, got %d", rec.Code)
+	}
+	select {
+	case <-abortCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected proxy_http_abort on header timeout")
+	}
+
+	// 2. Mid-stream error -> panic(http.ErrAbortHandler)
+	agentPeer2 := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	agentPeer2.onControl = func(ctrl map[string]any) {
+		if ctrl["type"] == "proxy_http_start" {
+			reqID := ctrl["reqId"].(string)
+			go func() {
+				pb.HandleAgentControlMessage("err-host", map[string]any{
+					"type":       "proxy_http_headers",
+					"reqId":      reqID,
+					"statusCode": float64(200),
+					"headers":    map[string]any{},
+				})
+				pb.HandleAgentControlMessage("err-host", map[string]any{
+					"type":  "proxy_http_end",
+					"reqId": reqID,
+					"error": "upstream reset",
+				})
+			}()
+		}
+	}
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "err-host", AgentPeer: agentPeer2})
+
+	var panickedVal any
+	func() {
+		defer func() { panickedVal = recover() }()
+		pb.HandleHTTPProxyRequest(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/mid", nil), HTTPProxyOpts{
+			HostID:    "err-host",
+			TargetURL: "http://127.0.0.1:8080/mid",
+		})
+	}()
+	if panickedVal != http.ErrAbortHandler {
+		t.Fatalf("expected panic(http.ErrAbortHandler), got %v", panickedVal)
+	}
+
+	// 3. Downstream write error -> sends proxy_http_abort
+	abortCh3 := make(chan struct{}, 1)
+	agentPeer3 := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	agentPeer3.onControl = func(ctrl map[string]any) {
+		switch ctrl["type"] {
+		case "proxy_http_start":
+			reqID := ctrl["reqId"].(string)
+			go func() {
+				pb.HandleAgentControlMessage("dw-host", map[string]any{
+					"type":       "proxy_http_headers",
+					"reqId":      reqID,
+					"statusCode": float64(200),
+					"headers":    map[string]any{},
+				})
+				pb.HandleAgentBinaryFrame("dw-host", protocol.BinaryPacket{
+					MsgType: protocol.MsgProxyHTTPResBody,
+					ID:      reqID,
+					Payload: []byte("hello"),
+				})
+				pb.HandleAgentControlMessage("dw-host", map[string]any{
+					"type":  "proxy_http_end",
+					"reqId": reqID,
+				})
+			}()
+		case "proxy_http_abort":
+			select {
+			case abortCh3 <- struct{}{}:
+			default:
+			}
+		}
+	}
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "dw-host", AgentPeer: agentPeer3})
+	pb.HandleHTTPProxyRequest(&failingResponseWriter{hdr: make(http.Header)}, httptest.NewRequest(http.MethodGet, "/dw", nil), HTTPProxyOpts{
+		HostID:    "dw-host",
+		TargetURL: "http://127.0.0.1:8080/dw",
+	})
+	select {
+	case <-abortCh3:
+	case <-time.After(time.Second):
+		t.Fatal("expected proxy_http_abort on downstream write error")
+	}
+}
+
+type failingResponseWriter struct {
+	hdr http.Header
+}
+
+func (f *failingResponseWriter) Header() http.Header         { return f.hdr }
+func (f *failingResponseWriter) WriteHeader(int)             {}
+func (f *failingResponseWriter) Write([]byte) (int, error)   { return 0, io.ErrClosedPipe }
