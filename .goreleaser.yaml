@@ -6,7 +6,7 @@ before:
   hooks:
     - npm --prefix frontend ci --no-audit --no-fund
     - npm --prefix frontend run build
-    - sh -c 'rm -rf internal/web/dist && cp -R dist/frontend internal/web/dist'
+    - sh -c 'rm -rf internal/web/dist && cp -R dist/frontend internal/web/dist && rm -rf dist/frontend && { rmdir dist 2>/dev/null || true; }'
 
 builds:
   - id: gt
