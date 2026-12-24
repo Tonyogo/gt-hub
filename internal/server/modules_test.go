@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -436,4 +437,158 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+func TestPortProxyStripsAdminKeyAndValidatesHost(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string
+		ok   bool
+	}{
+		{"", "127.0.0.1", true},
+		{"127.0.0.1", "127.0.0.1", true},
+		{"::1", "[::1]", true},
+		{"[::1]", "[::1]", true},
+		{"example.com", "example.com", true},
+		{"evil.com:80#", "", false},
+		{"a/b", "", false},
+		{"a@b", "", false},
+		{"a?b", "", false},
+		{"a b", "", false},
+	} {
+		got, err := validateProxyTargetHost(tc.raw)
+		if tc.ok && (err != nil || got != tc.want) {
+			t.Fatalf("validateProxyTargetHost(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+		}
+		if !tc.ok && err == nil {
+			t.Fatalf("validateProxyTargetHost(%q) expected error, got %q", tc.raw, got)
+		}
+	}
+}
+
+func TestScriptServiceRejectsEscapingSymlink(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside.sh")
+	if err := os.WriteFile(outside, []byte("#!/bin/sh\necho keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "evil.sh")
+	if err := os.Symlink(outside, linkPath); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	svc := NewScriptService(dir)
+	if _, err := svc.Get("evil.sh"); err == nil {
+		t.Fatal("expected Get to reject symlink")
+	}
+	if _, err := svc.Save("evil.sh", "overwritten"); err == nil {
+		t.Fatal("expected Save to reject symlink")
+	}
+	if err := svc.Delete("evil.sh"); err == nil {
+		t.Fatal("expected Delete to reject symlink")
+	}
+	got, err := os.ReadFile(outside)
+	if err != nil || !strings.Contains(string(got), "echo keep") {
+		t.Fatalf("outside file mutated: %q (%v)", string(got), err)
+	}
+}
+
+func TestParseTrustProxyConfigAndHops(t *testing.T) {
+	for _, raw := range []string{"", "false", "FALSE", "0", "no", "off", "none", "-1", "garbage"} {
+		enabled, hops := ParseTrustProxyConfig(raw)
+		if enabled || hops != 0 {
+			t.Fatalf("ParseTrustProxyConfig(%q) = (%v, %d), want (false, 0)", raw, enabled, hops)
+		}
+	}
+	if enabled, hops := ParseTrustProxyConfig("true"); !enabled || hops != 0 {
+		t.Fatalf("ParseTrustProxyConfig(true) = (%v, %d), want (true, 0)", enabled, hops)
+	}
+	if enabled, hops := ParseTrustProxyConfig("1"); !enabled || hops != 1 {
+		t.Fatalf("ParseTrustProxyConfig(1) = (%v, %d), want (true, 1)", enabled, hops)
+	}
+	if enabled, hops := ParseTrustProxyConfig("2"); !enabled || hops != 2 {
+		t.Fatalf("ParseTrustProxyConfig(2) = (%v, %d), want (true, 2)", enabled, hops)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "10.0.0.99:1234"
+	req.Header.Set("X-Forwarded-For", "1.1.1.1, 2.2.2.2, 3.3.3.3")
+	for _, tc := range []struct {
+		hops int
+		want string
+	}{
+		{1, "3.3.3.3"},
+		{2, "2.2.2.2"},
+		{5, "1.1.1.1"},
+		{0, "1.1.1.1"},
+	} {
+		if got := ExtractClientIPWithHops(req, true, tc.hops); got != tc.want {
+			t.Fatalf("hops=%d got %q, want %q", tc.hops, got, tc.want)
+		}
+	}
+}
+
+func TestReleaseServiceInvalidManifestTTLFallsBack(t *testing.T) {
+	for _, raw := range []string{"abc", "-5"} {
+		t.Setenv("GT_CLIENT_MANIFEST_TTL_MS", raw)
+		rs := NewReleaseService(ReleaseOptions{CacheDir: t.TempDir()})
+		if rs.manifestTTL != defaultManifestTTL {
+			t.Fatalf("GT_CLIENT_MANIFEST_TTL_MS=%q got %v, want %v", raw, rs.manifestTTL, defaultManifestTTL)
+		}
+	}
+}
+
+func TestReleaseServiceSingleflightSurvivesCallerCancel(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	rs := NewReleaseService(ReleaseOptions{
+		CacheDir: t.TempDir(),
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+				return &http.Response{
+					StatusCode: 302,
+					Header:     http.Header{"Location": {"https://github.com/Tonyogo/gt-hub/releases/tag/v1.9.9"}},
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			}),
+		},
+	})
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	errACh := make(chan error, 1)
+	go func() {
+		_, err := rs.ResolveLatestManifest(ctxA)
+		errACh <- err
+	}()
+	<-started
+
+	resBCh := make(chan *ReleaseManifest, 1)
+	errBCh := make(chan error, 1)
+	go func() {
+		m, err := rs.ResolveLatestManifest(context.Background())
+		resBCh <- m
+		errBCh <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancelA()
+
+	if err := <-errACh; err != context.Canceled {
+		t.Fatalf("caller A err = %v, want context.Canceled", err)
+	}
+	close(release)
+	if err := <-errBCh; err != nil {
+		t.Fatalf("caller B err = %v", err)
+	}
+	if m := <-resBCh; m == nil || m.Tag != "v1.9.9" {
+		t.Fatalf("caller B manifest = %+v, want v1.9.9", m)
+	}
 }

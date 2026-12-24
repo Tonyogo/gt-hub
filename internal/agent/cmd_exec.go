@@ -36,6 +36,12 @@ func HandleCmdExec(control map[string]any, tm *TaskManager, sendControl func(map
 		reply(false, nil, "TaskManager is not initialized")
 		return
 	}
+	if taskID != "" {
+		if err := validateTaskID(taskID); err != nil {
+			reply(false, nil, err.Error())
+			return
+		}
+	}
 
 	switch action {
 	case "start":

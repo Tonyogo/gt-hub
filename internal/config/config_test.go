@@ -231,3 +231,37 @@ func TestLoadHubConfig(t *testing.T) {
 		t.Fatalf("invalid TZ gave %q, want Asia/Shanghai", cfg3.TimeZone)
 	}
 }
+
+func TestConfigStoreLoadPreservesCorruptFileAndSaveAtomic0600(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+	if err := os.WriteFile(store.ConfigFile(), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Load(); err == nil {
+		t.Fatal("expected error on corrupt config.json")
+	}
+	raw, err := os.ReadFile(store.ConfigFile())
+	if err != nil || string(raw) != "{corrupt" {
+		t.Fatalf("corrupt file was overwritten: %q (%v)", string(raw), err)
+	}
+
+	dir2 := t.TempDir()
+	store2 := NewStore(dir2)
+	if err := store2.Save(map[string]any{"machineId": "abc123"}); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		st, err := os.Stat(store2.ConfigFile())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != 0o600 {
+			t.Fatalf("config mode = %o, want 0600", st.Mode().Perm())
+		}
+	}
+	entries, err := os.ReadDir(dir2)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected only config.json, got %+v (%v)", entries, err)
+	}
+}

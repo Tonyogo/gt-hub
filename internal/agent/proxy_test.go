@@ -329,3 +329,202 @@ func TestProxyHandlerTCPPingProbeAndDisabled(t *testing.T) {
 		t.Fatalf("expected EACCES rejections when disabled, got %+v", disabledMsgs)
 	}
 }
+
+func TestAgentProxyHandlerStalledStreamDoesNotBlockReadLoop(t *testing.T) {
+	var mu sync.Mutex
+	var ctrls []map[string]any
+	ph := NewProxyHandler(ProxyHandlerOptions{
+		Enabled: true,
+		SendControl: func(msg map[string]any, id string) {
+			mu.Lock()
+			ctrls = append(ctrls, msg)
+			mu.Unlock()
+		},
+	})
+
+	// Insert an HTTP req with an unread io.Pipe
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+	w := protocol.NewAsyncWriter(protocol.AsyncWriterOptions{
+		MaxBytes: protocol.DefaultStreamQueueMaxBytes,
+		WriteFn: func(frame protocol.AsyncFrame) error {
+			_, err := pw.Write(frame.Data)
+			return err
+		},
+		OnAbort: func() { _ = pw.CloseWithError(io.ErrClosedPipe) },
+	})
+	st := &httpProxyState{
+		reqID:     "stalled-1",
+		pw:        pw,
+		reqWriter: w,
+		cancel:    func() {},
+		resumeCh:  make(chan struct{}, 1),
+	}
+	ph.mu.Lock()
+	ph.httpReqs["stalled-1"] = st
+	ph.mu.Unlock()
+
+	start := time.Now()
+	chunk := bytes.Repeat([]byte("X"), 512*1024)
+	for i := 0; i < 12; i++ {
+		ph.HandleBinaryFrame(protocol.BinaryPacket{
+			MsgType: protocol.MsgProxyHTTPReqBody,
+			ID:      "stalled-1",
+			Payload: chunk,
+		})
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("HandleBinaryFrame blocked for %v on stalled pipe", elapsed)
+	}
+	mu.Lock()
+	sawOverflow := false
+	for _, m := range ctrls {
+		if m["type"] == "proxy_http_end" && m["code"] == "ENOBUFS" {
+			sawOverflow = true
+		}
+	}
+	mu.Unlock()
+	if !sawOverflow {
+		t.Fatalf("expected ENOBUFS end frame on overflow, got %+v", ctrls)
+	}
+}
+
+func TestAgentProxyIdleTimeoutAllowsLongStream(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		w.WriteHeader(200)
+		for i := 0; i < 5; i++ {
+			_, _ = io.WriteString(w, "tick")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(60 * time.Millisecond)
+		}
+	}))
+	defer srv.Close()
+
+	endCh := make(chan map[string]any, 1)
+	ph := NewProxyHandler(ProxyHandlerOptions{
+		Enabled: true,
+		SendControl: func(msg map[string]any, id string) {
+			if msg["type"] == "proxy_http_end" {
+				endCh <- msg
+			}
+		},
+	})
+	ph.HandleControlMessage(map[string]any{
+		"type":      "proxy_http_start",
+		"reqId":     "idle-ok",
+		"method":    "GET",
+		"url":       srv.URL,
+		"bodyEnd":   true,
+		"timeoutMs": 200,
+	})
+	select {
+	case ev := <-endCh:
+		if ev["error"] != nil {
+			t.Fatalf("expected streaming request to succeed with idle timeout, got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for idle stream completion")
+	}
+}
+
+func TestAgentProxyRejectsDuplicateReqID(t *testing.T) {
+	endCh := make(chan map[string]any, 2)
+	ph := NewProxyHandler(ProxyHandlerOptions{
+		Enabled: true,
+		SendControl: func(msg map[string]any, id string) {
+			if msg["type"] == "proxy_http_end" {
+				endCh <- msg
+			}
+		},
+	})
+
+	ph.mu.Lock()
+	ph.httpReqs["dup"] = &httpProxyState{reqID: "dup", cancel: func() {}}
+	ph.mu.Unlock()
+
+	ph.HandleControlMessage(map[string]any{
+		"type":    "proxy_http_start",
+		"reqId":   "dup",
+		"method":  "GET",
+		"url":     "http://127.0.0.1:1/",
+		"bodyEnd": true,
+	})
+	ev := <-endCh
+	if ev["code"] != "EEXIST" {
+		t.Fatalf("expected EEXIST for duplicate reqId, got %+v", ev)
+	}
+	ph.mu.Lock()
+	stillPresent := ph.httpReqs["dup"] != nil
+	ph.mu.Unlock()
+	if !stillPresent {
+		t.Fatal("existing dup request was removed by rejected duplicate")
+	}
+}
+
+func TestAgentTCPBuffersEarlyDataAndCancelAndLimit(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	received := make(chan string, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 64)
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _ := c.Read(buf)
+		received <- string(buf[:n])
+	}()
+
+	ph := NewProxyHandler(ProxyHandlerOptions{Enabled: true, MaxConcurrent: 2})
+	ph.HandleControlMessage(map[string]any{
+		"type":     "proxy_tcp_connect",
+		"streamId": "early-1",
+		"host":     "127.0.0.1",
+		"port":     port,
+	})
+	ph.HandleBinaryFrame(protocol.BinaryPacket{
+		MsgType: protocol.MsgProxyTCPData,
+		ID:      "early-1",
+		Payload: []byte("early-hello"),
+	})
+
+	select {
+	case got := <-received:
+		if got != "early-hello" {
+			t.Fatalf("got %q, want early-hello", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for early TCP data")
+	}
+	ph.HandleControlMessage(map[string]any{"type": "proxy_tcp_close", "streamId": "early-1"})
+
+	// Connecting entries count toward MaxConcurrent
+	closeCh := make(chan map[string]any, 4)
+	phLimit := NewProxyHandler(ProxyHandlerOptions{
+		Enabled:       true,
+		MaxConcurrent: 1,
+		SendControl: func(msg map[string]any, id string) {
+			if msg["type"] == "proxy_tcp_close" {
+				closeCh <- msg
+			}
+		},
+	})
+	phLimit.HandleControlMessage(map[string]any{"type": "proxy_tcp_connect", "streamId": "c1", "host": "192.0.2.1", "port": 12345, "timeoutMs": 5000})
+	phLimit.HandleControlMessage(map[string]any{"type": "proxy_tcp_connect", "streamId": "c2", "host": "192.0.2.1", "port": 12345, "timeoutMs": 5000})
+	ev := <-closeCh
+	if ev["streamId"] != "c2" || ev["code"] != "EMFILE" {
+		t.Fatalf("expected c2 rejected with EMFILE, got %+v", ev)
+	}
+	phLimit.HandleControlMessage(map[string]any{"type": "proxy_tcp_close", "streamId": "c1"})
+}

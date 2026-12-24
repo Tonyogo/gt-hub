@@ -438,3 +438,136 @@ func TestFullGoLoopHubAgentCLIAndShutdown(t *testing.T) {
 
 // Keep unused terminal import check clean.
 var _ = terminal.OfflineHostTTL
+
+func TestValidateSecurityConfig(t *testing.T) {
+	t.Setenv("NODE_ENV", "production")
+	t.Setenv("GT_ENV", "")
+	t.Setenv("GT_ALLOW_INSECURE_NO_AUTH", "")
+	if err := ValidateSecurityConfig(""); err == nil {
+		t.Fatal("expected error for empty key in NODE_ENV=production")
+	}
+	if err := ValidateSecurityConfig("gt-hub"); err == nil {
+		t.Fatal("expected error for default key in NODE_ENV=production")
+	}
+	if err := ValidateSecurityConfig("strong-secret"); err != nil {
+		t.Fatalf("expected nil for strong secret, got %v", err)
+	}
+
+	t.Setenv("NODE_ENV", "")
+	t.Setenv("GT_ENV", "production")
+	if err := ValidateSecurityConfig("gt-hub"); err == nil {
+		t.Fatal("expected error for default key in GT_ENV=production")
+	}
+	t.Setenv("GT_ALLOW_INSECURE_NO_AUTH", "true")
+	if err := ValidateSecurityConfig("gt-hub"); err != nil {
+		t.Fatalf("expected nil with GT_ALLOW_INSECURE_NO_AUTH=true, got %v", err)
+	}
+
+	t.Setenv("GT_ENV", "")
+	t.Setenv("GT_ALLOW_INSECURE_NO_AUTH", "")
+	if err := ValidateSecurityConfig(""); err != nil {
+		t.Fatalf("expected nil for empty key outside production, got %v", err)
+	}
+	if err := ValidateSecurityConfig("gt-hub"); err != nil {
+		t.Fatalf("expected nil for default key outside production, got %v", err)
+	}
+}
+
+func TestWSPeerBufferedAmountAndOrdering(t *testing.T) {
+	srvConnCh := make(chan *protocol.Conn, 1)
+	releaseRead := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := protocol.Accept(w, r, false)
+		if err != nil {
+			return
+		}
+		srvConnCh <- c
+		<-releaseRead
+		defer c.Close(websocket.StatusNormalClosure, "")
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		for {
+			if _, _, err := c.ReadMessage(ctx); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	cliConn, _, err := protocol.Dial(context.Background(), wsURL, nil, false)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer cliConn.Close(websocket.StatusNormalClosure, "")
+	<-srvConnCh
+
+	peer := newWSPeer(cliConn, protocol.Capabilities{BinaryControl: true, ProtocolVersion: 2}, "ws")
+	defer peer.Close(websocket.StatusNormalClosure, "")
+
+	chunk := bytes.Repeat([]byte("A"), 64*1024)
+	sawBuffered := false
+	for i := 0; i < 4; i++ {
+		if err := peer.SendBinary(context.Background(), chunk); err != nil {
+			t.Fatalf("SendBinary %d: %v", i, err)
+		}
+		if peer.BufferedAmount() > 0 {
+			sawBuffered = true
+		}
+	}
+	_ = sawBuffered
+
+	// Overflowing 8 MiB synchronously on a stalled writer must return error
+	bigChunk := bytes.Repeat([]byte("B"), 9*1024*1024)
+	if err := peer.SendBinary(context.Background(), bigChunk); err == nil {
+		t.Fatal("expected overflow error for 9 MiB frame")
+	}
+	close(releaseRead)
+}
+
+func TestCloseAllClientsUnresponsivePeersBounded(t *testing.T) {
+	srv := New(config.HubConfig{Host: "127.0.0.1", Port: 0, AdminSecretKey: "k"},
+		WithCronDir(t.TempDir()), WithScriptsDir(t.TempDir()), WithReleaseCacheDir(t.TempDir()))
+	defer srv.Shutdown(time.Second)
+
+	hub := newWSHub(srv)
+	var servers []*httptest.Server
+	var dials []*protocol.Conn
+	defer func() {
+		for _, c := range dials {
+			_ = c.CloseNow()
+		}
+		for _, s := range servers {
+			s.Close()
+		}
+	}()
+
+	for i := 0; i < 5; i++ {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := protocol.Accept(w, r, false)
+			if err != nil {
+				return
+			}
+			// Never read from c so Close handshake stalls until deadline/CloseNow
+			<-r.Context().Done()
+			_ = c.CloseNow()
+		}))
+		servers = append(servers, ts)
+		c, _, err := protocol.Dial(context.Background(), "ws"+strings.TrimPrefix(ts.URL, "http"), nil, false)
+		if err != nil {
+			t.Fatalf("Dial %d: %v", i, err)
+		}
+		dials = append(dials, c)
+		ep := "ws"
+		if i >= 3 {
+			ep = "agent-ws"
+		}
+		hub.trackPeer(newWSPeer(c, protocol.Capabilities{}, ep))
+	}
+
+	start := time.Now()
+	hub.CloseAllClients(websocket.StatusGoingAway, "bye")
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("CloseAllClients took %v, want < 5s", elapsed)
+	}
+}

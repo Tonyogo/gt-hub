@@ -134,6 +134,7 @@ type TerminalSession struct {
 	PaneID string
 
 	mu                      sync.Mutex
+	utf8Carry               []byte
 	agentPeer               PeerConn
 	activeSockets           map[PeerConn]struct{}
 	replayedSockets         map[PeerConn]bool
@@ -172,11 +173,42 @@ func NewTerminalSession(hostID string, agentPeer PeerConn, paneID string) *Termi
 	return s
 }
 
+func utf8ValidPrefixLen(b []byte) int {
+	n := len(b)
+	for i := 1; i <= 3 && i <= n; i++ {
+		if utf8.RuneStart(b[n-i]) {
+			if !utf8.FullRune(b[n-i:]) {
+				return n - i
+			}
+			return n
+		}
+	}
+	return n
+}
+
 func (s *TerminalSession) broadcastToClients(batch []byte) {
 	if len(batch) == 0 {
 		return
 	}
 	s.mu.Lock()
+	var data []byte
+	if len(s.utf8Carry) > 0 {
+		data = make([]byte, len(s.utf8Carry)+len(batch))
+		copy(data, s.utf8Carry)
+		copy(data[len(s.utf8Carry):], batch)
+		s.utf8Carry = nil
+	} else {
+		data = batch
+	}
+	validEnd := utf8ValidPrefixLen(data)
+	if validEnd < len(data) {
+		s.utf8Carry = append([]byte(nil), data[validEnd:]...)
+		data = data[:validEnd]
+	}
+	if len(data) == 0 {
+		s.mu.Unlock()
+		return
+	}
 	peers := make([]PeerConn, 0, len(s.activeSockets))
 	var dead []PeerConn
 	for ws := range s.activeSockets {
@@ -196,7 +228,7 @@ func (s *TerminalSession) broadcastToClients(batch []byte) {
 	}
 	s.mu.Unlock()
 
-	txt := string(batch)
+	txt := string(data)
 	var failed []PeerConn
 	for _, ws := range peers {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

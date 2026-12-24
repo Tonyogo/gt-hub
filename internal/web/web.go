@@ -132,21 +132,33 @@ func acceptsGzip(r *http.Request) bool {
 		return false
 	}
 	for _, part := range strings.Split(raw, ",") {
-		tok := strings.TrimSpace(part)
-		if idx := strings.IndexByte(tok, ';'); idx >= 0 {
-			params := tok[idx+1:]
-			tok = strings.TrimSpace(tok[:idx])
-			if strings.EqualFold(tok, "gzip") && strings.Contains(strings.ReplaceAll(params, " ", ""), "q=0") {
-				// Reject q=0 unless q=0.x
-				qVal := strings.TrimSpace(strings.TrimPrefix(strings.ReplaceAll(params, " ", ""), "q="))
-				if qVal == "0" || qVal == "0.0" || qVal == "0.00" || qVal == "0.000" {
-					return false
+		segs := strings.Split(part, ";")
+		tok := strings.TrimSpace(segs[0])
+		if !strings.EqualFold(tok, "gzip") {
+			continue
+		}
+		q := 1.0
+		for _, rawParam := range segs[1:] {
+			param := strings.TrimSpace(rawParam)
+			eq := strings.IndexByte(param, '=')
+			if eq <= 0 {
+				continue
+			}
+			k := strings.TrimSpace(param[:eq])
+			v := strings.TrimSpace(param[eq+1:])
+			if strings.EqualFold(k, "q") {
+				parsed, err := strconv.ParseFloat(v, 64)
+				if err != nil {
+					q = 0
+				} else {
+					q = parsed
 				}
 			}
 		}
-		if strings.EqualFold(tok, "gzip") {
-			return true
+		if q <= 0 {
+			return false
 		}
+		return true
 	}
 	return false
 }

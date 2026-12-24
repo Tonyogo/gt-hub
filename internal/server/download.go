@@ -150,12 +150,11 @@ func NewReleaseService(opts ReleaseOptions) *ReleaseService {
 
 	ttl := opts.ManifestTTL
 	if ttl == 0 {
+		ttl = defaultManifestTTL
 		if raw := strings.TrimSpace(os.Getenv("GT_CLIENT_MANIFEST_TTL_MS")); raw != "" {
 			if ms, err := strconv.Atoi(raw); err == nil && ms >= 0 {
 				ttl = time.Duration(ms) * time.Millisecond
 			}
-		} else {
-			ttl = defaultManifestTTL
 		}
 	}
 
@@ -533,7 +532,11 @@ func (s *ReleaseService) ResolveLatestManifest(ctx context.Context) (*ReleaseMan
 		} else if s.manifestWait != nil {
 			wait := s.manifestWait
 			s.mu.Unlock()
-			<-wait.done
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-wait.done:
+			}
 			if wait.err != nil {
 				return nil, wait.err
 			}
@@ -543,22 +546,31 @@ func (s *ReleaseService) ResolveLatestManifest(ctx context.Context) (*ReleaseMan
 			s.manifestWait = wait
 			s.mu.Unlock()
 
-			resolved, err := s.resolveLatestTagFromUpstream(ctx)
-			s.mu.Lock()
-			if err == nil {
-				s.latestTag = resolved
-				s.latestExpiry = time.Now().Add(s.manifestTTL)
-			}
-			wait.val = resolved
-			wait.err = err
-			s.manifestWait = nil
-			close(wait.done)
-			s.mu.Unlock()
+			go func() {
+				upCtx, cancel := context.WithTimeout(context.Background(), s.manifestTimeout)
+				defer cancel()
+				resolved, err := s.resolveLatestTagFromUpstream(upCtx)
+				s.mu.Lock()
+				if err == nil {
+					s.latestTag = resolved
+					s.latestExpiry = time.Now().Add(s.manifestTTL)
+				}
+				wait.val = resolved
+				wait.err = err
+				s.manifestWait = nil
+				close(wait.done)
+				s.mu.Unlock()
+			}()
 
-			if err != nil {
-				return nil, err
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-wait.done:
 			}
-			tag = resolved
+			if wait.err != nil {
+				return nil, wait.err
+			}
+			tag = wait.val
 		}
 	}
 
@@ -694,6 +706,16 @@ func (s *ReleaseService) EnsureReleaseAsset(ctx context.Context, versionParam, a
 		if err != nil {
 			return nil, err
 		}
+		// Re-stat target file in case a concurrent download completed while waiting for SHA256SUMS.txt.
+		if st, err := os.Stat(filePath); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
+			return &ReleaseAssetResult{
+				FilePath:    filePath,
+				Tag:         tag,
+				Asset:       asset,
+				ContentType: ct,
+				Immutable:   immutable,
+			}, nil
+		}
 		rawSums, err := os.ReadFile(sumsRes.FilePath)
 		if err != nil {
 			return nil, &ReleaseError{StatusCode: http.StatusBadGateway, Message: fmt.Sprintf("Failed to read checksum file: %v", err)}
@@ -708,7 +730,11 @@ func (s *ReleaseService) EnsureReleaseAsset(ctx context.Context, versionParam, a
 	s.mu.Lock()
 	if f, exists := s.downloads[flightKey]; exists {
 		s.mu.Unlock()
-		<-f.done
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-f.done:
+		}
 		if f.err != nil {
 			return nil, f.err
 		}
@@ -717,16 +743,25 @@ func (s *ReleaseService) EnsureReleaseAsset(ctx context.Context, versionParam, a
 		s.downloads[flightKey] = f
 		s.mu.Unlock()
 
-		downloadedPath, dlErr := s.downloadAndVerifyAsset(ctx, tag, asset, filePath, expectedSHA256)
-		s.mu.Lock()
-		f.val = downloadedPath
-		f.err = dlErr
-		delete(s.downloads, flightKey)
-		close(f.done)
-		s.mu.Unlock()
+		go func() {
+			upCtx, cancel := context.WithTimeout(context.Background(), upstreamTimeout)
+			defer cancel()
+			downloadedPath, dlErr := s.downloadAndVerifyAsset(upCtx, tag, asset, filePath, expectedSHA256)
+			s.mu.Lock()
+			f.val = downloadedPath
+			f.err = dlErr
+			delete(s.downloads, flightKey)
+			close(f.done)
+			s.mu.Unlock()
+		}()
 
-		if dlErr != nil {
-			return nil, dlErr
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-f.done:
+		}
+		if f.err != nil {
+			return nil, f.err
 		}
 	}
 

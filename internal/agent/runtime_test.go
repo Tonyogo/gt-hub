@@ -413,3 +413,145 @@ func TestSecondaryPanePtyManager(t *testing.T) {
 		t.Fatalf("expected pane_exit control message on ClosePane, got %s", rawCtrl)
 	}
 }
+
+func TestTaskManagerRejectsTraversalTaskID(t *testing.T) {
+	dir := t.TempDir()
+	tm := NewTaskManager(dir, true)
+	defer tm.Shutdown()
+
+	badIDs := []string{"../../arbitrary", "../x", "a/b", `a\b`, "..", "."}
+	for _, id := range badIDs {
+		if res, err := tm.StartTask(TaskStartOpts{TaskID: id, Command: "echo hi"}); err == nil || res["success"] != false {
+			t.Fatalf("StartTask(%q) expected error, got res=%v err=%v", id, res, err)
+		}
+		if res, _ := tm.GetTask(id, 0); res["success"] != false {
+			t.Fatalf("GetTask(%q) expected success=false, got %v", id, res)
+		}
+		if res, _ := tm.KillTask(id, "SIGTERM"); res["success"] != false {
+			t.Fatalf("KillTask(%q) expected success=false, got %v", id, res)
+		}
+		if lp := tm.logFilePath(id); lp != "" {
+			t.Fatalf("logFilePath(%q) = %q, want empty", id, lp)
+		}
+	}
+}
+
+func TestStreamBatcherOrderedAndCloseWaits(t *testing.T) {
+	inFlight := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var mu sync.Mutex
+	concurrent := 0
+	maxConcurrent := 0
+
+	b := NewStreamBatcher(func(data []byte) {
+		mu.Lock()
+		concurrent++
+		if concurrent > maxConcurrent {
+			maxConcurrent = concurrent
+		}
+		mu.Unlock()
+		select {
+		case inFlight <- struct{}{}:
+		default:
+		}
+		<-release
+		mu.Lock()
+		concurrent--
+		mu.Unlock()
+	}, 10*time.Millisecond, 100, 10)
+
+	go b.Push([]byte("hi"))
+	<-inFlight
+	doneClose := make(chan struct{})
+	go func() {
+		b.Close()
+		close(doneClose)
+	}()
+	select {
+	case <-doneClose:
+		t.Fatal("Close() returned while flushFn was still running")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-doneClose:
+	case <-time.After(time.Second):
+		t.Fatal("Close() did not return after flushFn finished")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if maxConcurrent > 1 {
+		t.Fatalf("flushFn ran concurrently (%d)", maxConcurrent)
+	}
+}
+
+func TestBuildTaskEnvCaseInsensitiveDedupe(t *testing.T) {
+	base := []string{"Path=C:\\old", "TERM=dumb", "Tmux=1", "TMUX_PANE=%0"}
+	overrides := map[string]string{"PATH": "C:\\new"}
+
+	winEnv := buildTaskEnvForOS(base, overrides, true)
+	pathCount := 0
+	var pathVal string
+	hasTerm := false
+	for _, entry := range winEnv {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		uk := strings.ToUpper(k)
+		if uk == "TMUX" || uk == "TMUX_PANE" || uk == "STY" || uk == "WINDOW" || uk == "TERM_SESSION_ID" {
+			t.Fatalf("expected %s to be stripped on Windows, got %q", k, entry)
+		}
+		if uk == "PATH" {
+			pathCount++
+			pathVal = v
+		}
+		if k == "TERM" && v == "dumb" {
+			hasTerm = true
+		}
+	}
+	if pathCount != 1 || pathVal != "C:\\new" {
+		t.Fatalf("windows PATH entries = count:%d val:%q, want count:1 val:C:\\new (env=%v)", pathCount, pathVal, winEnv)
+	}
+	if !hasTerm {
+		t.Fatalf("expected TERM=dumb to be preserved, env=%v", winEnv)
+	}
+
+	unixEnv := buildTaskEnvForOS([]string{"Path=/old", "TERM=dumb"}, map[string]string{"PATH": "/new"}, false)
+	seen := map[string]string{}
+	for _, entry := range unixEnv {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			seen[k] = v
+		}
+	}
+	if seen["Path"] != "/old" || seen["PATH"] != "/new" {
+		t.Fatalf("unix case-sensitive env = %v, want both Path=/old and PATH=/new", seen)
+	}
+}
+
+func TestStreamSessionManagerRegistersBeforeTimer(t *testing.T) {
+	exitCh := make(chan map[string]any, 1)
+	mgr := NewStreamSessionManager(nil, func(ctrl map[string]any) {
+		if ctrl["type"] == "cmd_stream_exit" {
+			exitCh <- ctrl
+		}
+	}, 64*1024)
+	defer mgr.CloseAll()
+
+	sleepCmd, sleepEnv := testSleepCmd(false)
+	if err := mgr.StartStream(StreamStartOpts{
+		TaskID:    "fast-to",
+		Command:   sleepCmd,
+		Env:       sleepEnv,
+		TTY:       false,
+		ForcePipe: true,
+		TimeoutMs: 50,
+	}); err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	select {
+	case <-exitCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected timeout timer to terminate stream")
+	}
+}

@@ -20,6 +20,7 @@ import (
 const (
 	maxFileReadPreviewBytes = 5 * 1024 * 1024
 	maxFileDirectReadBytes  = 10 * 1024 * 1024
+	maxFileChunkBytes       = 16 * 1024 * 1024
 )
 
 var compressedExtensions = map[string]struct{}{
@@ -36,6 +37,7 @@ func isAlreadyCompressedExtension(p string) bool {
 type FileRPCOptions struct {
 	DefaultPermissionMode security.PermissionMode
 	DefaultWorkspace      string
+	TrustCallerPolicy     bool
 	BinaryFile            bool
 	SendControl           func(map[string]any, string)
 	SendBinary            func([]byte)
@@ -174,9 +176,9 @@ func HandleFileRPC(control map[string]any, rawUpload []byte, opts FileRPCOptions
 		opts.SendBinary(pkt)
 	}
 
-	mode := security.PermissionMode(strVal(control, "permissionMode"))
-	if mode == "" {
-		mode = opts.DefaultPermissionMode
+	mode := opts.DefaultPermissionMode
+	if opts.TrustCallerPolicy && mode == "" {
+		mode = security.PermissionMode(strVal(control, "permissionMode"))
 	}
 	if mode == "" {
 		if envMode := strings.TrimSpace(os.Getenv("GT_PERMISSION_MODE")); envMode != "" {
@@ -185,9 +187,9 @@ func HandleFileRPC(control map[string]any, rawUpload []byte, opts FileRPCOptions
 			mode = security.PermissionDefault
 		}
 	}
-	workspace := strVal(control, "workspace")
-	if workspace == "" {
-		workspace = opts.DefaultWorkspace
+	workspace := opts.DefaultWorkspace
+	if opts.TrustCallerPolicy && workspace == "" {
+		workspace = strVal(control, "workspace")
 	}
 	if workspace == "" {
 		workspace = os.Getenv("GT_AGENT_WORKSPACE")
@@ -583,8 +585,11 @@ func HandleFileRPC(control map[string]any, rawUpload []byte, opts FileRPCOptions
 		}
 
 		safeLen := length
-		if offset+safeLen > st.Size() {
+		if safeLen > st.Size()-offset {
 			safeLen = st.Size() - offset
+		}
+		if safeLen > maxFileChunkBytes {
+			safeLen = maxFileChunkBytes
 		}
 		f, err := os.Open(resolvedPath)
 		if err != nil {

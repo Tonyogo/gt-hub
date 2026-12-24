@@ -254,3 +254,99 @@ func TestSpawnPTYUnix(t *testing.T) {
 		t.Fatalf("expected pty-ok in output, got %q", buf.String())
 	}
 }
+
+func TestBuildWindowsShellCmdLine(t *testing.T) {
+	cases := []struct {
+		name    string
+		shell   string
+		command string
+		want    string
+	}{
+		{
+			name:    "empty command cmd.exe",
+			shell:   "cmd.exe",
+			command: "",
+			want:    "cmd.exe",
+		},
+		{
+			name:    "whitespace command with spaces in shell path",
+			shell:   `C:\Program Files\Git\cmd.exe`,
+			command: "   ",
+			want:    `"C:\Program Files\Git\cmd.exe"`,
+		},
+		{
+			name:    "already quoted shell path with empty command",
+			shell:   `"C:\Program Files\Git\cmd.exe"`,
+			command: "",
+			want:    `"C:\Program Files\Git\cmd.exe"`,
+		},
+		{
+			name:    "cmd.exe preserves internal double quotes",
+			shell:   "cmd.exe",
+			command: `echo "a b" & echo "c"`,
+			want:    `cmd.exe /s /c "echo "a b" & echo "c""`,
+		},
+		{
+			name:    "pwsh path with spaces and empty command",
+			shell:   `C:\Program Files\PowerShell\7\pwsh.exe`,
+			command: "",
+			want:    `"C:\Program Files\PowerShell\7\pwsh.exe"`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := buildWindowsShellCmdLine(tc.shell, tc.command); got != tc.want {
+				t.Fatalf("buildWindowsShellCmdLine(%q, %q) = %q, want %q", tc.shell, tc.command, got, tc.want)
+			}
+		})
+	}
+
+	prog, args := buildShellCmdAndArgsForOS(`Write-Host "hi"`, "powershell.exe", "windows")
+	if prog != "powershell.exe" || len(args) != 2 || args[0] != "-Command" || args[1] != `Write-Host "hi"` {
+		t.Fatalf("powershell command args = (%q, %#v), want (powershell.exe, [-Command Write-Host \"hi\"])", prog, args)
+	}
+	prog, args = buildShellCmdAndArgsForOS("", "powershell.exe", "windows")
+	if prog != "powershell.exe" || args != nil {
+		t.Fatalf("powershell interactive args = (%q, %#v), want (powershell.exe, nil)", prog, args)
+	}
+	prog, args = buildShellCmdAndArgsForOS("cmd.exe", "cmd.exe", "windows")
+	if prog != "cmd.exe" || args != nil {
+		t.Fatalf("cmd interactive args = (%q, %#v), want (cmd.exe, nil)", prog, args)
+	}
+}
+
+func TestUnixPTYKillClosesPTMXWithChildHoldingSlave(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix only")
+	}
+	p, drv, err := SpawnPTY(SpawnOptions{
+		Command: "sleep 30 & exit 0",
+		TTY:     true,
+		Cols:    80,
+		Rows:    24,
+	})
+	if err != nil {
+		t.Fatalf("SpawnPTY: %v", err)
+	}
+	if drv != "pty" {
+		t.Skipf("got driver %s", drv)
+	}
+	time.Sleep(80 * time.Millisecond)
+	_ = p.Kill("SIGKILL")
+
+	readDone := make(chan struct{})
+	go func() {
+		buf := make([]byte, 128)
+		for {
+			if _, err := p.Read(buf); err != nil {
+				close(readDone)
+				return
+			}
+		}
+	}()
+	select {
+	case <-readDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ptmx Read did not unblock after Kill(SIGKILL)")
+	}
+}

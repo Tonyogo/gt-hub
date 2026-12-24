@@ -5,11 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 
@@ -481,5 +486,287 @@ func TestDirectMCPAdapter(t *testing.T) {
 	}
 	if len(nodes) != 1 || nodes[0].ID != "mcp-node-1" {
 		t.Fatalf("unexpected nodes: %+v", nodes)
+	}
+}
+
+func TestExecCallbackNoRedirectAndLogsRace(t *testing.T) {
+	var secondHits atomic.Int64
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secondHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer second.Close()
+
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, second.URL, http.StatusTemporaryRedirect)
+	}))
+	defer first.Close()
+
+	svc := NewExecCallbackService(nil)
+	svc.retryDelaysMs = []int{1, 1}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 50; i++ {
+			svc.SetLogService(NewLogService())
+		}
+	}()
+
+	svc.deliverWithRetry(&pendingCallbackEntry{
+		taskID:  "cb-1",
+		command: "echo hi",
+		callback: CallbackConfig{
+			URL:        first.URL,
+			Method:     http.MethodPost,
+			TimeoutMs:  2000,
+			MaxRetries: 0,
+		},
+	}, ExecCallbackPayload{
+		Event:     "task.finished",
+		Timestamp: time.Now().UnixMilli(),
+	})
+	<-done
+
+	if secondHits.Load() != 0 {
+		t.Fatalf("expected 0 redirect hits, got %d", secondHits.Load())
+	}
+
+	// Dynamic GT_WEBHOOK_BLOCK_PRIVATE_IP check after construction
+	t.Setenv("GT_WEBHOOK_BLOCK_PRIVATE_IP", "true")
+	req, err := http.NewRequest(http.MethodPost, second.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.httpClient.Do(req); err == nil {
+		t.Fatal("expected loopback dial to be blocked when GT_WEBHOOK_BLOCK_PRIVATE_IP=true")
+	}
+}
+
+func TestExecServiceFastFinishDeliversCallback(t *testing.T) {
+	t.Run("waitMs=0 synchronous finish before SendCmdRPC returns", func(t *testing.T) {
+		var delivered atomic.Int32
+		deliveredTaskCh := make(chan string, 2)
+		hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var payload ExecCallbackPayload
+			if err := json.NewDecoder(r.Body).Decode(&payload); err == nil {
+				delivered.Add(1)
+				deliveredTaskCh <- payload.TaskID
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer hookSrv.Close()
+
+		hm := NewHostManager(nil)
+		defer hm.Close()
+		cbSvc := NewExecCallbackService(hm)
+		defer cbSvc.ClearAll()
+		es := NewExecService(hm, NewLogService(), cbSvc, nil)
+
+		agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+		agentPeer.onControl = func(ctrl map[string]any) {
+			if ctrl["type"] == "cmd_exec" && ctrl["action"] == "start" {
+				reqID, _ := ctrl["reqId"].(string)
+				taskID, _ := ctrl["taskId"].(string)
+				// Finish synchronously before resolving SendCmdRPC
+				es.HandleAgentTaskFinished("fast-host", map[string]any{
+					"taskId":     taskID,
+					"status":     "completed",
+					"exitCode":   float64(0),
+					"stdout":     "fast-out",
+					"durationMs": float64(1),
+				})
+				go hm.HandleAgentCmdRPCResponse(map[string]any{
+					"type":    "cmd_exec_res",
+					"reqId":   reqID,
+					"success": true,
+					"data":    map[string]any{"taskId": taskID, "status": "completed", "startTime": float64(time.Now().UnixMilli())},
+				})
+			}
+		}
+		_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "fast-host", AgentPeer: agentPeer})
+
+		res := es.StartExecution(context.Background(), "fast-host", StartExecutionOptions{
+			Command: "echo fast",
+			WaitMs:  0,
+			Callback: &CallbackConfig{
+				URL:        hookSrv.URL,
+				Method:     http.MethodPost,
+				TimeoutMs:  2000,
+				MaxRetries: 0,
+			},
+		})
+		if res["success"] != true || res["callbackRegistered"] != true {
+			t.Fatalf("unexpected StartExecution result: %+v", res)
+		}
+		select {
+		case gotTask := <-deliveredTaskCh:
+			if gotTask != res["taskId"] {
+				t.Fatalf("callback taskId = %q, want %v", gotTask, res["taskId"])
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for webhook callback on fast waitMs=0 finish")
+		}
+		time.Sleep(30 * time.Millisecond)
+		if delivered.Load() != 1 {
+			t.Fatalf("expected exactly 1 callback delivery, got %d", delivered.Load())
+		}
+	})
+
+	t.Run("waitMs=50 timeout delivers callback once", func(t *testing.T) {
+		var delivered atomic.Int32
+		deliveredTaskCh := make(chan string, 2)
+		hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var payload ExecCallbackPayload
+			if err := json.NewDecoder(r.Body).Decode(&payload); err == nil {
+				delivered.Add(1)
+				deliveredTaskCh <- payload.TaskID
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer hookSrv.Close()
+
+		hm := NewHostManager(nil)
+		defer hm.Close()
+		cbSvc := NewExecCallbackService(hm)
+		defer cbSvc.ClearAll()
+		es := NewExecService(hm, NewLogService(), cbSvc, nil)
+
+		var capturedTaskID atomic.Value
+		agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+		agentPeer.onControl = func(ctrl map[string]any) {
+			if ctrl["type"] == "cmd_exec" && ctrl["action"] == "start" {
+				reqID, _ := ctrl["reqId"].(string)
+				taskID, _ := ctrl["taskId"].(string)
+				capturedTaskID.Store(taskID)
+				go hm.HandleAgentCmdRPCResponse(map[string]any{
+					"type":    "cmd_exec_res",
+					"reqId":   reqID,
+					"success": true,
+					"data":    map[string]any{"taskId": taskID, "status": "running", "startTime": float64(time.Now().UnixMilli())},
+				})
+				go func() {
+					time.Sleep(75 * time.Millisecond)
+					es.HandleAgentTaskFinished("fast-host-50", map[string]any{
+						"taskId":     taskID,
+						"status":     "completed",
+						"exitCode":   float64(0),
+						"stdout":     "after-timeout",
+						"durationMs": float64(75),
+					})
+				}()
+			}
+		}
+		_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "fast-host-50", AgentPeer: agentPeer})
+
+		res := es.StartExecution(context.Background(), "fast-host-50", StartExecutionOptions{
+			Command: "sleep 0.08",
+			WaitMs:  50,
+			Callback: &CallbackConfig{
+				URL:        hookSrv.URL,
+				Method:     http.MethodPost,
+				TimeoutMs:  2000,
+				MaxRetries: 0,
+			},
+		})
+		if res["success"] != true || res["completed"] != false || res["callbackRegistered"] != true {
+			t.Fatalf("expected waitMs=50 timeout with callbackRegistered=true, got %+v", res)
+		}
+		select {
+		case gotTask := <-deliveredTaskCh:
+			if gotTask != capturedTaskID.Load() {
+				t.Fatalf("callback taskId = %q, want %v", gotTask, capturedTaskID.Load())
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for webhook callback on waitMs=50 timeout")
+		}
+		time.Sleep(30 * time.Millisecond)
+		if delivered.Load() != 1 {
+			t.Fatalf("expected exactly 1 callback delivery on waitMs=50 timeout, got %d", delivered.Load())
+		}
+	})
+}
+
+func TestExecServiceWaitHonorsContextCancel(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	agentPeer.onControl = func(ctrl map[string]any) {
+		if ctrl["type"] == "cmd_exec" && ctrl["action"] == "start" {
+			reqID, _ := ctrl["reqId"].(string)
+			taskID, _ := ctrl["taskId"].(string)
+			go hm.HandleAgentCmdRPCResponse(map[string]any{
+				"type":    "cmd_exec_res",
+				"reqId":   reqID,
+				"success": true,
+				"data":    map[string]any{"taskId": taskID, "status": "running", "startTime": float64(time.Now().UnixMilli())},
+			})
+		}
+	}
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "wait-host", AgentPeer: agentPeer})
+	es := NewExecService(hm, NewLogService(), NewExecCallbackService(hm), nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(30*time.Millisecond, cancel)
+	start := time.Now()
+	res := es.StartExecution(ctx, "wait-host", StartExecutionOptions{Command: "sleep 10", WaitMs: 10000})
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("StartExecution did not honor ctx cancel promptly: %v", time.Since(start))
+	}
+	if res["success"] != false {
+		t.Fatalf("expected failure on cancel, got %+v", res)
+	}
+}
+
+func TestSessionUTF8BoundaryBuffering(t *testing.T) {
+	sess := NewTerminalSession("u-host", nil, "main")
+	defer sess.Destroy()
+	peer := newMockPeer(protocol.Capabilities{})
+	sess.Attach(peer)
+
+	emoji := []byte("hi🎉end") // 🎉 is 4 bytes at indices 2..5
+	sess.broadcastToClients(emoji[:4])
+	sess.broadcastToClients(emoji[4:])
+
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	var combined strings.Builder
+	for _, txt := range peer.texts {
+		if !utf8.ValidString(txt) || strings.ContainsRune(txt, '\uFFFD') {
+			t.Fatalf("corrupted UTF-8 frame: %q", txt)
+		}
+		combined.WriteString(txt)
+	}
+	if combined.String() != string(emoji) {
+		t.Fatalf("combined = %q, want %q", combined.String(), string(emoji))
+	}
+}
+
+func TestHostManagerReconnectClosedPeerAndCanceledRPC(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+
+	p1 := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	_, err := hm.RegisterAgent(RegisterAgentOpts{HostID: "h-a", MachineID: "m-1", Name: "n1", AgentPeer: p1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mark p1 closed without unregistering yet
+	_ = p1.Close(1000, "gone")
+
+	p2 := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	_, err = hm.RegisterAgent(RegisterAgentOpts{HostID: "h-b", MachineID: "m-1", Name: "n2", AgentPeer: p2})
+	if err != nil {
+		t.Fatalf("expected reconnect with closed existing peer to succeed, got %v", err)
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	resCmd := hm.SendCmdRPC(canceled, "h-b", map[string]any{"action": "list"}, time.Second)
+	if resCmd["success"] != false {
+		t.Fatalf("expected canceled SendCmdRPC failure, got %+v", resCmd)
+	}
+	resFile := hm.SendFileRPC(canceled, "h-b", "list", "/", nil, nil, time.Second)
+	if resFile["success"] != false {
+		t.Fatalf("expected canceled SendFileRPC failure, got %+v", resFile)
 	}
 }

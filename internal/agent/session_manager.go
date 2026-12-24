@@ -140,7 +140,13 @@ func (m *StreamSessionManager) StartStream(opts StreamStartOpts) error {
 	}
 
 	m.mu.Lock()
-	if old, ok := m.sessions[opts.TaskID]; ok {
+	var old *streamSession
+	if existing, ok := m.sessions[opts.TaskID]; ok {
+		old = existing
+		delete(m.sessions, opts.TaskID)
+	}
+	m.mu.Unlock()
+	if old != nil {
 		old.mu.Lock()
 		old.superseded = true
 		if old.timeoutTimer != nil {
@@ -151,10 +157,8 @@ func (m *StreamSessionManager) StartStream(opts StreamStartOpts) error {
 		if old.batcher != nil {
 			old.batcher.Close()
 		}
-		delete(m.sessions, opts.TaskID)
 		_ = old.proc.Kill("SIGTERM")
 	}
-	m.mu.Unlock()
 
 	isPaneStream := strings.HasPrefix(opts.TaskID, "pane-")
 	var paneHistory *HistoryBuffer
@@ -218,15 +222,22 @@ func (m *StreamSessionManager) StartStream(opts StreamStartOpts) error {
 		history: paneHistory,
 	}
 
-	if opts.TimeoutMs > 0 {
-		sess.timeoutTimer = time.AfterFunc(time.Duration(opts.TimeoutMs)*time.Millisecond, func() {
-			m.Kill(opts.TaskID, "SIGTERM")
-		})
-	}
-
 	m.mu.Lock()
 	m.sessions[opts.TaskID] = sess
 	m.mu.Unlock()
+
+	if opts.TimeoutMs > 0 {
+		timer := time.AfterFunc(time.Duration(opts.TimeoutMs)*time.Millisecond, func() {
+			m.Kill(opts.TaskID, "SIGTERM")
+		})
+		sess.mu.Lock()
+		if sess.superseded || sess.exitEmitted {
+			timer.Stop()
+		} else {
+			sess.timeoutTimer = timer
+		}
+		sess.mu.Unlock()
+	}
 
 	go m.pumpSession(sess)
 	return nil

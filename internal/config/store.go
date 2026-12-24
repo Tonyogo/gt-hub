@@ -76,9 +76,16 @@ func generateMachineID() string {
 func (s *Store) Load() (map[string]any, error) {
 	data := map[string]any{}
 	raw, err := os.ReadFile(s.ConfigFile())
-	if err == nil {
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	} else {
 		var parsed map[string]any
-		if jsonErr := json.Unmarshal(raw, &parsed); jsonErr == nil && parsed != nil {
+		if jsonErr := json.Unmarshal(raw, &parsed); jsonErr != nil {
+			return nil, fmt.Errorf("failed to parse config file %s: %w", s.ConfigFile(), jsonErr)
+		}
+		if parsed != nil {
 			data = parsed
 		}
 	}
@@ -139,7 +146,35 @@ func (s *Store) Save(data map[string]any) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(s.ConfigFile(), encoded, 0o600); err != nil {
+	tmp, err := os.CreateTemp(s.dir, ".config.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if runtime.GOOS != "windows" {
+		if err := tmp.Chmod(0o600); err != nil {
+			_ = tmp.Close()
+			cleanup()
+			return err
+		}
+	}
+	if _, err := tmp.Write(encoded); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpName, s.ConfigFile()); err != nil {
+		cleanup()
 		return err
 	}
 	if runtime.GOOS != "windows" {

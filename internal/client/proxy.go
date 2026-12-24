@@ -12,6 +12,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -173,6 +174,7 @@ type activeStreamState struct {
 	onClose           func(string)
 	onConnected       func()
 	mu                sync.Mutex
+	writeMu           sync.Mutex
 	isConnected       bool
 	closed            bool
 	pendingWrites     [][]byte
@@ -193,9 +195,11 @@ func (s *TunnelStream) Write(chunk []byte) {
 	copy(copyChunk, chunk)
 
 	st := s.state
+	st.writeMu.Lock()
 	st.mu.Lock()
 	if st.closed {
 		st.mu.Unlock()
+		st.writeMu.Unlock()
 		return
 	}
 	if !st.isConnected {
@@ -204,6 +208,7 @@ func (s *TunnelStream) Write(chunk []byte) {
 			st.pendingWrites = nil
 			st.pendingWriteBytes = 0
 			st.mu.Unlock()
+			st.writeMu.Unlock()
 			s.tunnel.removeStream(s.id)
 			if st.onClose != nil {
 				st.onClose("Pending write buffer overflow before tunnel connected")
@@ -213,11 +218,13 @@ func (s *TunnelStream) Write(chunk []byte) {
 		st.pendingWrites = append(st.pendingWrites, copyChunk)
 		st.pendingWriteBytes += len(copyChunk)
 		st.mu.Unlock()
+		st.writeMu.Unlock()
 		return
 	}
 	st.mu.Unlock()
 
 	s.tunnel.sendTCPData(s.id, copyChunk)
+	st.writeMu.Unlock()
 }
 
 func (s *TunnelStream) Close() {
@@ -315,6 +322,9 @@ func (t *TCPTunnelClient) heartbeatLoop(ctx context.Context, conn *protocol.Conn
 
 func (t *TCPTunnelClient) readLoop(ctx context.Context, conn *protocol.Conn) {
 	defer func() {
+		if t.cancel != nil {
+			t.cancel()
+		}
 		t.mu.Lock()
 		if t.conn == conn {
 			t.conn = nil
@@ -393,9 +403,11 @@ func (t *TCPTunnelClient) readLoop(ctx context.Context, conn *protocol.Conn) {
 			if st == nil {
 				continue
 			}
+			st.writeMu.Lock()
 			st.mu.Lock()
 			if st.closed {
 				st.mu.Unlock()
+				st.writeMu.Unlock()
 				continue
 			}
 			st.isConnected = true
@@ -405,11 +417,13 @@ func (t *TCPTunnelClient) readLoop(ctx context.Context, conn *protocol.Conn) {
 			onConn := st.onConnected
 			st.mu.Unlock()
 
-			if onConn != nil {
-				onConn()
-			}
 			for _, chunk := range pending {
 				t.sendTCPData(streamID, chunk)
+			}
+			st.writeMu.Unlock()
+
+			if onConn != nil {
+				onConn()
 			}
 		case "proxy_tcp_close":
 			streamID := stringField(control, "streamId")
@@ -680,13 +694,14 @@ func handleHTTPProxyConn(ctx context.Context, tunnel *TCPTunnelClient, clientCon
 		}
 
 		doneCh := make(chan struct{})
+		connectedCh := make(chan struct{})
 		var closeOnce sync.Once
+		var connOnce sync.Once
 		signalDone := func() {
 			closeOnce.Do(func() { close(doneCh) })
 		}
 
-		var stream *TunnelStream
-		stream = tunnel.OpenStream(
+		stream := tunnel.OpenStream(
 			ctx,
 			host,
 			portNum,
@@ -699,19 +714,32 @@ func handleHTTPProxyConn(ctx context.Context, tunnel *TCPTunnelClient, clientCon
 				signalDone()
 			},
 			func() {
-				if _, wErr := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); wErr != nil {
-					signalDone()
-					return
-				}
-				if buffered := br.Buffered(); buffered > 0 {
-					extra := make([]byte, buffered)
-					if n, _ := io.ReadFull(br, extra); n > 0 {
-						stream.Write(extra[:n])
-					}
-				}
+				connOnce.Do(func() { close(connectedCh) })
 			},
 		)
 		defer stream.Close()
+
+		select {
+		case <-doneCh:
+			_ = clientConn.Close()
+			return
+		case <-ctx.Done():
+			_ = clientConn.Close()
+			return
+		case <-connectedCh:
+		}
+
+		if _, wErr := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); wErr != nil {
+			signalDone()
+			_ = clientConn.Close()
+			return
+		}
+		if buffered := br.Buffered(); buffered > 0 {
+			extra := make([]byte, buffered)
+			if n, _ := io.ReadFull(br, extra); n > 0 {
+				stream.Write(extra[:n])
+			}
+		}
 
 		go func() {
 			<-doneCh
@@ -785,9 +813,10 @@ func handleHTTPProxyConn(ctx context.Context, tunnel *TCPTunnelClient, clientCon
 	var reqBuf bytes.Buffer
 	fmt.Fprintf(&reqBuf, "%s %s HTTP/%d.%d\r\n", req.Method, targetPath, req.ProtoMajor, req.ProtoMinor)
 	hasHost := false
+	isChunked := len(req.TransferEncoding) > 0
 	for k, vals := range req.Header {
 		lower := strings.ToLower(k)
-		if lower == "proxy-connection" || lower == "proxy-authorization" {
+		if lower == "proxy-connection" || lower == "proxy-authorization" || lower == "transfer-encoding" || lower == "content-length" {
 			continue
 		}
 		if lower == "host" {
@@ -802,12 +831,24 @@ func handleHTTPProxyConn(ctx context.Context, tunnel *TCPTunnelClient, clientCon
 	if !hasHost {
 		fmt.Fprintf(&reqBuf, "Host: %s\r\n", targetURL.Host)
 	}
+	if isChunked {
+		reqBuf.WriteString("Transfer-Encoding: chunked\r\n")
+	} else if req.ContentLength >= 0 {
+		fmt.Fprintf(&reqBuf, "Content-Length: %d\r\n", req.ContentLength)
+	}
 	reqBuf.WriteString("\r\n")
 	stream.Write(reqBuf.Bytes())
 
 	if req.Body != nil {
 		go func() {
-			_, _ = io.Copy(&streamWriter{s: stream}, req.Body)
+			sw := &streamWriter{s: stream}
+			if isChunked {
+				cw := httputil.NewChunkedWriter(sw)
+				_, _ = io.Copy(cw, req.Body)
+				_ = cw.Close()
+			} else {
+				_, _ = io.Copy(sw, req.Body)
+			}
 			_ = req.Body.Close()
 		}()
 	}

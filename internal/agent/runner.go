@@ -107,6 +107,8 @@ type agentRunner struct {
 	myPID      int
 
 	mu               sync.Mutex
+	flushMu          sync.Mutex
+	daemonCtx        context.Context
 	conn             *protocol.Conn
 	handshakeSettled bool
 	ptyProc          PtyProcess
@@ -221,6 +223,7 @@ func RunDaemon(ctx context.Context, opts DaemonStartOpts) error {
 		myPID:     os.Getpid(),
 		ptyCols:   80,
 		ptyRows:   24,
+		daemonCtx: ctx,
 	}
 
 	r.secPanes = NewSecondaryPanePtyManager(
@@ -351,7 +354,7 @@ func (r *agentRunner) sendBinary(pkt []byte) {
 
 func (r *agentRunner) sendMainTerminalChunk(c *protocol.Conn, chunk []byte) error {
 	payload := chunk
-	if c.FramedTerminal {
+	if c.Caps().FramedTerminal {
 		var err error
 		payload, err = protocol.EncodeBinaryPacket(protocol.MsgTerminalRaw, "main", chunk)
 		if err != nil {
@@ -364,6 +367,9 @@ func (r *agentRunner) sendMainTerminalChunk(c *protocol.Conn, chunk []byte) erro
 }
 
 func (r *agentRunner) flushPendingOutput() {
+	r.flushMu.Lock()
+	defer r.flushMu.Unlock()
+
 	r.mu.Lock()
 	c := r.conn
 	settled := r.handshakeSettled
@@ -376,8 +382,22 @@ func (r *agentRunner) flushPendingOutput() {
 	r.pendingOutBytes = 0
 	r.mu.Unlock()
 
-	for _, chunk := range queue {
+	for i, chunk := range queue {
 		if err := r.sendMainTerminalChunk(c, chunk); err != nil {
+			rem := queue[i:]
+			remBytes := 0
+			for _, b := range rem {
+				remBytes += len(b)
+			}
+			r.mu.Lock()
+			r.pendingOut = append(rem, r.pendingOut...)
+			r.pendingOutBytes += remBytes
+			for r.pendingOutBytes > maxPendingQueue && len(r.pendingOut) > 0 {
+				dropped := r.pendingOut[0]
+				r.pendingOut = r.pendingOut[1:]
+				r.pendingOutBytes -= len(dropped)
+			}
+			r.mu.Unlock()
 			return
 		}
 	}
@@ -431,6 +451,9 @@ func (r *agentRunner) spawnMainPTY(ctx context.Context) {
 
 	batcher := NewStreamBatcher(func(batch []byte) {
 		r.mainHist.Push(batch)
+
+		r.flushMu.Lock()
+		defer r.flushMu.Unlock()
 
 		r.mu.Lock()
 		c := r.conn
@@ -681,7 +704,7 @@ func (r *agentRunner) handleWSFrame(
 					HandleFileRPC(reqCtrl, pkt.RawData, FileRPCOptions{
 						DefaultPermissionMode: r.permMode,
 						DefaultWorkspace:      r.opts.Workspace,
-						BinaryFile:            conn.BinaryFile,
+						BinaryFile:            conn.Caps().BinaryFile,
 						SendControl: func(msg map[string]any, id string) {
 							r.sendControl(msg, id)
 						},
@@ -727,7 +750,7 @@ func (r *agentRunner) handleWSFrame(
 				}
 			}
 		}
-		if control == nil && conn.FramedTerminal {
+		if control == nil && conn.Caps().FramedTerminal {
 			return nil
 		}
 	}
@@ -781,15 +804,17 @@ func (r *agentRunner) handleWSFrame(
 		}
 		r.mu.Lock()
 		if caps, ok := control["capabilities"].(map[string]any); ok {
+			cur := conn.Caps()
 			if b, ok := caps["binaryControl"].(bool); ok {
-				conn.BinaryControl = b
+				cur.BinaryControl = b
 			}
 			if b, ok := caps["binaryFile"].(bool); ok {
-				conn.BinaryFile = b
+				cur.BinaryFile = b
 			}
 			if b, ok := caps["framedTerminal"].(bool); ok {
-				conn.FramedTerminal = b
+				cur.FramedTerminal = b
 			}
+			conn.SetCaps(cur)
 		}
 		r.handshakeSettled = true
 		cols, rows := r.ptyCols, r.ptyRows
@@ -811,17 +836,24 @@ func (r *agentRunner) handleWSFrame(
 			if count > 16 {
 				count = 16
 			}
-			r.openDataChannels(connCtx, sessionID, count, conn.BinaryControl)
+			r.openDataChannels(connCtx, sessionID, count, conn.Caps().BinaryControl)
 		}
 
 	case "file_rpc":
+		sanitizedCtrl := make(map[string]any, len(control))
+		for k, v := range control {
+			sanitizedCtrl[k] = v
+		}
+		delete(sanitizedCtrl, "permissionMode")
+		delete(sanitizedCtrl, "workspace")
 		r.activeFileRPC.Add(1)
 		go func() {
 			defer r.activeFileRPC.Add(-1)
-			HandleFileRPC(control, nil, FileRPCOptions{
+			HandleFileRPC(sanitizedCtrl, nil, FileRPCOptions{
 				DefaultPermissionMode: r.permMode,
 				DefaultWorkspace:      r.opts.Workspace,
-				BinaryFile:            conn.BinaryFile,
+				TrustCallerPolicy:     false,
+				BinaryFile:            conn.Caps().BinaryFile,
 				SendControl:           func(msg map[string]any, id string) { r.sendControl(msg, id) },
 				SendBinary:            func(b []byte) { r.sendBinary(b) },
 				OnActivity:            func() { r.lastPong.Store(time.Now().UnixMilli()) },
@@ -916,7 +948,13 @@ func (r *agentRunner) handleWSFrame(
 			r.secPanes.Reset(paneID)
 			return nil
 		}
-		r.spawnMainPTY(connCtx)
+		r.mu.Lock()
+		dCtx := r.daemonCtx
+		r.mu.Unlock()
+		if dCtx == nil {
+			dCtx = context.Background()
+		}
+		r.spawnMainPTY(dCtx)
 		r.mu.Lock()
 		cols, rows := r.ptyCols, r.ptyRows
 		r.mu.Unlock()
@@ -1003,7 +1041,9 @@ func (r *agentRunner) runDataChannel(ctx context.Context, sessionID, channelID s
 	if err != nil {
 		return
 	}
-	dc.BinaryControl = binaryControl
+	dcCaps := dc.Caps()
+	dcCaps.BinaryControl = binaryControl
+	dc.SetCaps(dcCaps)
 
 	r.mu.Lock()
 	r.dataConns = append(r.dataConns, dc)

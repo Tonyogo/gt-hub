@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -21,7 +22,10 @@ const (
 	maxCronHistory      = 100
 )
 
-var validScriptNameRe = regexp.MustCompile(`^[a-zA-Z0-9_.\-]+$`)
+var (
+	cronExecSeq       atomic.Uint64
+	validScriptNameRe = regexp.MustCompile(`^[a-zA-Z0-9_.\-]+$`)
+)
 
 type CronJobConfig struct {
 	ID          string            `json:"id"`
@@ -452,9 +456,12 @@ func (s *CronScheduler) scheduleJobLocked(jobID string, minAfterMs int64) {
 		delay = maxTimeout
 	}
 
-	s.activeTimers[jobID] = time.AfterFunc(delay, func() {
+	var self *time.Timer
+	self = time.AfterFunc(delay, func() {
 		s.mu.Lock()
-		delete(s.activeTimers, jobID)
+		if s.activeTimers[jobID] == self {
+			delete(s.activeTimers, jobID)
+		}
 		started := s.started
 		s.mu.Unlock()
 
@@ -479,6 +486,7 @@ func (s *CronScheduler) scheduleJobLocked(jobID string, minAfterMs int64) {
 		}
 		s.mu.Unlock()
 	})
+	s.activeTimers[jobID] = self
 }
 
 func (s *CronScheduler) TriggerJob(jobID string) CronExecutionRecord {
@@ -570,9 +578,10 @@ func (s *CronScheduler) executeJob(jobID, mode string, triggerTime int64) CronEx
 	}
 
 	executionID := fmt.Sprintf("cron_%s_%d", job.ID, now)
-	if _, already := s.runningExecutions[job.ID]; already && job.Concurrency == "forbid" {
-		// Defensive guard against duplicate execution IDs in same millisecond
-		executionID = fmt.Sprintf("cron_%s_%d_%d", job.ID, now, time.Now().UnixNano()%10000)
+	if job.Concurrency == "allow" {
+		executionID = fmt.Sprintf("cron_%s_%d_%d", job.ID, now, cronExecSeq.Add(1))
+	} else if _, already := s.runningExecutions[job.ID]; already {
+		executionID = fmt.Sprintf("cron_%s_%d_%d", job.ID, now, cronExecSeq.Add(1))
 	}
 	s.runningExecutions[job.ID] = executionID
 	cacheDir := s.cacheDir
@@ -618,10 +627,22 @@ func (s *CronScheduler) executeJob(jobID, mode string, triggerTime int64) CronEx
 		if getScript != nil {
 			content, err := getScript(scriptName)
 			if err == nil {
-				_ = os.MkdirAll(filepath.Dir(scriptPath), 0o755)
-				_ = os.WriteFile(scriptPath, []byte(content), 0o755)
-				if runtime.GOOS != "windows" {
-					_ = os.Chmod(scriptPath, 0o755)
+				dir := filepath.Dir(scriptPath)
+				_ = os.MkdirAll(dir, 0o755)
+				if tmp, tmpErr := os.CreateTemp(dir, ".script.*.tmp"); tmpErr == nil {
+					tmpName := tmp.Name()
+					_, wErr := tmp.Write([]byte(content))
+					cErr := tmp.Close()
+					if wErr == nil && cErr == nil {
+						if runtime.GOOS != "windows" {
+							_ = os.Chmod(tmpName, 0o755)
+						}
+						if os.Rename(tmpName, scriptPath) != nil {
+							_ = os.Remove(tmpName)
+						}
+					} else {
+						_ = os.Remove(tmpName)
+					}
 				}
 			} else if _, statErr := os.Stat(scriptPath); statErr != nil {
 				return failAndReport(fmt.Sprintf(`Failed to fetch hub script "%s": %v`, scriptName, err))

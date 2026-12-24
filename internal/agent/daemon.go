@@ -420,6 +420,45 @@ func (m *DaemonManager) TailLogs(ctx context.Context, w io.Writer, lines int, fo
 	}
 }
 
+func upsertEnv(base []string, overrides map[string]string) []string {
+	caseInsensitive := runtime.GOOS == "windows"
+	norm := func(k string) string {
+		if caseInsensitive {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
+	overrideNorm := make(map[string]string, len(overrides))
+	for k, v := range overrides {
+		overrideNorm[norm(k)] = k + "=" + v
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	seen := make(map[string]bool, len(overrides))
+	for _, entry := range base {
+		k := entry
+		if idx := strings.IndexByte(entry, '='); idx >= 0 {
+			k = entry[:idx]
+		}
+		nk := norm(k)
+		if repl, ok := overrideNorm[nk]; ok {
+			if !seen[nk] {
+				out = append(out, repl)
+				seen[nk] = true
+			}
+			continue
+		}
+		out = append(out, entry)
+	}
+	for k, v := range overrides {
+		nk := norm(k)
+		if !seen[nk] {
+			out = append(out, k+"="+v)
+			seen[nk] = true
+		}
+	}
+	return out
+}
+
 func StartDaemonBackground(opts DaemonStartOpts) (int, error) {
 	store := opts.Store
 	if store == nil {
@@ -466,14 +505,14 @@ func StartDaemonBackground(opts DaemonStartOpts) (int, error) {
 	cmd.Stderr = logF
 	SetDetachedProcessAttr(cmd)
 
-	env := append(os.Environ(),
-		"GT_SERVER="+opts.Server,
-		"GT_KEY="+opts.Key,
-	)
-	if opts.ReplacePID > 0 {
-		env = append(env, fmt.Sprintf("GT_REPLACE_PID=%d", opts.ReplacePID))
+	overrides := map[string]string{
+		"GT_SERVER": opts.Server,
+		"GT_KEY":    opts.Key,
 	}
-	cmd.Env = env
+	if opts.ReplacePID > 0 {
+		overrides["GT_REPLACE_PID"] = fmt.Sprintf("%d", opts.ReplacePID)
+	}
+	cmd.Env = upsertEnv(os.Environ(), overrides)
 
 	if err := cmd.Start(); err != nil {
 		return 0, err

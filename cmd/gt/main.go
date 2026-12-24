@@ -299,10 +299,8 @@ func newExecCmd(gf *globalFlags, stdin io.Reader, stdout, stderr io.Writer) *cob
 				}
 			}
 
-			ctx, stop := signalContext(cmd.Context())
-			defer stop()
 			env := newClientEnv(gf, cliServer, cliKey, cliContext, stdin, stdout, stderr)
-			return client.RunExec(ctx, env, cleanArgs, jsonOut || gf.jsonOut)
+			return client.RunExec(cmd.Context(), env, cleanArgs, jsonOut || gf.jsonOut)
 		},
 	}
 	return cmd
@@ -1006,6 +1004,10 @@ func newHubCmd() *cobra.Command {
 				cfg.TimeZone = timeZone
 			}
 
+			if err := server.ValidateSecurityConfig(cfg.AdminSecretKey); err != nil {
+				fmt.Fprintf(os.Stderr, "[Security] FATAL: %v\n", err)
+				return err
+			}
 			srv := server.New(cfg)
 			ctx, stop := signalContext(cmd.Context())
 			defer stop()

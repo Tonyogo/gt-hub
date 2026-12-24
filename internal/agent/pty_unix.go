@@ -24,7 +24,7 @@ type unixPtyProcess struct {
 
 	mu        sync.Mutex
 	exited    bool
-	closed    bool
+	closeOnce sync.Once
 	killTimer *time.Timer
 }
 
@@ -110,12 +110,9 @@ func (p *unixPtyProcess) Wait() (int, error) {
 	code := 0
 	<-p.doneCh
 	code = p.waitCode
-	p.mu.Lock()
-	if !p.closed {
-		p.closed = true
+	p.closeOnce.Do(func() {
 		_ = p.ptmx.Close()
-	}
-	p.mu.Unlock()
+	})
 	return code, p.waitErr
 }
 
@@ -131,12 +128,13 @@ func (p *unixPtyProcess) Kill(sig string) error {
 	if pid <= 0 {
 		return nil
 	}
-	if upper == "" {
-		upper = "SIGHUP"
-	} else if upper == "SIGTERM" {
+	if upper == "" || upper == "SIGTERM" {
 		upper = "SIGHUP"
 	}
 	err := KillProcessTree(pid, upper)
+	p.closeOnce.Do(func() {
+		_ = p.ptmx.Close()
+	})
 	if upper != "SIGKILL" {
 		p.mu.Lock()
 		if !p.exited {

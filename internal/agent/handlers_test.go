@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/base64"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -435,5 +436,109 @@ func TestCmdExecHandler(t *testing.T) {
 	r6 := <-resCh
 	if r6["success"] != false {
 		t.Fatalf("expected unknown action failure, got %+v", r6)
+	}
+}
+
+func TestFileRPCIgnoresRemotePolicyOverrides(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+	secretFile := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secretFile, []byte("top-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	untrustedOpts := FileRPCOptions{
+		DefaultPermissionMode: security.PermissionDefault,
+		DefaultWorkspace:      ws,
+		TrustCallerPolicy:     false,
+	}
+
+	for _, target := range []string{secretFile, filepath.Join(home, ".ssh", "id_rsa")} {
+		ctrls, _ := runFileRPC(t, map[string]any{
+			"reqId":          "r-override",
+			"action":         "read",
+			"path":           target,
+			"permissionMode": "bypass",
+			"workspace":      "/",
+		}, nil, untrustedOpts)
+		if ctrls[0]["success"] != false || !strings.Contains(ctrls[0]["error"].(string), "SecurityException") {
+			t.Fatalf("expected SecurityException for %s, got %+v", target, ctrls[0])
+		}
+	}
+
+	trustedOpts := FileRPCOptions{
+		TrustCallerPolicy: true,
+	}
+	ctrls, _ := runFileRPC(t, map[string]any{
+		"reqId":          "r-trusted",
+		"action":         "read",
+		"path":           secretFile,
+		"permissionMode": "bypass",
+		"workspace":      "/",
+	}, nil, trustedOpts)
+	if ctrls[0]["success"] != true {
+		t.Fatalf("expected trusted caller override to succeed, got %+v", ctrls[0])
+	}
+}
+
+func TestFileRPCDownloadChunkOverflowSafe(t *testing.T) {
+	ws := t.TempDir()
+	fp := filepath.Join(ws, "data.bin")
+	if err := os.WriteFile(fp, bytes.Repeat([]byte("A"), 200), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := FileRPCOptions{
+		DefaultPermissionMode: security.PermissionDefault,
+		DefaultWorkspace:      ws,
+	}
+
+	// (a) offset: 100, length: MaxInt64 -> 100 bytes
+	ctrls, _ := runFileRPC(t, map[string]any{
+		"reqId":  "dl-1",
+		"action": "download_chunk",
+		"path":   fp,
+		"params": map[string]any{"offset": int64(100), "length": int64(math.MaxInt64)},
+	}, nil, opts)
+	if ctrls[0]["success"] != true {
+		t.Fatalf("expected success for (100, MaxInt64), got %+v", ctrls[0])
+	}
+	d1 := ctrls[0]["data"].(map[string]any)
+	if d1["length"] != 100 {
+		t.Fatalf("expected length 100, got %+v", d1)
+	}
+
+	// (b) offset: 200 (EOF), length: MaxInt64 -> 0 bytes
+	ctrls, _ = runFileRPC(t, map[string]any{
+		"reqId":  "dl-2",
+		"action": "download_chunk",
+		"path":   fp,
+		"params": map[string]any{"offset": int64(200), "length": int64(math.MaxInt64)},
+	}, nil, opts)
+	if ctrls[0]["success"] != true {
+		t.Fatalf("expected success for (200, MaxInt64), got %+v", ctrls[0])
+	}
+	d2 := ctrls[0]["data"].(map[string]any)
+	if d2["length"] != 0 {
+		t.Fatalf("expected length 0, got %+v", d2)
+	}
+
+	// (c) negatives rejected
+	for _, tc := range []map[string]any{
+		{"offset": int64(-1), "length": int64(10)},
+		{"offset": int64(0), "length": int64(-5)},
+	} {
+		ctrls, _ = runFileRPC(t, map[string]any{
+			"reqId":  "dl-neg",
+			"action": "download_chunk",
+			"path":   fp,
+			"params": tc,
+		}, nil, opts)
+		if ctrls[0]["success"] != false || !strings.Contains(ctrls[0]["error"].(string), "Invalid offset or length") {
+			t.Fatalf("expected Invalid offset or length for %+v, got %+v", tc, ctrls[0])
+		}
 	}
 }

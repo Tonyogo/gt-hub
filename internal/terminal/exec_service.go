@@ -25,6 +25,16 @@ type StartExecutionOptions struct {
 	Callback   *CallbackConfig
 }
 
+type pendingCallbackIntent struct {
+	hostID       string
+	command      string
+	cwd          string
+	timeoutMs    int
+	callback     CallbackConfig
+	waitMs       int
+	finishedData map[string]any
+}
+
 type ExecService struct {
 	hm           *HostManager
 	logs         *LogService
@@ -35,6 +45,7 @@ type ExecService struct {
 	loggedFinishedTasks map[string]struct{}
 	loggedOrder         []string
 	taskWaiters         map[string]chan map[string]any
+	callbackIntents     map[string]*pendingCallbackIntent
 }
 
 func NewExecService(hm *HostManager, logs *LogService, callbacks *ExecCallbackService, loader ScriptContentLoader) *ExecService {
@@ -48,6 +59,7 @@ func NewExecService(hm *HostManager, logs *LogService, callbacks *ExecCallbackSe
 		scriptLoader:        loader,
 		loggedFinishedTasks: make(map[string]struct{}),
 		taskWaiters:         make(map[string]chan map[string]any),
+		callbackIntents:     make(map[string]*pendingCallbackIntent),
 	}
 }
 
@@ -123,10 +135,22 @@ func (s *ExecService) StartExecution(ctx context.Context, hostID string, opts St
 	}
 
 	var waiterCh chan map[string]any
-	if clampedWaitMs > 0 {
-		waiterCh = make(chan map[string]any, 1)
+	if clampedWaitMs > 0 || opts.Callback != nil {
 		s.mu.Lock()
-		s.taskWaiters[taskID] = waiterCh
+		if clampedWaitMs > 0 {
+			waiterCh = make(chan map[string]any, 1)
+			s.taskWaiters[taskID] = waiterCh
+		}
+		if opts.Callback != nil {
+			s.callbackIntents[taskID] = &pendingCallbackIntent{
+				hostID:    trimmedHost,
+				command:   trimmedCmd,
+				cwd:       opts.Cwd,
+				timeoutMs: timeoutMs,
+				callback:  *opts.Callback,
+				waitMs:    clampedWaitMs,
+			}
+		}
 		s.mu.Unlock()
 	}
 
@@ -153,11 +177,12 @@ func (s *ExecService) StartExecution(ctx context.Context, hostID string, opts St
 	ok, _ := res["success"].(bool)
 	data, _ := res["data"].(map[string]any)
 	if !ok || data == nil {
+		s.mu.Lock()
 		if clampedWaitMs > 0 {
-			s.mu.Lock()
 			delete(s.taskWaiters, taskID)
-			s.mu.Unlock()
 		}
+		delete(s.callbackIntents, taskID)
+		s.mu.Unlock()
 		errMsg, _ := res["error"].(string)
 		if errMsg == "" {
 			errMsg = "Failed to start command on agent"
@@ -172,10 +197,16 @@ func (s *ExecService) StartExecution(ctx context.Context, hostID string, opts St
 	if t, _ := data["taskId"].(string); t != "" {
 		effectiveTaskID = t
 	}
-	if clampedWaitMs > 0 && effectiveTaskID != taskID {
+	if effectiveTaskID != taskID {
 		s.mu.Lock()
-		delete(s.taskWaiters, taskID)
-		s.taskWaiters[effectiveTaskID] = waiterCh
+		if clampedWaitMs > 0 {
+			delete(s.taskWaiters, taskID)
+			s.taskWaiters[effectiveTaskID] = waiterCh
+		}
+		if intent, exists := s.callbackIntents[taskID]; exists {
+			delete(s.callbackIntents, taskID)
+			s.callbackIntents[effectiveTaskID] = intent
+		}
 		s.mu.Unlock()
 	}
 
@@ -187,6 +218,33 @@ func (s *ExecService) StartExecution(ctx context.Context, hostID string, opts St
 		s.logs.AddLog("info", fmt.Sprintf("[Exec] Started task %s on [%s]: %s (timeout: %dms%s)", effectiveTaskID, trimmedHost, trimmedCmd, timeoutMs, cwdLog))
 	}
 
+	registerCallbackOrReplay := func() bool {
+		if opts.Callback == nil || s.callbacks == nil {
+			return false
+		}
+		cwdStr, _ := data["cwd"].(string)
+		if cwdStr == "" {
+			cwdStr = opts.Cwd
+		}
+		var startTime int64
+		if st, ok := numVal(data["startTime"]); ok {
+			startTime = int64(st)
+		}
+		s.mu.Lock()
+		intent := s.callbackIntents[effectiveTaskID]
+		var earlyFinish map[string]any
+		if intent != nil {
+			earlyFinish = intent.finishedData
+			delete(s.callbackIntents, effectiveTaskID)
+		}
+		s.mu.Unlock()
+		s.callbacks.RegisterCallback(effectiveTaskID, trimmedHost, trimmedCmd, cwdStr, startTime, timeoutMs, *opts.Callback)
+		if earlyFinish != nil {
+			s.callbacks.HandleTaskFinished(trimmedHost, earlyFinish)
+		}
+		return true
+	}
+
 	if clampedWaitMs > 0 {
 		waitTimer := time.NewTimer(time.Duration(clampedWaitMs) * time.Millisecond)
 		defer waitTimer.Stop()
@@ -195,6 +253,7 @@ func (s *ExecService) StartExecution(ctx context.Context, hostID string, opts St
 		case finished := <-waiterCh:
 			s.mu.Lock()
 			delete(s.taskWaiters, effectiveTaskID)
+			delete(s.callbackIntents, effectiveTaskID)
 			s.mu.Unlock()
 
 			out := map[string]any{
@@ -220,6 +279,18 @@ func (s *ExecService) StartExecution(ctx context.Context, hostID string, opts St
 			}
 			return out
 
+		case <-ctx.Done():
+			s.mu.Lock()
+			delete(s.taskWaiters, effectiveTaskID)
+			delete(s.callbackIntents, effectiveTaskID)
+			s.mu.Unlock()
+			return map[string]any{
+				"success": false,
+				"taskId":  effectiveTaskID,
+				"hostId":  trimmedHost,
+				"error":   ctx.Err().Error(),
+			}
+
 		case <-waitTimer.C:
 			s.mu.Lock()
 			delete(s.taskWaiters, effectiveTaskID)
@@ -234,16 +305,7 @@ func (s *ExecService) StartExecution(ctx context.Context, hostID string, opts St
 			for k, v := range data {
 				out[k] = v
 			}
-			if opts.Callback != nil && s.callbacks != nil {
-				cwdStr, _ := data["cwd"].(string)
-				if cwdStr == "" {
-					cwdStr = opts.Cwd
-				}
-				var startTime int64
-				if st, ok := numVal(data["startTime"]); ok {
-					startTime = int64(st)
-				}
-				s.callbacks.RegisterCallback(effectiveTaskID, trimmedHost, trimmedCmd, cwdStr, startTime, timeoutMs, *opts.Callback)
+			if registerCallbackOrReplay() {
 				out["callbackRegistered"] = true
 			}
 			return out
@@ -258,16 +320,7 @@ func (s *ExecService) StartExecution(ctx context.Context, hostID string, opts St
 	for k, v := range data {
 		out[k] = v
 	}
-	if opts.Callback != nil && s.callbacks != nil {
-		cwdStr, _ := data["cwd"].(string)
-		if cwdStr == "" {
-			cwdStr = opts.Cwd
-		}
-		var startTime int64
-		if st, ok := numVal(data["startTime"]); ok {
-			startTime = int64(st)
-		}
-		s.callbacks.RegisterCallback(effectiveTaskID, trimmedHost, trimmedCmd, cwdStr, startTime, timeoutMs, *opts.Callback)
+	if registerCallbackOrReplay() {
 		out["callbackRegistered"] = true
 	}
 	return out
@@ -452,6 +505,10 @@ func (s *ExecService) HandleAgentTaskFinished(hostID string, data map[string]any
 	if ch != nil {
 		delete(s.taskWaiters, trimmedTask)
 	}
+	intent := s.callbackIntents[trimmedTask]
+	if intent != nil && ch == nil {
+		intent.finishedData = data
+	}
 	s.mu.Unlock()
 
 	if ch != nil {
@@ -459,6 +516,10 @@ func (s *ExecService) HandleAgentTaskFinished(hostID string, data map[string]any
 		case ch <- data:
 		default:
 		}
+		return
+	}
+
+	if intent != nil {
 		return
 	}
 

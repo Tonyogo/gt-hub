@@ -422,7 +422,7 @@ func (hm *HostManager) RegisterAgent(meta RegisterAgentOpts) (*ManagedHost, erro
 		if sess := hm.sessions[existingID]; sess != nil {
 			existingPeer = sess.AgentPeer()
 		}
-		if existingHost.Status == "online" && existingPeer != meta.AgentPeer {
+		if existingHost.Status == "online" && existingPeer != nil && existingPeer.IsOpen() && existingPeer != meta.AgentPeer {
 			if existingID != id {
 				hm.mu.Unlock()
 				return nil, fmt.Errorf("Conflict: Machine (%s) already has an active agent '%s' (ID: %s) connected to this Hub. Each machine can only have ONE agent per Hub.", machineID, existingHost.Name, existingID)
@@ -881,6 +881,11 @@ func (hm *HostManager) SendControlToAgent(hostIDOrName string, payload map[strin
 }
 
 func (hm *HostManager) SendCmdRPC(ctx context.Context, hostIDOrName string, payload map[string]any, timeout time.Duration) map[string]any {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return map[string]any{"success": false, "error": err.Error()}
+		}
+	}
 	canonicalID := hm.ResolveCanonicalHostID(hostIDOrName)
 	if canonicalID == "" {
 		return map[string]any{"success": false, "error": fmt.Sprintf("Agent %q is offline or unavailable", hostIDOrName)}
@@ -919,6 +924,11 @@ func (hm *HostManager) SendCmdRPC(ctx context.Context, hostIDOrName string, payl
 }
 
 func (hm *HostManager) SendFileRPC(ctx context.Context, hostIDOrName, action, targetPath string, params map[string]any, rawUpload []byte, timeout time.Duration) map[string]any {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return map[string]any{"success": false, "error": err.Error()}
+		}
+	}
 	canonicalID := hm.ResolveCanonicalHostID(hostIDOrName)
 	if canonicalID == "" {
 		return map[string]any{"success": false, "error": fmt.Sprintf("Agent %q is offline or unavailable", hostIDOrName)}

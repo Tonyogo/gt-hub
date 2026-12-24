@@ -175,9 +175,11 @@ func TestRunnerIntegrationWithMockHub(t *testing.T) {
 			if err != nil {
 				return
 			}
-			conn.BinaryControl = true
-			conn.BinaryFile = true
-			conn.FramedTerminal = true
+			caps := conn.Caps()
+			caps.BinaryControl = true
+			caps.BinaryFile = true
+			caps.FramedTerminal = true
+			conn.SetCaps(caps)
 			defer conn.Close(websocket.StatusNormalClosure, "")
 
 			_ = conn.SendControl(r.Context(), map[string]any{
@@ -340,7 +342,9 @@ func TestRunnerStopsOnRejected4009(t *testing.T) {
 		if err != nil {
 			return
 		}
-		conn.BinaryControl = true
+		caps := conn.Caps()
+		caps.BinaryControl = true
+		conn.SetCaps(caps)
 		_ = conn.SendControl(r.Context(), map[string]any{
 			"type":   "rejected",
 			"reason": "Host name conflict",

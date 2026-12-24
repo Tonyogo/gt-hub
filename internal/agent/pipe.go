@@ -21,11 +21,12 @@ type pipeProcess struct {
 	waitErr  error
 	doneCh   chan struct{}
 
-	mu           sync.Mutex
-	stdinClosed  bool
-	exited       bool
-	cols, rows   int
-	killTimer    *time.Timer
+	mu          sync.Mutex
+	stdinClosed bool
+	exited      bool
+	interrupted bool
+	cols, rows  int
+	killTimer   *time.Timer
 }
 
 func SpawnPipe(opts SpawnOptions) (PtyProcess, error) {
@@ -102,7 +103,15 @@ func (p *pipeProcess) Write(b []byte) (int, error) {
 	}
 	if !p.rawBinaryStdin {
 		if p.ttyMode && len(b) == 1 && b[0] == 0x03 {
-			_ = p.Kill("SIGINT")
+			p.mu.Lock()
+			alreadyInterrupted := p.interrupted
+			p.interrupted = true
+			p.mu.Unlock()
+			if alreadyInterrupted {
+				_ = p.Kill("SIGTERM")
+			} else {
+				_ = p.Kill("SIGINT")
+			}
 			return 1, nil
 		}
 		if len(b) == 1 && b[0] == 0x04 {

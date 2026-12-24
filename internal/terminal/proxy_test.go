@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/Tonyogo/gt-hub/internal/protocol"
 )
 
@@ -484,3 +486,260 @@ func TestHTTPForwardProxyConnectAndHTTP(t *testing.T) {
 		t.Fatalf("expected ActiveConnectCount == 0 after CloseAll, got %d", fp.ActiveConnectCount())
 	}
 }
+
+func TestHTTPProxyTargetedCredentialStripping(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	pb := NewProxyBridge(hm)
+	const hubSecret = "super-hub-secret"
+	pb.SetHubSecretKey(hubSecret)
+
+	var mu sync.Mutex
+	var seenHeaders []map[string]string
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	agentPeer.onControl = func(ctrl map[string]any) {
+		if ctrl["type"] == "proxy_http_start" {
+			hdrs := map[string]string{}
+			if m, ok := ctrl["headers"].(map[string]string); ok {
+				for k, v := range m {
+					hdrs[k] = v
+				}
+			}
+			mu.Lock()
+			seenHeaders = append(seenHeaders, hdrs)
+			mu.Unlock()
+			reqID, _ := ctrl["reqId"].(string)
+			go func() {
+				pb.HandleAgentControlMessage("strip-host", map[string]any{
+					"type":       "proxy_http_headers",
+					"reqId":      reqID,
+					"statusCode": float64(200),
+					"headers":    map[string]any{},
+				})
+				pb.HandleAgentControlMessage("strip-host", map[string]any{
+					"type":  "proxy_http_end",
+					"reqId": reqID,
+				})
+			}()
+		}
+	}
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "strip-host", AgentPeer: agentPeer})
+
+	cases := []struct {
+		name      string
+		auth      string
+		wantAuth  string
+	}{
+		{"matching Bearer stripped", "Bearer " + hubSecret, ""},
+		{"lowercase bearer extra space stripped", "bearer   " + hubSecret, ""},
+		{"non-matching Bearer preserved", "Bearer other-token", "Bearer other-token"},
+		{"Basic preserved", "Basic dXNlcjpwYXNz", "Basic dXNlcjpwYXNz"},
+	}
+
+	for i, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "/test", nil)
+		req.Header.Set("Authorization", tc.auth)
+		req.Header.Set("x-admin-key", hubSecret)
+		req.Header.Set("x-gt-custom", "secret-meta")
+		rec := httptest.NewRecorder()
+		pb.HandleHTTPProxyRequest(rec, req, HTTPProxyOpts{
+			HostID:                "strip-host",
+			TargetURL:             "http://127.0.0.1:8080/test",
+			PreserveCustomHeaders: true,
+		})
+		mu.Lock()
+		got := seenHeaders[i]
+		mu.Unlock()
+		if got["authorization"] != tc.wantAuth {
+			t.Fatalf("%s: authorization = %q, want %q", tc.name, got["authorization"], tc.wantAuth)
+		}
+		if _, exists := got["x-admin-key"]; exists {
+			t.Fatalf("%s: x-admin-key was not stripped", tc.name)
+		}
+		if _, exists := got["x-gt-custom"]; exists {
+			t.Fatalf("%s: x-gt-custom was not stripped", tc.name)
+		}
+	}
+}
+
+type dataReadMockPeer struct {
+	*mockPeer
+}
+
+func (d *dataReadMockPeer) ReadMessage(ctx context.Context) (bool, []byte, error) {
+	select {
+	case <-ctx.Done():
+		return false, nil, ctx.Err()
+	case <-d.closeCh:
+		return false, nil, io.EOF
+	}
+}
+
+func TestAgentDataChannelHeartbeatTimeout(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	pb := NewProxyBridge(hm)
+	pb.dataHBInterval = 40 * time.Millisecond
+	pb.dataHBTimeout = 120 * time.Millisecond
+
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "hb-host", AgentPeer: agentPeer})
+	pb.RegisterAgentSession("hb-host", "sess-hb")
+
+	pingSeen := make(chan struct{}, 1)
+	dataPeer := &dataReadMockPeer{mockPeer: newMockPeer(protocol.Capabilities{BinaryControl: true})}
+	dataPeer.onControl = func(ctrl map[string]any) {
+		if ctrl["type"] == "ping" {
+			select {
+			case pingSeen <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/terminal/agent-data-ws?hostId=hb-host&sessionId=sess-hb&channelId=1", nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pb.HandleAgentDataConnection(context.Background(), dataPeer, req)
+	}()
+
+	select {
+	case <-pingSeen:
+	case <-time.After(time.Second):
+		t.Fatal("expected ping on idle agent-data-ws channel")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("expected idle heartbeat timeout to close agent-data-ws channel")
+	}
+	if dataPeer.IsOpen() {
+		t.Fatal("expected dataPeer to be closed on idle timeout")
+	}
+	if dataPeer.closeCode != websocket.StatusGoingAway {
+		t.Fatalf("close code = %d, want %d", dataPeer.closeCode, websocket.StatusGoingAway)
+	}
+	pb.mu.Lock()
+	remaining := len(pb.hostDataChannels["hb-host"])
+	pb.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected 0 remaining hostDataChannels slots, got %d", remaining)
+	}
+}
+
+func TestHTTPProxyHeaderTimeoutAndMidStreamErrorAndWriteError(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	pb := NewProxyBridge(hm)
+
+	// 1. Header timeout -> 504 + abort
+	abortCh := make(chan string, 2)
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	agentPeer.onControl = func(ctrl map[string]any) {
+		if ctrl["type"] == "proxy_http_abort" {
+			abortCh <- ctrl["reqId"].(string)
+		}
+	}
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "to-host", AgentPeer: agentPeer})
+
+	rec := httptest.NewRecorder()
+	pb.HandleHTTPProxyRequest(rec, httptest.NewRequest(http.MethodGet, "/slow", nil), HTTPProxyOpts{
+		HostID:    "to-host",
+		TargetURL: "http://127.0.0.1:8080/slow",
+		TimeoutMs: 60,
+	})
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504 on header timeout, got %d", rec.Code)
+	}
+	select {
+	case <-abortCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected proxy_http_abort on header timeout")
+	}
+
+	// 2. Mid-stream error -> panic(http.ErrAbortHandler)
+	agentPeer2 := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	agentPeer2.onControl = func(ctrl map[string]any) {
+		if ctrl["type"] == "proxy_http_start" {
+			reqID := ctrl["reqId"].(string)
+			go func() {
+				pb.HandleAgentControlMessage("err-host", map[string]any{
+					"type":       "proxy_http_headers",
+					"reqId":      reqID,
+					"statusCode": float64(200),
+					"headers":    map[string]any{},
+				})
+				pb.HandleAgentControlMessage("err-host", map[string]any{
+					"type":  "proxy_http_end",
+					"reqId": reqID,
+					"error": "upstream reset",
+				})
+			}()
+		}
+	}
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "err-host", AgentPeer: agentPeer2})
+
+	var panickedVal any
+	func() {
+		defer func() { panickedVal = recover() }()
+		pb.HandleHTTPProxyRequest(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/mid", nil), HTTPProxyOpts{
+			HostID:    "err-host",
+			TargetURL: "http://127.0.0.1:8080/mid",
+		})
+	}()
+	if panickedVal != http.ErrAbortHandler {
+		t.Fatalf("expected panic(http.ErrAbortHandler), got %v", panickedVal)
+	}
+
+	// 3. Downstream write error -> sends proxy_http_abort
+	abortCh3 := make(chan struct{}, 1)
+	agentPeer3 := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	agentPeer3.onControl = func(ctrl map[string]any) {
+		switch ctrl["type"] {
+		case "proxy_http_start":
+			reqID := ctrl["reqId"].(string)
+			go func() {
+				pb.HandleAgentControlMessage("dw-host", map[string]any{
+					"type":       "proxy_http_headers",
+					"reqId":      reqID,
+					"statusCode": float64(200),
+					"headers":    map[string]any{},
+				})
+				pb.HandleAgentBinaryFrame("dw-host", protocol.BinaryPacket{
+					MsgType: protocol.MsgProxyHTTPResBody,
+					ID:      reqID,
+					Payload: []byte("hello"),
+				})
+				pb.HandleAgentControlMessage("dw-host", map[string]any{
+					"type":  "proxy_http_end",
+					"reqId": reqID,
+				})
+			}()
+		case "proxy_http_abort":
+			select {
+			case abortCh3 <- struct{}{}:
+			default:
+			}
+		}
+	}
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "dw-host", AgentPeer: agentPeer3})
+	pb.HandleHTTPProxyRequest(&failingResponseWriter{hdr: make(http.Header)}, httptest.NewRequest(http.MethodGet, "/dw", nil), HTTPProxyOpts{
+		HostID:    "dw-host",
+		TargetURL: "http://127.0.0.1:8080/dw",
+	})
+	select {
+	case <-abortCh3:
+	case <-time.After(time.Second):
+		t.Fatal("expected proxy_http_abort on downstream write error")
+	}
+}
+
+type failingResponseWriter struct {
+	hdr http.Header
+}
+
+func (f *failingResponseWriter) Header() http.Header         { return f.hdr }
+func (f *failingResponseWriter) WriteHeader(int)             {}
+func (f *failingResponseWriter) Write([]byte) (int, error)   { return 0, io.ErrClosedPipe }

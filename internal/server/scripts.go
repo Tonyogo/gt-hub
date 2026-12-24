@@ -64,10 +64,22 @@ func (s *ScriptService) validateName(name string) (string, error) {
 	if name == "." || name == ".." || strings.Contains(name, "..") {
 		return "", fmt.Errorf("Invalid script name: Path traversal detected.")
 	}
-	resolved := filepath.Join(s.storageDir, name)
-	cleanRoot := filepath.Clean(s.storageDir) + string(filepath.Separator)
+	realRoot := s.storageDir
+	if evalRoot, err := filepath.EvalSymlinks(s.storageDir); err == nil {
+		realRoot = evalRoot
+	}
+	resolved := filepath.Join(realRoot, name)
+	cleanRoot := filepath.Clean(realRoot) + string(filepath.Separator)
 	if !strings.HasPrefix(resolved, cleanRoot) {
 		return "", fmt.Errorf("Invalid script name: Path traversal detected.")
+	}
+	if info, err := os.Lstat(resolved); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("Invalid script name: Path traversal detected.")
+		}
+		if evalTarget, err := filepath.EvalSymlinks(resolved); err != nil || !strings.HasPrefix(evalTarget, cleanRoot) {
+			return "", fmt.Errorf("Invalid script name: Path traversal detected.")
+		}
 	}
 	return resolved, nil
 }

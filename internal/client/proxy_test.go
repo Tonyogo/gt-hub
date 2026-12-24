@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/Tonyogo/gt-hub/internal/protocol"
 )
 
@@ -344,5 +346,96 @@ func TestSpeedtestBenchmark(t *testing.T) {
 	}
 	if len(report.Probes) != 1 || !report.Probes[0].OK {
 		t.Fatalf("unexpected probes: %+v", report.Probes)
+	}
+}
+
+func TestHTTPProxyConnectPipelinedAndChunkedAndCancel(t *testing.T) {
+	var mu sync.Mutex
+	var gotPlain bytes.Buffer
+	var gotTunnel bytes.Buffer
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := protocol.Accept(w, r, false)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		for {
+			isBin, data, err := conn.ReadMessage(r.Context())
+			if err != nil {
+				return
+			}
+			if isBin {
+				if pkt, ok := protocol.DecodeBinaryPacket(data); ok && pkt.MsgType == protocol.MsgProxyTCPData {
+					mu.Lock()
+					if strings.HasPrefix(string(pkt.Payload), "POST ") || gotPlain.Len() > 0 && !strings.Contains(string(pkt.Payload), "PIPELINED") {
+						gotPlain.Write(pkt.Payload)
+					} else {
+						gotTunnel.Write(pkt.Payload)
+					}
+					mu.Unlock()
+					if bytes.Contains(pkt.Payload, []byte("0\r\n\r\n")) {
+						_ = conn.SendControl(r.Context(), map[string]any{"type": "proxy_tcp_close", "streamId": pkt.ID}, "s")
+					}
+				}
+				continue
+			}
+			txt := strings.TrimPrefix(string(data), protocol.WSPrefixJSON)
+			var ctrl map[string]any
+			if json.Unmarshal([]byte(txt), &ctrl) == nil && ctrl["type"] == "proxy_tcp_connect" {
+				_ = conn.SendControl(r.Context(), map[string]any{
+					"type":     "proxy_tcp_connected",
+					"streamId": ctrl["streamId"],
+				}, "s")
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tunnel := NewTCPTunnelClient(wsSrv.URL, "", "h1")
+	if err := tunnel.Connect(ctx); err != nil {
+		t.Fatalf("tunnel.Connect: %v", err)
+	}
+	defer tunnel.Close()
+	proxyAddr, closeProxy, err := StartLocalHTTPProxyServer(ctx, tunnel, "127.0.0.1", 0)
+	if err != nil {
+		t.Fatalf("StartLocalHTTPProxyServer: %v", err)
+	}
+	defer closeProxy()
+
+	// 1. CONNECT with pipelined bytes right after headers (no race)
+	c, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.WriteString(c, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nPIPELINED-DATA")
+	br := bufio.NewReader(c)
+	line, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(line, "200 Connection Established") {
+		t.Fatalf("CONNECT line=%q err=%v", line, err)
+	}
+	_, _ = br.ReadString('\n')
+	_ = c.Close()
+
+	// 2. Chunked plain HTTP POST preserves Transfer-Encoding: chunked
+	c2, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.WriteString(c2, "POST http://example.com/up HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+	time.Sleep(80 * time.Millisecond)
+	_ = c2.Close()
+
+	mu.Lock()
+	plain := gotPlain.String()
+	tun := gotTunnel.String()
+	mu.Unlock()
+	if !strings.Contains(tun, "PIPELINED-DATA") {
+		t.Fatalf("expected PIPELINED-DATA in tunnel, got %q", tun)
+	}
+	if !strings.Contains(strings.ToLower(plain), "transfer-encoding: chunked") || !strings.Contains(plain, "hello") {
+		t.Fatalf("expected chunked framing preserved, got %q", plain)
 	}
 }

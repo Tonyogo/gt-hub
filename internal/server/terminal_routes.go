@@ -483,8 +483,12 @@ func RegisterTerminalRoutes(mux *http.ServeMux, s *Server) {
 				return
 			}
 			gz, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
-			defer gz.Close()
-			_, _ = io.Copy(gz, rc)
+			if _, copyErr := io.Copy(gz, rc); copyErr != nil {
+				panic(http.ErrAbortHandler)
+			}
+			if closeErr := gz.Close(); closeErr != nil {
+				panic(http.ErrAbortHandler)
+			}
 			return
 		}
 

@@ -47,11 +47,61 @@ func ClampTermSize(cols, rows int) (int, int) {
 	return cols, rows
 }
 
+func isInteractiveWindowsShell(trimmed, effectiveShell string) bool {
+	if trimmed == "" {
+		return true
+	}
+	lowerCmd := strings.ToLower(trimmed)
+	lowerShell := strings.ToLower(strings.Trim(strings.TrimSpace(effectiveShell), `"`))
+	if lowerCmd == lowerShell {
+		return true
+	}
+	switch lowerCmd {
+	case "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe":
+		return true
+	}
+	return false
+}
+
+func quoteWindowsShellPath(shell string) string {
+	s := strings.TrimSpace(shell)
+	if s == "" {
+		return "cmd.exe"
+	}
+	if strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`) {
+		return s
+	}
+	if strings.ContainsAny(s, " \t") {
+		return `"` + s + `"`
+	}
+	return s
+}
+
+func buildWindowsShellCmdLine(shell, command string) string {
+	trimmed := strings.TrimSpace(command)
+	quotedShell := quoteWindowsShellPath(shell)
+	if isInteractiveWindowsShell(trimmed, shell) {
+		return quotedShell
+	}
+	if strings.Contains(strings.ToLower(shell), "powershell") || strings.Contains(strings.ToLower(shell), "pwsh") {
+		return quotedShell + " -Command " + command
+	}
+	return quotedShell + ` /s /c "` + command + `"`
+}
+
 func buildShellCmdAndArgs(command, shell string) (string, []string) {
+	return buildShellCmdAndArgsForOS(command, shell, runtime.GOOS)
+}
+
+func buildShellCmdAndArgsForOS(command, shell, goos string) (string, []string) {
 	trimmed := strings.TrimSpace(command)
 	effectiveShell := DefaultShell(shell)
-	if runtime.GOOS == "windows" {
-		if strings.Contains(strings.ToLower(effectiveShell), "powershell") {
+	if goos == "windows" {
+		if isInteractiveWindowsShell(trimmed, effectiveShell) {
+			return effectiveShell, nil
+		}
+		lowerShell := strings.ToLower(effectiveShell)
+		if strings.Contains(lowerShell, "powershell") || strings.Contains(lowerShell, "pwsh") {
 			return effectiveShell, []string{"-Command", command}
 		}
 		return effectiveShell, []string{"/s", "/c", command}
