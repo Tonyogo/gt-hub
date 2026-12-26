@@ -46,6 +46,7 @@ type DaemonStartOpts struct {
 	Workspace      string
 	NoProxy        bool
 	InternalDaemon bool
+	Embedded       bool
 	ReplacePID     int
 	Store          *config.Store
 	Stdout         io.Writer
@@ -189,17 +190,19 @@ func RunDaemon(ctx context.Context, opts DaemonStartOpts) error {
 	}
 	opts.Workspace = workspace
 
-	dm.EnsureStatusForPID(os.Getpid(), DaemonStatus{
-		PID:             os.Getpid(),
-		Name:            hostName,
-		ID:              hostID,
-		Server:          opts.Server,
-		StartTime:       time.Now().UTC().Format(time.RFC3339Nano),
-		LogFile:         dm.LogFile(),
-		Version:         version.Get().Version,
-		ConnectionState: "connecting",
-	})
-	defer dm.ClearStatusForPID(os.Getpid())
+	if !opts.Embedded {
+		dm.EnsureStatusForPID(os.Getpid(), DaemonStatus{
+			PID:             os.Getpid(),
+			Name:            hostName,
+			ID:              hostID,
+			Server:          opts.Server,
+			StartTime:       time.Now().UTC().Format(time.RFC3339Nano),
+			LogFile:         dm.LogFile(),
+			Version:         version.Get().Version,
+			ConnectionState: "connecting",
+		})
+		defer dm.ClearStatusForPID(os.Getpid())
+	}
 
 	cfgDir := store.ConfigDir()
 	tm := NewTaskManager(filepath.Join(cfgDir, "tasks"), true)
@@ -301,11 +304,13 @@ func RunDaemon(ctx context.Context, opts DaemonStartOpts) error {
 		if err != nil {
 			r.lastConnErr = err.Error()
 		}
-		dm.UpdateStatusForPID(r.myPID, map[string]any{
-			"connectionState":   "reconnecting",
-			"reconnectAttempts": r.reconnectCount,
-			"lastError":         r.lastConnErr,
-		})
+		if !opts.Embedded {
+			dm.UpdateStatusForPID(r.myPID, map[string]any{
+				"connectionState":   "reconnecting",
+				"reconnectAttempts": r.reconnectCount,
+				"lastError":         r.lastConnErr,
+			})
+		}
 
 		exp := math.Min(float64(r.reconnectCount), 8)
 		delay := time.Duration(1000*math.Pow(1.5, exp)) * time.Millisecond
@@ -565,12 +570,14 @@ func (r *agentRunner) connectAndServe(ctx context.Context) (rejectedErr error, e
 	r.reconnectCount = 0
 	r.lastConnErr = ""
 	r.lastPong.Store(time.Now().UnixMilli())
-	r.dm.UpdateStatusForPID(r.myPID, map[string]any{
-		"connectionState":   "online",
-		"reconnectAttempts": 0,
-		"lastError":         nil,
-		"lastConnectedAt":   time.Now().UTC().Format(time.RFC3339Nano),
-	})
+	if !r.opts.Embedded {
+		r.dm.UpdateStatusForPID(r.myPID, map[string]any{
+			"connectionState":   "online",
+			"reconnectAttempts": 0,
+			"lastError":         nil,
+			"lastConnectedAt":   time.Now().UTC().Format(time.RFC3339Nano),
+		})
+	}
 
 	connCtx, connCancel := context.WithCancel(ctx)
 	defer connCancel()

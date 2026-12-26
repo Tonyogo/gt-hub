@@ -20,6 +20,7 @@ type HubConfig struct {
 	EnableUI              bool
 	ForwardProxyEnabled   bool
 	ForwardProxyLanNoAuth bool
+	LocalAgentEnabled     bool
 }
 
 func isValidTimezone(tz string) bool {
@@ -83,5 +84,6 @@ func LoadHubConfig(getenv func(string) string) HubConfig {
 		EnableUI:              getenv("ENABLE_UI") != "false",
 		ForwardProxyEnabled:   getenv("GT_FORWARD_PROXY_ENABLED") != "false",
 		ForwardProxyLanNoAuth: getenv("GT_FORWARD_PROXY_LAN_NO_AUTH") != "false",
+		LocalAgentEnabled:     getenv("GT_LOCAL_AGENT") != "false",
 	}
 }

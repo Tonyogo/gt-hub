@@ -328,7 +328,7 @@ func TestStage3HubCommandRegistration(t *testing.T) {
 	if len(hubCmd.Aliases) == 0 || hubCmd.Aliases[0] != "server" {
 		t.Fatalf("expected alias 'server' on hub command, got %v", hubCmd.Aliases)
 	}
-	for _, flagName := range []string{"host", "port", "key", "no-ui", "log-level", "time-zone"} {
+	for _, flagName := range []string{"host", "port", "key", "no-ui", "no-local-agent", "log-level", "time-zone"} {
 		if hubCmd.Flags().Lookup(flagName) == nil {
 			t.Fatalf("hub command missing flag %q", flagName)
 		}

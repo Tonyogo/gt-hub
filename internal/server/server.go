@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/Tonyogo/gt-hub/internal/agent"
 	"github.com/Tonyogo/gt-hub/internal/config"
 	"github.com/Tonyogo/gt-hub/internal/terminal"
 	"github.com/Tonyogo/gt-hub/internal/version"
@@ -28,6 +31,7 @@ type serverOptions struct {
 	cronDir         string
 	scriptsDir      string
 	releaseCacheDir string
+	localAgentStore *config.Store
 }
 
 func WithCronDir(dir string) Option {
@@ -40,6 +44,10 @@ func WithScriptsDir(dir string) Option {
 
 func WithReleaseCacheDir(dir string) Option {
 	return func(o *serverOptions) { o.releaseCacheDir = dir }
+}
+
+func WithLocalAgentStore(store *config.Store) Option {
+	return func(o *serverOptions) { o.localAgentStore = store }
 }
 
 type Server struct {
@@ -65,10 +73,14 @@ type Server struct {
 	downloads   *DownloadHandler
 	wsHub       *wsHub
 
-	handler http.Handler
+	handler         http.Handler
+	localAgentStore *config.Store
 
-	mu      sync.Mutex
-	httpSrv *http.Server
+	mu               sync.Mutex
+	httpSrv          *http.Server
+	localAgentCancel context.CancelFunc
+	localAgentDone   chan struct{}
+	shuttingDown     bool
 }
 
 func New(cfg config.HubConfig, opts ...Option) *Server {
@@ -143,9 +155,10 @@ func New(cfg config.HubConfig, opts ...Option) *Server {
 		rateLimiter:  rateLimiter,
 		tickets:      tickets,
 		auth:         authMod,
-		scripts:      scripts,
-		releases:     releases,
-		downloads:    downloads,
+		scripts:         scripts,
+		releases:        releases,
+		downloads:       downloads,
+		localAgentStore: o.localAgentStore,
 	}
 	s.wsHub = newWSHub(s)
 
@@ -254,6 +267,69 @@ func localLanIP() string {
 	return "127.0.0.1"
 }
 
+func localAgentServerURL(ln net.Listener, configuredHost string) string {
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		return ""
+	}
+	port := strconv.Itoa(tcpAddr.Port)
+	host := strings.Trim(strings.TrimSpace(configuredHost), "[]")
+	if ip := net.ParseIP(host); ip != nil {
+		if !ip.IsUnspecified() {
+			return "http://" + net.JoinHostPort(ip.String(), port)
+		}
+		if ip.To4() == nil {
+			return "http://" + net.JoinHostPort("::1", port)
+		}
+		return "http://" + net.JoinHostPort("127.0.0.1", port)
+	}
+	if tcpAddr.IP != nil && !tcpAddr.IP.IsUnspecified() {
+		return "http://" + net.JoinHostPort(tcpAddr.IP.String(), port)
+	}
+	if tcpAddr.IP != nil && tcpAddr.IP.To4() == nil {
+		return "http://" + net.JoinHostPort("::1", port)
+	}
+	return "http://" + net.JoinHostPort("127.0.0.1", port)
+}
+
+func (s *Server) startLocalAgent(parentCtx context.Context, serverURL string) {
+	if !s.cfg.LocalAgentEnabled || serverURL == "" {
+		return
+	}
+	store := s.localAgentStore
+	if store == nil {
+		store = config.NewStore(filepath.Join(config.DefaultStore().ConfigDir(), "local-agent"))
+	}
+	agentCtx, agentCancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
+
+	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		agentCancel()
+		return
+	}
+	s.localAgentCancel = agentCancel
+	s.localAgentDone = done
+	s.mu.Unlock()
+
+	log.Printf("[LocalAgent] Starting embedded local agent connecting to %s", serverURL)
+	go func() {
+		defer close(done)
+		err := agent.RunDaemon(agentCtx, agent.DaemonStartOpts{
+			Server:   serverURL,
+			Key:      s.cfg.AdminSecretKey,
+			Embedded: true,
+			Store:    store,
+			Stdout:   os.Stdout,
+			Stderr:   os.Stderr,
+		})
+		if err != nil && agentCtx.Err() == nil {
+			log.Printf("[LocalAgent] Embedded local agent exited with error: %v", err)
+		}
+	}()
+}
+
 func (s *Server) ListenAndServe(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -286,6 +362,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	log.Printf("[Config] Server timezone configured as: %s", s.cfg.TimeZone)
 	log.Printf("WebSocket endpoints enabled: /api/terminal/ws, /api/terminal/agent-ws, /api/terminal/exec-ws")
 	log.Printf("HTTP/HTTPS forward proxy enabled=%v (LAN no-auth=%v)", s.cfg.ForwardProxyEnabled, s.cfg.ForwardProxyLanNoAuth)
+	log.Printf("[LocalAgent] Embedded local agent enabled=%v", s.cfg.LocalAgentEnabled)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -298,6 +375,8 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 
 	sigCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
+
+	s.startLocalAgent(sigCtx, localAgentServerURL(ln, s.cfg.Host))
 
 	select {
 	case serveErr := <-errCh:
@@ -315,6 +394,18 @@ func (s *Server) Shutdown(timeout time.Duration) error {
 		timeout = 5 * time.Second
 	}
 
+	s.mu.Lock()
+	s.shuttingDown = true
+	cancelAgent := s.localAgentCancel
+	agentDone := s.localAgentDone
+	s.localAgentCancel = nil
+	s.localAgentDone = nil
+	s.mu.Unlock()
+
+	if cancelAgent != nil {
+		cancelAgent()
+	}
+
 	s.forwardProxy.CloseAll()
 	s.wsHub.CloseAllClients(websocket.StatusGoingAway, "Server shutting down")
 	s.tickets.Close()
@@ -329,6 +420,16 @@ func (s *Server) Shutdown(timeout time.Duration) error {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		srvErr = srv.Shutdown(ctx)
 		cancel()
+	}
+
+	if agentDone != nil {
+		timer := time.NewTimer(timeout)
+		select {
+		case <-agentDone:
+			timer.Stop()
+		case <-timer.C:
+			log.Printf("[LocalAgent] Timed out waiting for embedded local agent shutdown after %s", timeout)
+		}
 	}
 
 	s.hm.Close()

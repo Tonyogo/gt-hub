@@ -197,23 +197,24 @@ func TestConfigStoreAgentName(t *testing.T) {
 func TestLoadHubConfig(t *testing.T) {
 	empty := func(string) string { return "" }
 	cfg := LoadHubConfig(empty)
-	if cfg.Host != "0.0.0.0" || cfg.Port != 8000 || cfg.AdminSecretKey != "gt-hub" || cfg.LogLevel != "info" || cfg.TimeZone != "Asia/Shanghai" || !cfg.EnableUI || !cfg.ForwardProxyEnabled || !cfg.ForwardProxyLanNoAuth {
+	if cfg.Host != "0.0.0.0" || cfg.Port != 8000 || cfg.AdminSecretKey != "gt-hub" || cfg.LogLevel != "info" || cfg.TimeZone != "Asia/Shanghai" || !cfg.EnableUI || !cfg.ForwardProxyEnabled || !cfg.ForwardProxyLanNoAuth || !cfg.LocalAgentEnabled {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 
 	env := map[string]string{
-		"GT_HOST":                    "127.0.0.1",
-		"PORT":                       "9090",
-		"ADMIN_SECRET_KEY":           "top-secret",
-		"GT_KEY":                     "ignored",
-		"TIME_ZONE":                  "America/New_York",
-		"TZ":                         "UTC",
-		"ENABLE_UI":                  "false",
-		"GT_FORWARD_PROXY_ENABLED":   "false",
+		"GT_HOST":                      "127.0.0.1",
+		"PORT":                         "9090",
+		"ADMIN_SECRET_KEY":             "top-secret",
+		"GT_KEY":                       "ignored",
+		"TIME_ZONE":                    "America/New_York",
+		"TZ":                           "UTC",
+		"ENABLE_UI":                    "false",
+		"GT_FORWARD_PROXY_ENABLED":     "false",
 		"GT_FORWARD_PROXY_LAN_NO_AUTH": "false",
+		"GT_LOCAL_AGENT":               "false",
 	}
 	cfg2 := LoadHubConfig(func(k string) string { return env[k] })
-	if cfg2.Host != "127.0.0.1" || cfg2.Port != 9090 || cfg2.AdminSecretKey != "top-secret" || cfg2.TimeZone != "America/New_York" || cfg2.EnableUI || cfg2.ForwardProxyEnabled || cfg2.ForwardProxyLanNoAuth {
+	if cfg2.Host != "127.0.0.1" || cfg2.Port != 9090 || cfg2.AdminSecretKey != "top-secret" || cfg2.TimeZone != "America/New_York" || cfg2.EnableUI || cfg2.ForwardProxyEnabled || cfg2.ForwardProxyLanNoAuth || cfg2.LocalAgentEnabled {
 		t.Fatalf("unexpected env config: %+v", cfg2)
 	}
 

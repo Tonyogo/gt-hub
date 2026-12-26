@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -569,5 +570,168 @@ func TestCloseAllClientsUnresponsivePeersBounded(t *testing.T) {
 	hub.CloseAllClients(websocket.StatusGoingAway, "bye")
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("CloseAllClients took %v, want < 5s", elapsed)
+	}
+}
+
+func freeLocalPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate free port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func TestServerEmbeddedLocalAgentEnabledAndDisabled(t *testing.T) {
+	t.Setenv("GT_AGENT_NAME", "hub-local-test")
+
+	t.Run("enabled", func(t *testing.T) {
+		port := freeLocalPort(t)
+		localStore := config.NewStore(t.TempDir())
+		srv := New(config.HubConfig{
+			Host:              "127.0.0.1",
+			Port:              port,
+			AdminSecretKey:    "local-secret",
+			TimeZone:          "Asia/Shanghai",
+			EnableUI:          false,
+			LocalAgentEnabled: true,
+		},
+			WithCronDir(t.TempDir()),
+			WithScriptsDir(t.TempDir()),
+			WithReleaseCacheDir(t.TempDir()),
+			WithLocalAgentStore(localStore),
+		)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- srv.ListenAndServe(ctx)
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		var found bool
+		for time.Now().Before(deadline) {
+			select {
+			case err := <-errCh:
+				cancel()
+				t.Fatalf("ListenAndServe exited early: %v", err)
+			default:
+			}
+			hosts := srv.HostManager().GetHosts()
+			for _, h := range hosts {
+				if h.Name == "hub-local-test" && h.Status == "online" {
+					found = true
+					break
+				}
+			}
+			if found {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if !found {
+			cancel()
+			<-errCh
+			t.Fatalf("embedded local agent did not register online; hosts=%+v", srv.HostManager().GetHosts())
+		}
+
+		// Embedded agent must not create agent.json.
+		if _, err := os.Stat(agent.NewDaemonManager(localStore).StatusFile()); !os.IsNotExist(err) {
+			cancel()
+			<-errCh
+			t.Fatalf("expected no agent.json in embedded store, err=%v", err)
+		}
+
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("ListenAndServe returned error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("ListenAndServe did not shut down cleanly")
+		}
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		port := freeLocalPort(t)
+		localStore := config.NewStore(t.TempDir())
+		srv := New(config.HubConfig{
+			Host:              "127.0.0.1",
+			Port:              port,
+			AdminSecretKey:    "local-secret",
+			TimeZone:          "Asia/Shanghai",
+			EnableUI:          false,
+			LocalAgentEnabled: false,
+		},
+			WithCronDir(t.TempDir()),
+			WithScriptsDir(t.TempDir()),
+			WithReleaseCacheDir(t.TempDir()),
+			WithLocalAgentStore(localStore),
+		)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- srv.ListenAndServe(ctx)
+		}()
+
+		time.Sleep(200 * time.Millisecond)
+		select {
+		case err := <-errCh:
+			cancel()
+			t.Fatalf("ListenAndServe exited early: %v", err)
+		default:
+		}
+		if hosts := srv.HostManager().GetHosts(); len(hosts) != 0 {
+			cancel()
+			<-errCh
+			t.Fatalf("expected no embedded agent when disabled, got %+v", hosts)
+		}
+
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("ListenAndServe returned error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("ListenAndServe did not shut down cleanly")
+		}
+	})
+}
+
+func TestLocalAgentServerURL(t *testing.T) {
+	stubListener := func(addr string) net.Listener {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Skipf("unable to listen on %s: %v", addr, err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		return ln
+	}
+
+	ln4 := stubListener("127.0.0.1:0")
+	portStr := strconv.Itoa(ln4.Addr().(*net.TCPAddr).Port)
+	cases := []struct {
+		name string
+		host string
+		ln   net.Listener
+		want string
+	}{
+		{"wildcard-v4", "0.0.0.0", ln4, "http://" + net.JoinHostPort("127.0.0.1", portStr)},
+		{"wildcard-v6", "::", ln4, "http://" + net.JoinHostPort("::1", portStr)},
+		{"explicit-v4", "127.0.0.1", ln4, "http://" + net.JoinHostPort("127.0.0.1", portStr)},
+		{"explicit-v6-brackets", "[::1]", ln4, "http://" + net.JoinHostPort("::1", portStr)},
+		{"hostname-fallback", "localhost", ln4, "http://" + net.JoinHostPort("127.0.0.1", portStr)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := localAgentServerURL(tc.ln, tc.host); got != tc.want {
+				t.Fatalf("localAgentServerURL(%q) = %q, want %q", tc.host, got, tc.want)
+			}
+		})
 	}
 }

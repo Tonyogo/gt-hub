@@ -976,6 +976,7 @@ func newHubCmd() *cobra.Command {
 	var port int
 	var key string
 	var noUI bool
+	var noLocalAgent bool
 	var logLevel string
 	var timeZone string
 
@@ -996,6 +997,9 @@ func newHubCmd() *cobra.Command {
 			}
 			if cmd.Flags().Changed("no-ui") {
 				cfg.EnableUI = !noUI
+			}
+			if cmd.Flags().Changed("no-local-agent") {
+				cfg.LocalAgentEnabled = !noLocalAgent
 			}
 			if cmd.Flags().Changed("log-level") {
 				cfg.LogLevel = logLevel
@@ -1019,6 +1023,7 @@ func newHubCmd() *cobra.Command {
 	cmd.Flags().IntVarP(&port, "port", "p", 0, "Listen port (default: env PORT or 8000)")
 	cmd.Flags().StringVarP(&key, "key", "k", "", "Admin secret key (default: env ADMIN_SECRET_KEY / GT_KEY)")
 	cmd.Flags().BoolVar(&noUI, "no-ui", false, "Disable Web UI static hosting")
+	cmd.Flags().BoolVar(&noLocalAgent, "no-local-agent", false, "Disable embedded local agent connection")
 	cmd.Flags().StringVar(&logLevel, "log-level", "", "Log level (default: env LOG_LEVEL or info)")
 	cmd.Flags().StringVar(&timeZone, "time-zone", "", "Server timezone (default: env TIME_ZONE / TZ or Asia/Shanghai)")
 

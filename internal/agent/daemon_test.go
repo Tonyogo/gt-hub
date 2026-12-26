@@ -373,3 +373,86 @@ func TestRunnerStopsOnRejected4009(t *testing.T) {
 		t.Fatalf("expected exactly 1 connection attempt on 4009 rejection, got %d", attempts)
 	}
 }
+
+func TestRunnerEmbeddedSkipsDaemonStatusFile(t *testing.T) {
+	store := config.NewStore(t.TempDir())
+	dm := NewDaemonManager(store)
+
+	registered := make(chan struct{})
+	var regOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/terminal/agent-ws" {
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := protocol.Accept(w, r, false)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		caps := conn.Caps()
+		caps.BinaryControl = true
+		conn.SetCaps(caps)
+		_ = conn.SendControl(r.Context(), map[string]any{
+			"type":            "registered",
+			"hostId":          "h-embedded",
+			"name":            "embedded-agent",
+			"status":          "online",
+			"protocolVersion": 2,
+		}, "h-embedded")
+		regOnce.Do(func() { close(registered) })
+		for {
+			if _, _, err := conn.ReadMessage(r.Context()); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	// Seed an existing agent.json for another PID to ensure Embedded mode never touches it.
+	if err := os.MkdirAll(store.ConfigDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := []byte(`{"pid":999999,"name":"external-agent"}`)
+	if err := os.WriteFile(dm.StatusFile(), sentinel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- RunDaemon(ctx, DaemonStartOpts{
+			Server:   srv.URL,
+			Key:      "k",
+			HostID:   "h-embedded",
+			Embedded: true,
+			Store:    store,
+		})
+	}()
+
+	select {
+	case <-registered:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for embedded agent registration")
+	}
+
+	got, err := os.ReadFile(dm.StatusFile())
+	if err != nil {
+		t.Fatalf("expected agent.json to remain untouched, got err: %v", err)
+	}
+	if string(got) != string(sentinel) {
+		t.Fatalf("agent.json mutated: got %q, want %q", string(got), string(sentinel))
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("RunDaemon returned unexpected error: %v", err)
+	}
+
+	gotAfter, err := os.ReadFile(dm.StatusFile())
+	if err != nil || string(gotAfter) != string(sentinel) {
+		t.Fatalf("agent.json altered on exit: got %q err=%v", string(gotAfter), err)
+	}
+}
