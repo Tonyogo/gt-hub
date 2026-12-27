@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -141,4 +142,139 @@ func TestAsyncWriterWriteErrorStopsQueue(t *testing.T) {
 	if w.Enqueue(AsyncFrame{Binary: true, Data: []byte("c")}) {
 		t.Fatal("expected enqueue after write error to return false")
 	}
+}
+
+func TestAsyncWriterPriorityDrainsBeforeNormalAndDedicatedHeadroom(t *testing.T) {
+	gate := make(chan struct{})
+	firstStarted := make(chan struct{}, 1)
+	var mu sync.Mutex
+	var got []string
+
+	w := NewAsyncWriter(AsyncWriterOptions{
+		MaxBytes:             10,
+		EnablePriority:       true,
+		HighPriorityMaxBytes: 6,
+		WriteFn: func(f AsyncFrame) error {
+			mu.Lock()
+			first := len(got) == 0
+			mu.Unlock()
+			if first {
+				select {
+				case firstStarted <- struct{}{}:
+				default:
+				}
+				<-gate
+			}
+			mu.Lock()
+			got = append(got, string(f.Data))
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	// 1. Trigger drainLoop with a normal frame held at gate.
+	if !w.Enqueue(AsyncFrame{Binary: true, Data: []byte("n0")}) {
+		t.Fatal("enqueue n0 failed")
+	}
+	<-firstStarted
+
+	// 2. Fill normal queue up to MaxBytes=10 and verify normal saturation does not block EnqueuePriority headroom.
+	if !w.Enqueue(AsyncFrame{Binary: true, Data: []byte("1234567890")}) {
+		t.Fatal("enqueue n1 failed")
+	}
+	if w.Enqueue(AsyncFrame{Binary: true, Data: []byte("x")}) {
+		t.Fatal("expected normal queue overflow to return false")
+	}
+	if !w.EnqueuePriority(AsyncFrame{Binary: true, Data: []byte("hi1")}) {
+		t.Fatal("expected high priority queue to succeed while normal queue is full")
+	}
+	if !w.EnqueuePriority(AsyncFrame{Binary: true, Data: []byte("hi2")}) {
+		t.Fatal("expected second high priority frame within HighPriorityMaxBytes=6")
+	}
+	if w.EnqueuePriority(AsyncFrame{Binary: true, Data: []byte("hi3")}) {
+		t.Fatal("expected high priority overflow beyond HighPriorityMaxBytes=6")
+	}
+	if want := int64(10 + 3 + 3); w.BufferedBytes() != want {
+		t.Fatalf("BufferedBytes() = %d, want %d", w.BufferedBytes(), want)
+	}
+
+	close(gate)
+	w.Close(true)
+	w.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantOrder := []string{"n0", "hi1", "hi2", "1234567890"}
+	if len(got) != len(wantOrder) {
+		t.Fatalf("got order %v, want %v", got, wantOrder)
+	}
+	for i := range wantOrder {
+		if got[i] != wantOrder[i] {
+			t.Fatalf("frame %d = %q, want %q (all=%v)", i, got[i], wantOrder[i], got)
+		}
+	}
+	if w.BufferedBytes() != 0 {
+		t.Fatalf("expected BufferedBytes() == 0 after drain, got %d", w.BufferedBytes())
+	}
+}
+
+func TestAsyncWriterEnqueueWaitBackpressureAndCancel(t *testing.T) {
+	gate := make(chan struct{})
+	started := make(chan struct{}, 1)
+	var written atomic.Int32
+
+	w := NewAsyncWriter(AsyncWriterOptions{
+		MaxBytes: 12,
+		WriteFn: func(f AsyncFrame) error {
+			if written.Add(1) == 1 {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-gate
+			}
+			return nil
+		},
+	})
+
+	if !w.Enqueue(AsyncFrame{Binary: true, Data: []byte("init")}) {
+		t.Fatal("init enqueue failed")
+	}
+	<-started
+
+	// Fill up to limit (12 - reserve 4 = 8)
+	if !w.EnqueueWait(context.Background(), AsyncFrame{Binary: true, Data: []byte("12345678")}, 4) {
+		t.Fatal("first EnqueueWait failed")
+	}
+
+	// Control frame inside reserved headroom (4 bytes) succeeds immediately without blocking.
+	if !w.Enqueue(AsyncFrame{Binary: true, Data: []byte("end!")}) {
+		t.Fatal("expected control enqueue within reserve headroom to succeed")
+	}
+
+	// Another bulk frame must block until ctx cancels or gate opens.
+	cCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if w.EnqueueWait(cCtx, AsyncFrame{Binary: true, Data: []byte("wait")}, 4) {
+		t.Fatal("expected EnqueueWait to fail on context timeout while full")
+	}
+
+	// Now unblock drain while a blocked EnqueueWait waits.
+	waitDone := make(chan bool, 1)
+	go func() {
+		waitDone <- w.EnqueueWait(context.Background(), AsyncFrame{Binary: true, Data: []byte("next")}, 4)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(gate)
+
+	select {
+	case ok := <-waitDone:
+		if !ok {
+			t.Fatal("expected EnqueueWait to resume and succeed after space freed")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("EnqueueWait did not wake up after drain")
+	}
+	w.Close(true)
+	w.Wait()
 }

@@ -158,13 +158,14 @@ func ParseForwardMapping(spec, defaultBind string) (PortForwardSpec, error) {
 
 func ResolveProxyWSURL(serverURL, hostID string) (string, error) {
 	return ResolveWsEndpointURL(serverURL, "/api/terminal/proxy-ws", map[string]string{
-		"hostId": hostID,
+		"hostId":        hostID,
+		"maxProxyChunk": strconv.Itoa(protocol.MaxProxyChunkBytes),
 	})
 }
 
 const (
 	maxPendingWriteBytes = 2 * 1024 * 1024
-	maxProxyChunkBytes   = 32 * 1024
+	maxProxyChunkBytes   = protocol.DefaultProxyChunkBytes
 )
 
 type activeStreamState struct {
@@ -173,6 +174,7 @@ type activeStreamState struct {
 	onData            func([]byte)
 	onClose           func(string)
 	onConnected       func()
+	downstreamWriter  *protocol.AsyncWriter
 	mu                sync.Mutex
 	writeMu           sync.Mutex
 	isConnected       bool
@@ -237,8 +239,12 @@ func (s *TunnelStream) Close() {
 	st.closed = true
 	st.pendingWrites = nil
 	st.pendingWriteBytes = 0
+	dw := st.downstreamWriter
 	st.mu.Unlock()
 
+	if dw != nil {
+		dw.Close(false)
+	}
 	if s.tunnel.removeStream(s.id) {
 		s.tunnel.sendCloseControl(s.id)
 	}
@@ -249,21 +255,27 @@ type TCPTunnelClient struct {
 	apiKey    string
 	hostID    string
 
-	mu           sync.Mutex
-	conn         *protocol.Conn
-	cancel       context.CancelFunc
-	streams      map[string]*activeStreamState
-	lastActivity time.Time
-	streamSeq    atomic.Uint64
+	mu             sync.Mutex
+	conn           *protocol.Conn
+	wsWriter       *protocol.AsyncWriter
+	cancel         context.CancelFunc
+	loopCtx        context.Context
+	wg             *sync.WaitGroup
+	streams        map[string]*activeStreamState
+	lastActivity   time.Time
+	streamSeq      atomic.Uint64
+	sendChunkBytes atomic.Int32
 }
 
 func NewTCPTunnelClient(serverURL, apiKey, hostID string) *TCPTunnelClient {
-	return &TCPTunnelClient{
+	c := &TCPTunnelClient{
 		serverURL: serverURL,
 		apiKey:    apiKey,
 		hostID:    hostID,
 		streams:   map[string]*activeStreamState{},
 	}
+	c.sendChunkBytes.Store(protocol.DefaultProxyChunkBytes)
+	return c
 }
 
 func (t *TCPTunnelClient) Connect(ctx context.Context) error {
@@ -285,20 +297,85 @@ func (t *TCPTunnelClient) Connect(ctx context.Context) error {
 	}
 
 	loopCtx, cancel := context.WithCancel(ctx)
+	wsWriter := protocol.NewAsyncWriter(protocol.AsyncWriterOptions{
+		MaxBytes:             protocol.DefaultWSQueueMaxBytes,
+		EnablePriority:       true,
+		HighPriorityMaxBytes: 2 * 1024 * 1024,
+		WriteFn: func(frame protocol.AsyncFrame) error {
+			writeCtx, writeCancel := context.WithTimeout(loopCtx, 15*time.Second)
+			defer writeCancel()
+			if frame.Binary {
+				return conn.SendBinary(writeCtx, frame.Data)
+			}
+			return conn.SendText(writeCtx, string(frame.Data))
+		},
+		OnAbort: func() {
+			cancel()
+			_ = conn.CloseNow()
+		},
+		OnError: func(error) {
+			cancel()
+			_ = conn.CloseNow()
+		},
+	})
+
 	t.mu.Lock()
 	t.conn = conn
+	t.wsWriter = wsWriter
 	t.cancel = cancel
+	t.loopCtx = loopCtx
 	t.lastActivity = time.Now()
+	t.sendChunkBytes.Store(protocol.DefaultProxyChunkBytes)
 	t.mu.Unlock()
 
-	go t.readLoop(loopCtx, conn)
-	go t.heartbeatLoop(loopCtx, conn)
+	hbInterval, hbTimeout, _ := proxyHBInterval, proxyHBTimeout, proxyHBWriteTimeout
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		t.readLoop(loopCtx, conn, wsWriter)
+	}()
+	go func() {
+		defer wg.Done()
+		t.heartbeatLoop(loopCtx, conn, wsWriter, hbInterval, hbTimeout)
+	}()
+	t.mu.Lock()
+	t.wg = &wg
+	t.mu.Unlock()
 	return nil
 }
 
-func (t *TCPTunnelClient) heartbeatLoop(ctx context.Context, conn *protocol.Conn) {
-	ticker := time.NewTicker(15 * time.Second)
+var (
+	proxyHBInterval     = 15 * time.Second
+	proxyHBTimeout      = 45 * time.Second
+	proxyHBWriteTimeout = 5 * time.Second
+)
+
+func (t *TCPTunnelClient) enqueueControl(wsWriter *protocol.AsyncWriter, payload map[string]any, priority bool) bool {
+	if wsWriter == nil {
+		return false
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return false
+	}
+	frame := protocol.AsyncFrame{
+		Binary: false,
+		Data:   []byte(protocol.WSPrefixJSON + string(raw)),
+	}
+	if priority {
+		return wsWriter.EnqueuePriority(frame)
+	}
+	return wsWriter.Enqueue(frame)
+}
+
+func (t *TCPTunnelClient) heartbeatLoop(ctx context.Context, conn *protocol.Conn, wsWriter *protocol.AsyncWriter, hbInterval, hbTimeout time.Duration) {
+	ticker := time.NewTicker(hbInterval)
 	defer ticker.Stop()
+	pingFrame := protocol.AsyncFrame{
+		Binary: false,
+		Data:   []byte(protocol.WSPrefixJSON + `{"type":"ping"}`),
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -311,23 +388,28 @@ func (t *TCPTunnelClient) heartbeatLoop(ctx context.Context, conn *protocol.Conn
 			if curConn != conn {
 				return
 			}
-			if idle > 45*time.Second {
-				_ = conn.Close(websocket.StatusGoingAway, "heartbeat timeout")
+			if idle > hbTimeout {
+				_ = conn.CloseNow()
 				return
 			}
-			_ = conn.SendText(ctx, protocol.WSPrefixJSON+`{"type":"ping"}`)
+			if !wsWriter.EnqueuePriority(pingFrame) {
+				_ = conn.CloseNow()
+				return
+			}
 		}
 	}
 }
 
-func (t *TCPTunnelClient) readLoop(ctx context.Context, conn *protocol.Conn) {
+func (t *TCPTunnelClient) readLoop(ctx context.Context, conn *protocol.Conn, wsWriter *protocol.AsyncWriter) {
 	defer func() {
 		if t.cancel != nil {
 			t.cancel()
 		}
+		wsWriter.Close(false)
 		t.mu.Lock()
 		if t.conn == conn {
 			t.conn = nil
+			t.wsWriter = nil
 		}
 		streams := make([]*activeStreamState, 0, len(t.streams))
 		for id, st := range t.streams {
@@ -341,11 +423,24 @@ func (t *TCPTunnelClient) readLoop(ctx context.Context, conn *protocol.Conn) {
 			alreadyClosed := st.closed
 			st.closed = true
 			st.pendingWrites = nil
+			st.pendingWriteBytes = 0
+			dw := st.downstreamWriter
 			st.mu.Unlock()
+			if dw != nil {
+				dw.Close(true)
+			}
 			if !alreadyClosed && st.onClose != nil {
-				st.onClose("Tunnel connection closed")
+				if dw != nil {
+					go func(writer *protocol.AsyncWriter, cb func(string)) {
+						writer.Wait()
+						cb("Tunnel connection closed")
+					}(dw, st.onClose)
+				} else {
+					st.onClose("Tunnel connection closed")
+				}
 			}
 		}
+		wsWriter.Wait()
 	}()
 
 	for {
@@ -365,8 +460,31 @@ func (t *TCPTunnelClient) readLoop(ctx context.Context, conn *protocol.Conn) {
 					t.mu.Lock()
 					st := t.streams[pkt.ID]
 					t.mu.Unlock()
-					if st != nil && st.onData != nil {
-						st.onData(pkt.Payload)
+					if st != nil {
+						if st.downstreamWriter != nil {
+							if !st.downstreamWriter.Enqueue(protocol.AsyncFrame{Binary: true, Data: pkt.Payload}) {
+								if evicted := t.takeStream(pkt.ID); evicted != nil {
+									evicted.mu.Lock()
+									alreadyClosed := evicted.closed
+									evicted.closed = true
+									evicted.pendingWrites = nil
+									evicted.pendingWriteBytes = 0
+									evicted.mu.Unlock()
+									evicted.downstreamWriter.Close(false)
+									t.enqueueControl(wsWriter, map[string]any{
+										"type":     "proxy_tcp_close",
+										"streamId": pkt.ID,
+										"code":     "ENOBUFS",
+										"error":    "Local stream downstream buffer overflow",
+									}, false)
+									if !alreadyClosed && evicted.onClose != nil {
+										go evicted.onClose("Local stream downstream buffer overflow")
+									}
+								}
+							}
+						} else if st.onData != nil {
+							st.onData(pkt.Payload)
+						}
 					}
 				}
 				continue
@@ -395,6 +513,16 @@ func (t *TCPTunnelClient) readLoop(ctx context.Context, conn *protocol.Conn) {
 		switch stringField(control, "type") {
 		case "pong":
 			continue
+		case "registered":
+			if caps, ok := control["capabilities"].(map[string]any); ok {
+				if rawChunk, ok := caps["maxProxyChunk"].(float64); ok && int(rawChunk) >= protocol.DefaultProxyChunkBytes {
+					chunkN := int(rawChunk)
+					if chunkN > protocol.MaxProxyChunkBytes {
+						chunkN = protocol.MaxProxyChunkBytes
+					}
+					t.sendChunkBytes.Store(int32(chunkN))
+				}
+			}
 		case "proxy_tcp_connected":
 			streamID := stringField(control, "streamId")
 			t.mu.Lock()
@@ -418,7 +546,7 @@ func (t *TCPTunnelClient) readLoop(ctx context.Context, conn *protocol.Conn) {
 			st.mu.Unlock()
 
 			for _, chunk := range pending {
-				t.sendTCPData(streamID, chunk)
+				t.enqueueTCPDataNoBlock(wsWriter, streamID, chunk)
 			}
 			st.writeMu.Unlock()
 
@@ -427,15 +555,28 @@ func (t *TCPTunnelClient) readLoop(ctx context.Context, conn *protocol.Conn) {
 			}
 		case "proxy_tcp_close":
 			streamID := stringField(control, "streamId")
+			errText := stringField(control, "error")
 			st := t.takeStream(streamID)
 			if st != nil {
 				st.mu.Lock()
 				alreadyClosed := st.closed
 				st.closed = true
 				st.pendingWrites = nil
+				st.pendingWriteBytes = 0
+				dw := st.downstreamWriter
 				st.mu.Unlock()
+				if dw != nil {
+					dw.Close(true)
+				}
 				if !alreadyClosed && st.onClose != nil {
-					st.onClose(stringField(control, "error"))
+					if dw != nil {
+						go func(writer *protocol.AsyncWriter, cb func(string), msg string) {
+							writer.Wait()
+							cb(msg)
+						}(dw, st.onClose, errText)
+					} else {
+						st.onClose(errText)
+					}
 				}
 			}
 		}
@@ -470,25 +611,40 @@ func (t *TCPTunnelClient) OpenStream(
 ) *TunnelStream {
 	seq := t.streamSeq.Add(1)
 	streamID := fmt.Sprintf("tcp-%d-%d", time.Now().UnixMilli(), seq)
+	var dw *protocol.AsyncWriter
+	if onData != nil {
+		dw = protocol.NewAsyncWriter(protocol.AsyncWriterOptions{
+			MaxBytes: protocol.DefaultStreamQueueMaxBytes,
+			WriteFn: func(frame protocol.AsyncFrame) error {
+				onData(frame.Data)
+				return nil
+			},
+		})
+	}
 	st := &activeStreamState{
-		id:          streamID,
-		tunnel:      t,
-		onData:      onData,
-		onClose:     onClose,
-		onConnected: onConnected,
+		id:               streamID,
+		tunnel:           t,
+		onData:           onData,
+		onClose:          onClose,
+		onConnected:      onConnected,
+		downstreamWriter: dw,
 	}
 
 	t.mu.Lock()
 	conn := t.conn
-	if conn != nil {
+	wsWriter := t.wsWriter
+	if conn != nil && wsWriter != nil {
 		t.streams[streamID] = st
 	}
 	t.mu.Unlock()
 
-	if conn == nil {
+	if conn == nil || wsWriter == nil {
 		st.mu.Lock()
 		st.closed = true
 		st.mu.Unlock()
+		if dw != nil {
+			dw.Close(false)
+		}
 		go func() {
 			if onClose != nil {
 				onClose("Tunnel WebSocket is not connected")
@@ -497,20 +653,23 @@ func (t *TCPTunnelClient) OpenStream(
 		return &TunnelStream{id: streamID, tunnel: t, state: st}
 	}
 
-	ctrl, _ := json.Marshal(map[string]any{
+	ctrlPayload := map[string]any{
 		"type":     "proxy_tcp_connect",
 		"streamId": streamID,
 		"host":     remoteHost,
 		"port":     remotePort,
-	})
-	if err := conn.SendText(ctx, protocol.WSPrefixJSON+string(ctrl)); err != nil {
+	}
+	if !t.enqueueControl(wsWriter, ctrlPayload, true) {
 		t.removeStream(streamID)
 		st.mu.Lock()
 		st.closed = true
 		st.mu.Unlock()
+		if dw != nil {
+			dw.Close(false)
+		}
 		go func() {
 			if onClose != nil {
-				onClose(err.Error())
+				onClose("Tunnel outbound queue closed")
 			}
 		}()
 	}
@@ -518,15 +677,24 @@ func (t *TCPTunnelClient) OpenStream(
 	return &TunnelStream{id: streamID, tunnel: t, state: st}
 }
 
-func (t *TCPTunnelClient) sendTCPData(streamID string, chunk []byte) {
-	t.mu.Lock()
-	conn := t.conn
-	t.mu.Unlock()
-	if conn == nil {
+func (t *TCPTunnelClient) currentChunkBytes() int {
+	n := int(t.sendChunkBytes.Load())
+	if n <= protocol.DefaultProxyChunkBytes {
+		return protocol.DefaultProxyChunkBytes
+	}
+	if n >= protocol.MaxProxyChunkBytes {
+		return protocol.MaxProxyChunkBytes
+	}
+	return n
+}
+
+func (t *TCPTunnelClient) enqueueTCPDataNoBlock(wsWriter *protocol.AsyncWriter, streamID string, chunk []byte) {
+	if wsWriter == nil || len(chunk) == 0 {
 		return
 	}
-	for offset := 0; offset < len(chunk); offset += maxProxyChunkBytes {
-		end := offset + maxProxyChunkBytes
+	chunkLimit := t.currentChunkBytes()
+	for offset := 0; offset < len(chunk); offset += chunkLimit {
+		end := offset + chunkLimit
 		if end > len(chunk) {
 			end = len(chunk)
 		}
@@ -534,7 +702,34 @@ func (t *TCPTunnelClient) sendTCPData(streamID string, chunk []byte) {
 		if err != nil {
 			return
 		}
-		if err := conn.SendBinary(context.Background(), pkt); err != nil {
+		if !wsWriter.Enqueue(protocol.AsyncFrame{Binary: true, Data: pkt}) {
+			return
+		}
+	}
+}
+
+func (t *TCPTunnelClient) sendTCPData(streamID string, chunk []byte) {
+	t.mu.Lock()
+	wsWriter := t.wsWriter
+	parentCtx := t.loopCtx
+	t.mu.Unlock()
+	if wsWriter == nil || len(chunk) == 0 {
+		return
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	chunkLimit := t.currentChunkBytes()
+	for offset := 0; offset < len(chunk); offset += chunkLimit {
+		end := offset + chunkLimit
+		if end > len(chunk) {
+			end = len(chunk)
+		}
+		pkt, err := protocol.EncodeBinaryPacket(protocol.MsgProxyTCPData, streamID, chunk[offset:end])
+		if err != nil {
+			return
+		}
+		if !wsWriter.EnqueueWait(parentCtx, protocol.AsyncFrame{Binary: true, Data: pkt}, 512*1024) {
 			return
 		}
 	}
@@ -542,23 +737,25 @@ func (t *TCPTunnelClient) sendTCPData(streamID string, chunk []byte) {
 
 func (t *TCPTunnelClient) sendCloseControl(streamID string) {
 	t.mu.Lock()
-	conn := t.conn
+	wsWriter := t.wsWriter
 	t.mu.Unlock()
-	if conn == nil {
+	if wsWriter == nil {
 		return
 	}
-	ctrl, _ := json.Marshal(map[string]any{
+	_ = t.enqueueControl(wsWriter, map[string]any{
 		"type":     "proxy_tcp_close",
 		"streamId": streamID,
-	})
-	_ = conn.SendText(context.Background(), protocol.WSPrefixJSON+string(ctrl))
+	}, false)
 }
 
 func (t *TCPTunnelClient) Close() error {
 	t.mu.Lock()
 	cancel := t.cancel
 	conn := t.conn
+	wsWriter := t.wsWriter
+	wg := t.wg
 	t.conn = nil
+	t.wsWriter = nil
 	streams := make([]*activeStreamState, 0, len(t.streams))
 	for id, st := range t.streams {
 		streams = append(streams, st)
@@ -569,20 +766,32 @@ func (t *TCPTunnelClient) Close() error {
 	if cancel != nil {
 		cancel()
 	}
+	if wsWriter != nil {
+		wsWriter.Close(false)
+	}
 	for _, st := range streams {
 		st.mu.Lock()
 		alreadyClosed := st.closed
 		st.closed = true
 		st.pendingWrites = nil
+		st.pendingWriteBytes = 0
+		dw := st.downstreamWriter
 		st.mu.Unlock()
+		if dw != nil {
+			dw.Close(false)
+		}
 		if !alreadyClosed && st.onClose != nil {
 			st.onClose("Tunnel client closed")
 		}
 	}
+	var err error
 	if conn != nil {
-		return conn.Close(websocket.StatusNormalClosure, "closed")
+		err = conn.Close(websocket.StatusNormalClosure, "closed")
 	}
-	return nil
+	if wg != nil {
+		wg.Wait()
+	}
+	return err
 }
 
 func StartPortForwardListeners(ctx context.Context, tunnel *TCPTunnelClient, specs []PortForwardSpec) ([]string, func() error, error) {
@@ -631,7 +840,10 @@ func handleForwardConn(ctx context.Context, tunnel *TCPTunnelClient, conn net.Co
 		spec.RemoteHost,
 		spec.RemotePort,
 		func(chunk []byte) {
-			_, _ = conn.Write(chunk)
+			_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			if _, wErr := conn.Write(chunk); wErr != nil {
+				_ = conn.Close()
+			}
 		},
 		func(string) {
 			_ = conn.Close()
@@ -706,6 +918,7 @@ func handleHTTPProxyConn(ctx context.Context, tunnel *TCPTunnelClient, clientCon
 			host,
 			portNum,
 			func(chunk []byte) {
+				_ = clientConn.SetWriteDeadline(time.Now().Add(30 * time.Second))
 				if _, wErr := clientConn.Write(chunk); wErr != nil {
 					signalDone()
 				}
@@ -799,6 +1012,7 @@ func handleHTTPProxyConn(ctx context.Context, tunnel *TCPTunnelClient, clientCon
 		targetHost,
 		targetPort,
 		func(chunk []byte) {
+			_ = clientConn.SetWriteDeadline(time.Now().Add(30 * time.Second))
 			if _, wErr := clientConn.Write(chunk); wErr != nil {
 				signalDone()
 			}

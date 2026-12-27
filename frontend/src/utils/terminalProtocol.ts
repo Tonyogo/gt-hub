@@ -1,3 +1,4 @@
+export const BIN_TERMINAL_RAW = 0x03;
 export const BIN_CONTROL_JSON = 0x08;
 
 const textDecoder = new TextDecoder('utf-8');
@@ -27,6 +28,43 @@ export function toUint8Array(data: unknown): Uint8Array | null {
     return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   }
   return null;
+}
+
+export function isBinaryTerminalPacket(data: unknown): boolean {
+  const bytes = toUint8Array(data);
+  return Boolean(bytes && bytes.length >= 2 && bytes[0] === BIN_TERMINAL_RAW);
+}
+
+export function decodeBinaryTerminalFrame(data: unknown): { id: string; payload: Uint8Array } | null {
+  const bytes = toUint8Array(data);
+  if (!bytes || bytes.length < 2 || bytes[0] !== BIN_TERMINAL_RAW) {
+    return null;
+  }
+  const idLen = bytes[1];
+  if (bytes.length < 2 + idLen) {
+    return null;
+  }
+  const id = idLen > 0 ? textDecoder.decode(bytes.subarray(2, 2 + idLen)) : '';
+  return {
+    id,
+    payload: bytes.subarray(2 + idLen),
+  };
+}
+
+export function encodeBinaryTerminalFrame(data: string | Uint8Array, id: string = 'main'): Uint8Array {
+  const rawId = textEncoder.encode(id || '');
+  const idLen = Math.min(255, rawId.length);
+  const payload = typeof data === 'string' ? textEncoder.encode(data) : data;
+  const out = new Uint8Array(2 + idLen + payload.length);
+  out[0] = BIN_TERMINAL_RAW;
+  out[1] = idLen;
+  if (idLen > 0) {
+    out.set(rawId.subarray(0, idLen), 2);
+  }
+  if (payload.length > 0) {
+    out.set(payload, 2 + idLen);
+  }
+  return out;
 }
 
 export function isBinaryControlPacket(data: unknown): boolean {

@@ -528,3 +528,122 @@ func TestAgentTCPBuffersEarlyDataAndCancelAndLimit(t *testing.T) {
 	}
 	phLimit.HandleControlMessage(map[string]any{"type": "proxy_tcp_close", "streamId": "c1"})
 }
+
+func TestProxyHandlerCloseAllDuringConcurrentDial(t *testing.T) {
+	// Start a listener that never accepts? No, kernel backlog accepts. Use a blackhole/non-routable IP
+	// or slow local dialer/unbound listener. Actually 192.0.2.1 with timeoutMs: 5000 hangs cleanly in DialContext.
+	ph := NewProxyHandler(ProxyHandlerOptions{
+		Enabled:       true,
+		MaxConcurrent: 64,
+		SendControl:   func(map[string]any, string) {},
+		SendBinary:    func([]byte) {},
+	})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ph.HandleControlMessage(map[string]any{
+				"type":      "proxy_tcp_connect",
+				"streamId":  "conc-dial-" + string(rune('a'+idx)),
+				"host":      "192.0.2.1",
+				"port":      12345,
+				"timeoutMs": 5000,
+			})
+			ph.HandleBinaryFrame(protocol.BinaryPacket{
+				MsgType: protocol.MsgProxyTCPData,
+				ID:      "conc-dial-" + string(rune('a'+idx)),
+				Payload: []byte("early"),
+			})
+		}(i)
+	}
+
+	time.Sleep(15 * time.Millisecond)
+	ph.CloseAll()
+	wg.Wait()
+
+	// Call CloseAll a second time concurrently with another dial to verify idempotency.
+	ph.CloseAll()
+	if h, tcp := ph.ActiveCount(); h != 0 || tcp != 0 {
+		t.Fatalf("expected 0 active sockets after CloseAll, got http=%d tcp=%d", h, tcp)
+	}
+}
+
+func TestHTTPProxyPauseResumeSeqOrderingAndSpeedtestAbort(t *testing.T) {
+	chunkCount := 0
+	var mu sync.Mutex
+	endCh := make(chan map[string]any, 4)
+
+	ph := NewProxyHandler(ProxyHandlerOptions{
+		Enabled: true,
+		SendControl: func(msg map[string]any, id string) {
+			if msg["type"] == "proxy_http_end" {
+				endCh <- msg
+			}
+		},
+		SendBinary: func(pkt []byte) {
+			mu.Lock()
+			chunkCount++
+			mu.Unlock()
+		},
+	})
+	defer ph.CloseAll()
+
+	// Test monotonic seq filtering on pause/resume
+	st := &httpProxyState{
+		reqID:    "seq-1",
+		resumeCh: make(chan struct{}, 1),
+	}
+	st.applyFlowControl(true, 10, true)
+	if !st.paused.Load() {
+		t.Fatal("expected paused=true after seq=10")
+	}
+	// Out-of-order stale resume with seq=9 must be ignored
+	st.applyFlowControl(false, 9, true)
+	if !st.paused.Load() {
+		t.Fatal("stale resume seq=9 must not unpause state at seq=10")
+	}
+	// Newer resume seq=11 clears pause
+	st.applyFlowControl(false, 11, true)
+	if st.paused.Load() {
+		t.Fatal("expected paused=false after seq=11")
+	}
+	// Legacy control without seq remains accepted
+	st.applyFlowControl(true, 0, false)
+	if !st.paused.Load() {
+		t.Fatal("legacy pause without seq should still work")
+	}
+
+	// Test speedtest /download exits immediately on abort even while paused
+	ph.HandleControlMessage(map[string]any{
+		"type":   "proxy_http_start",
+		"reqId":  "st-abort",
+		"method": "GET",
+		"url":    "http://internal.speedtest/download?bytes=16777216",
+	})
+	ph.HandleControlMessage(map[string]any{
+		"type":  "proxy_http_pause",
+		"reqId": "st-abort",
+		"seq":   1,
+	})
+	time.Sleep(15 * time.Millisecond)
+
+	abortAt := time.Now()
+	ph.HandleControlMessage(map[string]any{
+		"type":  "proxy_http_abort",
+		"reqId": "st-abort",
+	})
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		h, _ := ph.ActiveCount()
+		if h == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if h, _ := ph.ActiveCount(); h != 0 {
+		t.Fatalf("expected paused speedtest download to cleanup promptly after abort (elapsed=%v, active=%d)", time.Since(abortAt), h)
+	}
+}

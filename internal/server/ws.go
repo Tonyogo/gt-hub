@@ -78,13 +78,20 @@ type wsPeer struct {
 
 func newWSPeer(conn *protocol.Conn, caps protocol.Capabilities, endpoint string) *wsPeer {
 	conn.SetCaps(caps)
+	enablePriority := endpoint == "agent-ws" || endpoint == "agent-data-ws" || endpoint == "proxy-ws"
+	highMaxBytes := int64(0)
+	if enablePriority {
+		highMaxBytes = 4 * 1024 * 1024
+	}
 	p := &wsPeer{
 		conn:     conn,
 		caps:     caps,
 		endpoint: endpoint,
 	}
 	p.writer = protocol.NewAsyncWriter(protocol.AsyncWriterOptions{
-		MaxBytes: protocol.DefaultWSQueueMaxBytes,
+		MaxBytes:             protocol.DefaultWSQueueMaxBytes,
+		EnablePriority:       enablePriority,
+		HighPriorityMaxBytes: highMaxBytes,
 		WriteFn: func(frame protocol.AsyncFrame) error {
 			ctx, cancel := context.WithTimeout(context.Background(), wsPeerWriteTimeout)
 			defer cancel()
@@ -114,7 +121,7 @@ func (p *wsPeer) forceClose() {
 	_ = p.conn.CloseNow()
 }
 
-func (p *wsPeer) enqueueFrame(ctx context.Context, frame protocol.AsyncFrame) error {
+func (p *wsPeer) enqueueFrame(ctx context.Context, frame protocol.AsyncFrame, priority bool) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -123,7 +130,13 @@ func (p *wsPeer) enqueueFrame(ctx context.Context, frame protocol.AsyncFrame) er
 	if !p.IsOpen() {
 		return errors.New("websocket connection closed")
 	}
-	if !p.writer.Enqueue(frame) {
+	ok := false
+	if priority {
+		ok = p.writer.EnqueuePriority(frame)
+	} else {
+		ok = p.writer.Enqueue(frame)
+	}
+	if !ok {
 		if !p.IsOpen() {
 			return errors.New("websocket connection closed")
 		}
@@ -134,27 +147,37 @@ func (p *wsPeer) enqueueFrame(ctx context.Context, frame protocol.AsyncFrame) er
 }
 
 func (p *wsPeer) SendControl(ctx context.Context, payload map[string]any, id string) error {
+	typ, _ := payload["type"].(string)
+	priority := protocol.ShouldPrioritizeControlType(typ)
 	if p.conn.Caps().BinaryControl {
 		safeID := protocol.ClampPacketID(id)
 		pkt, err := protocol.EncodeControlJSONPacket(payload, safeID)
 		if err != nil {
 			return err
 		}
-		return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: true, Data: pkt})
+		return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: true, Data: pkt}, priority)
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: false, Data: []byte(protocol.WSPrefixJSON + string(raw))})
+	return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: false, Data: []byte(protocol.WSPrefixJSON + string(raw))}, priority)
 }
 
 func (p *wsPeer) SendBinary(ctx context.Context, payload []byte) error {
-	return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: true, Data: payload})
+	priority := false
+	if p.endpoint == "agent-ws" && len(payload) > 0 {
+		switch payload[0] {
+		case protocol.MsgTerminalRaw, protocol.MsgStreamInput, protocol.MsgStreamOutput, protocol.MsgHistorySync, protocol.MsgControlJSON:
+			priority = true
+		}
+	}
+	return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: true, Data: payload}, priority)
 }
 
 func (p *wsPeer) SendText(ctx context.Context, text string) error {
-	return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: false, Data: []byte(text)})
+	priority := p.endpoint == "agent-ws" && !strings.HasPrefix(text, protocol.WSPrefixJSON)
+	return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: false, Data: []byte(text)}, priority)
 }
 
 func (p *wsPeer) ReadMessage(ctx context.Context) (bool, []byte, error) {
@@ -393,10 +416,10 @@ func (h *wsHub) serveAgentWS(ctx context.Context, peer *wsPeer, r *http.Request)
 		"binaryControl":  peer.caps.BinaryControl,
 		"binaryFile":     peer.caps.BinaryFile,
 		"framedTerminal": peer.caps.FramedTerminal,
+		"maxProxyChunk":  peer.caps.MaxProxyChunk,
 	}
 	if peer.caps.ProxyDataChannels {
 		regCaps["proxyDataChannels"] = true
-		regCaps["maxProxyChunk"] = peer.caps.MaxProxyChunk
 	}
 	regPayload := map[string]any{
 		"type":            "registered",
@@ -696,13 +719,20 @@ func (h *wsHub) serveBrowserWS(ctx context.Context, peer *wsPeer, r *http.Reques
 
 		var ctrl map[string]any
 		if isBinary {
-			if len(data) > 0 && data[0] == protocol.MsgControlJSON {
+			if len(data) > 0 && data[0] == protocol.MsgControlJSON && (peer.caps.BinaryControl || peer.caps.FramedTerminal) {
 				if decoded, ok := protocol.DecodeControlJSONPacket(data); ok {
 					ctrl = decoded
 				} else {
 					continue
 				}
-			} else if peer.caps.BinaryControl {
+			} else if len(data) > 0 && data[0] == protocol.MsgTerminalRaw && peer.caps.FramedTerminal {
+				if dec, ok := protocol.DecodeBinaryPacket(data); ok {
+					if len(dec.Payload) > 0 {
+						sess.Write(dec.Payload)
+					}
+				}
+				continue
+			} else if peer.caps.BinaryControl || peer.caps.FramedTerminal {
 				continue
 			}
 		}
@@ -744,12 +774,16 @@ func (h *wsHub) serveBrowserWS(ctx context.Context, peer *wsPeer, r *http.Reques
 			case "pane_close":
 				h.s.hm.DestroyPaneSession(hostID, paneID, true)
 			case "ping":
-				_ = peer.SendControl(ctx, map[string]any{"type": "pong"}, hostID)
+				pongPayload := map[string]any{"type": "pong"}
+				if peer.caps.FramedTerminal {
+					pongPayload["framedTerminal"] = true
+				}
+				_ = peer.SendControl(ctx, pongPayload, hostID)
 			}
 			continue
 		}
 
-		if !isBinary || !peer.caps.BinaryControl {
+		if !isBinary || (!peer.caps.BinaryControl && !peer.caps.FramedTerminal) {
 			sess.Write(data)
 		}
 	}

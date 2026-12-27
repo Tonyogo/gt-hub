@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Tonyogo/gt-hub/internal/protocol"
@@ -55,6 +56,7 @@ type RegisterAgentOpts struct {
 type HostManager struct {
 	mu           sync.RWMutex
 	hosts        map[string]*ManagedHost
+	lastSeenMap  map[string]*atomic.Int64
 	sessions     map[string]*TerminalSession
 	paneSessions map[string]*TerminalSession
 	rpc          *RPCDispatcher
@@ -76,6 +78,7 @@ func NewHostManager(rpc *RPCDispatcher) *HostManager {
 	}
 	hm := &HostManager{
 		hosts:        make(map[string]*ManagedHost),
+		lastSeenMap:  make(map[string]*atomic.Int64),
 		sessions:     make(map[string]*TerminalSession),
 		paneSessions: make(map[string]*TerminalSession),
 		rpc:          rpc,
@@ -183,6 +186,31 @@ func (hm *HostManager) destroyHostResourcesLocked(id string, toDestroy *[]*Termi
 		}
 	}
 	delete(hm.hosts, id)
+	delete(hm.lastSeenMap, id)
+}
+
+func (hm *HostManager) setHostLastSeenLocked(id string, host *ManagedHost, now int64) {
+	if host != nil {
+		host.LastSeen = now
+	}
+	if ptr := hm.lastSeenMap[id]; ptr != nil {
+		ptr.Store(now)
+	} else {
+		p := &atomic.Int64{}
+		p.Store(now)
+		hm.lastSeenMap[id] = p
+	}
+}
+
+func (hm *HostManager) syncHostLastSeenLocked(id string, host *ManagedHost) {
+	if host == nil {
+		return
+	}
+	if ptr := hm.lastSeenMap[id]; ptr != nil {
+		if v := ptr.Load(); v > host.LastSeen {
+			host.LastSeen = v
+		}
+	}
 }
 
 func (hm *HostManager) PruneOfflineHosts(maxAge time.Duration) []string {
@@ -193,6 +221,7 @@ func (hm *HostManager) PruneOfflineHosts(maxAge time.Duration) []string {
 
 	hm.mu.Lock()
 	for id, host := range hm.hosts {
+		hm.syncHostLastSeenLocked(id, host)
 		if host.Status != "offline" {
 			continue
 		}
@@ -200,7 +229,7 @@ func (hm *HostManager) PruneOfflineHosts(maxAge time.Duration) []string {
 		if sess != nil {
 			if p := sess.AgentPeer(); p != nil && p.IsOpen() {
 				host.Status = "online"
-				host.LastSeen = now
+				hm.setHostLastSeenLocked(id, host, now)
 				continue
 			}
 		}
@@ -271,11 +300,12 @@ func (hm *HostManager) GetHosts() []ManagedHost {
 	hm.mu.Lock()
 	list := make([]ManagedHost, 0, len(hm.hosts))
 	for id, host := range hm.hosts {
+		hm.syncHostLastSeenLocked(id, host)
 		if host.Status == "offline" {
 			if sess := hm.sessions[id]; sess != nil {
 				if p := sess.AgentPeer(); p != nil && p.IsOpen() {
 					host.Status = "online"
-					host.LastSeen = now
+					hm.setHostLastSeenLocked(id, host, now)
 				}
 			}
 		}
@@ -304,11 +334,12 @@ func (hm *HostManager) GetHost(hostIDOrName string) *ManagedHost {
 	if host == nil {
 		return nil
 	}
+	hm.syncHostLastSeenLocked(canonicalID, host)
 	if host.Status == "offline" {
 		if sess := hm.sessions[canonicalID]; sess != nil {
 			if p := sess.AgentPeer(); p != nil && p.IsOpen() {
 				host.Status = "online"
-				host.LastSeen = now
+				hm.setHostLastSeenLocked(canonicalID, host, now)
 			}
 		}
 	}
@@ -335,7 +366,7 @@ func (hm *HostManager) GetSession(hostIDOrName, paneID string) *TerminalSession 
 		if p := sess.AgentPeer(); p != nil && p.IsOpen() {
 			if host.Status != "online" {
 				host.Status = "online"
-				host.LastSeen = now
+				hm.setHostLastSeenLocked(canonicalID, host, now)
 			}
 			if normalizedPane == "main" {
 				return sess
@@ -479,10 +510,11 @@ func (hm *HostManager) RegisterAgent(meta RegisterAgentOpts) (*ManagedHost, erro
 			Version:   meta.Version,
 		}
 		hm.hosts[id] = host
+		hm.setHostLastSeenLocked(id, host, now)
 	} else {
 		wasOffline := host.Status == "offline"
 		host.Status = "online"
-		host.LastSeen = now
+		hm.setHostLastSeenLocked(id, host, now)
 		host.Name = targetName
 		host.MachineID = machineID
 		if meta.StartTime != nil {
@@ -586,7 +618,7 @@ func (hm *HostManager) UnregisterAgent(hostID string, closingPeer PeerConn) {
 
 	if host := hm.hosts[canonicalID]; host != nil && host.Type == "agent" {
 		host.Status = "offline"
-		host.LastSeen = now
+		hm.setHostLastSeenLocked(canonicalID, host, now)
 	}
 	if sess != nil && (closingPeer == nil || sess.AgentPeer() == closingPeer) {
 		mainToNotify = sess
@@ -651,7 +683,7 @@ func (hm *HostManager) TouchAgent(hostID string, peer PeerConn, meta *RegisterAg
 	}
 
 	wasOffline := host.Status != "online"
-	host.LastSeen = now
+	hm.setHostLastSeenLocked(canonicalID, host, now)
 	if meta != nil && meta.StartTime != nil {
 		st := *meta.StartTime
 		host.StartTime = &st
@@ -688,15 +720,36 @@ func (hm *HostManager) TouchAgent(hostID string, peer PeerConn, meta *RegisterAg
 
 func (hm *HostManager) HandleAgentData(hostID string, data []byte) {
 	now := time.Now().UnixMilli()
-	hm.mu.Lock()
+	hm.mu.RLock()
 	canonicalID := hm.resolveCanonicalHostIDLocked(hostID)
 	if canonicalID == "" {
 		canonicalID = hostID
 	}
 	sess := hm.sessions[canonicalID]
-	if host := hm.hosts[canonicalID]; host != nil {
-		host.LastSeen = now
-		host.Status = "online"
+	host := hm.hosts[canonicalID]
+	ls := hm.lastSeenMap[canonicalID]
+	isOnline := host != nil && host.Status == "online"
+	if isOnline && ls != nil {
+		ls.Store(now)
+	}
+	hm.mu.RUnlock()
+
+	if isOnline {
+		if sess != nil {
+			sess.HandleData(data)
+		}
+		return
+	}
+
+	hm.mu.Lock()
+	canonicalID = hm.resolveCanonicalHostIDLocked(hostID)
+	if canonicalID == "" {
+		canonicalID = hostID
+	}
+	sess = hm.sessions[canonicalID]
+	if h := hm.hosts[canonicalID]; h != nil {
+		h.Status = "online"
+		hm.setHostLastSeenLocked(canonicalID, h, now)
 	}
 	hm.mu.Unlock()
 
@@ -714,8 +767,8 @@ func (hm *HostManager) HandleAgentHistorySync(hostID, history string) {
 	}
 	sess := hm.sessions[canonicalID]
 	if host := hm.hosts[canonicalID]; host != nil {
-		host.LastSeen = now
 		host.Status = "online"
+		hm.setHostLastSeenLocked(canonicalID, host, now)
 	}
 	hm.mu.Unlock()
 
@@ -772,13 +825,33 @@ func (hm *HostManager) HandleAgentPaneData(hostID, paneID string, data []byte) {
 		return
 	}
 	now := time.Now().UnixMilli()
-	hm.mu.Lock()
+	hm.mu.RLock()
 	canonicalID := hm.resolveCanonicalHostIDLocked(hostID)
 	if canonicalID == "" {
 		canonicalID = hostID
 	}
 	paneKey := canonicalID + "::" + normalizedPane
 	sess := hm.paneSessions[paneKey]
+	host := hm.hosts[canonicalID]
+	ls := hm.lastSeenMap[canonicalID]
+	isOnline := sess != nil && host != nil && host.Status == "online"
+	if isOnline && ls != nil {
+		ls.Store(now)
+	}
+	hm.mu.RUnlock()
+
+	if isOnline {
+		sess.HandleData(data)
+		return
+	}
+
+	hm.mu.Lock()
+	canonicalID = hm.resolveCanonicalHostIDLocked(hostID)
+	if canonicalID == "" {
+		canonicalID = hostID
+	}
+	paneKey = canonicalID + "::" + normalizedPane
+	sess = hm.paneSessions[paneKey]
 	if sess == nil {
 		var agentPeer PeerConn
 		if mainSess := hm.sessions[canonicalID]; mainSess != nil {
@@ -787,9 +860,9 @@ func (hm *HostManager) HandleAgentPaneData(hostID, paneID string, data []byte) {
 		sess = NewTerminalSession(canonicalID, agentPeer, normalizedPane)
 		hm.paneSessions[paneKey] = sess
 	}
-	if host := hm.hosts[canonicalID]; host != nil {
-		host.LastSeen = now
-		host.Status = "online"
+	if h := hm.hosts[canonicalID]; h != nil {
+		h.Status = "online"
+		hm.setHostLastSeenLocked(canonicalID, h, now)
 	}
 	hm.mu.Unlock()
 
@@ -819,8 +892,8 @@ func (hm *HostManager) HandleAgentPaneHistorySync(hostID, paneID, history string
 		hm.paneSessions[paneKey] = sess
 	}
 	if host := hm.hosts[canonicalID]; host != nil {
-		host.LastSeen = now
 		host.Status = "online"
+		hm.setHostLastSeenLocked(canonicalID, host, now)
 	}
 	hm.mu.Unlock()
 

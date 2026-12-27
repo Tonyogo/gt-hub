@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -554,4 +555,85 @@ func TestStreamSessionManagerRegistersBeforeTimer(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("expected timeout timer to terminate stream")
 	}
+}
+
+func TestTaskManagerAsyncLogRotationAndShutdownFlush(t *testing.T) {
+	dir := t.TempDir()
+	tm := NewTaskManager(dir, true)
+	tm.maxBufferSize = 256
+
+	rec := &taskRecord{
+		TaskID:    "rot-1",
+		Command:   "echo rot",
+		Cwd:       dir,
+		Status:    "completed",
+		StartTime: time.Now().UnixMilli(),
+	}
+	tm.mu.Lock()
+	tm.tasks[rec.TaskID] = rec
+	for i := 0; i < 40; i++ {
+		tm.appendOutputLocked(rec, "stdout", fmt.Sprintf("line-%02d-payload\n", i))
+	}
+	// Clear in-memory Chunks to exercise disk fallback (.log.1 + .log) via GetTask + Flush.
+	expectedTotal := rec.TotalBytes
+	rec.Chunks = nil
+	tm.mu.Unlock()
+
+	res, err := tm.GetTask("rot-1", 0)
+	if err != nil || res["success"] != true {
+		t.Fatalf("GetTask after rotation failed: res=%+v err=%v", res, err)
+	}
+	out, _ := res["output"].(string)
+	if !strings.Contains(out, "line-39-payload") {
+		t.Fatalf("expected rotated tail to contain latest output, got %q", out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "logs", "rot-1.log.1")); err != nil {
+		t.Fatalf("expected rotated backup log rot-1.log.1: %v", err)
+	}
+	if gotBytes, _ := res["totalBytes"].(int); gotBytes <= 0 || gotBytes > expectedTotal {
+		t.Fatalf("unexpected rotated disk byte count: got=%v expected<=%d", res["totalBytes"], expectedTotal)
+	}
+
+	// Enqueue debounced metadata and trailing log write, then call Shutdown() immediately and verify flush.
+	tm.mu.Lock()
+	tm.appendOutputLocked(rec, "stdout", "shutdown-tail\n")
+	tm.enqueueSaveMetaDebouncedLocked()
+	tm.mu.Unlock()
+	tm.Shutdown()
+
+	if rawMeta, err := os.ReadFile(filepath.Join(dir, "tasks.json")); err != nil || !strings.Contains(string(rawMeta), "rot-1") {
+		t.Fatalf("expected tasks.json flushed on Shutdown, err=%v raw=%s", err, string(rawMeta))
+	}
+	if rawLog, err := os.ReadFile(filepath.Join(dir, "logs", "rot-1.log")); err != nil || !strings.Contains(string(rawLog), "shutdown-tail") {
+		t.Fatalf("expected log flushed on Shutdown, err=%v raw=%s", err, string(rawLog))
+	}
+}
+
+func BenchmarkTaskManagerAppendLogThroughput(b *testing.B) {
+	dir := b.TempDir()
+	tm := NewTaskManager(dir, true)
+	defer tm.Shutdown()
+
+	rec := &taskRecord{
+		TaskID:    "bench-log",
+		Command:   "bench",
+		Cwd:       dir,
+		Status:    "running",
+		StartTime: time.Now().UnixMilli(),
+	}
+	tm.mu.Lock()
+	tm.tasks[rec.TaskID] = rec
+	tm.mu.Unlock()
+
+	line := strings.Repeat("X", 256) + "\n"
+	b.ReportAllocs()
+	b.SetBytes(int64(len(line)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tm.mu.Lock()
+		tm.appendOutputLocked(rec, "stdout", line)
+		tm.mu.Unlock()
+	}
+	b.StopTimer()
+	tm.Flush()
 }

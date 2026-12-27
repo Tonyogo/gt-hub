@@ -37,6 +37,14 @@ const (
 	maxPendingQueue   = 256 * 1024
 )
 
+var (
+	agentHeartbeatInterval     = HeartbeatInterval
+	agentHeartbeatTimeout      = HeartbeatTimeout
+	agentHeartbeatWriteTimeout = 5 * time.Second
+	agentBaseReconnectDelay    = 1000 * time.Millisecond
+	agentDataReconnectDelays   = []time.Duration{1 * time.Second, 2 * time.Second, 5 * time.Second, 15 * time.Second}
+)
+
 type DaemonStartOpts struct {
 	Server         string
 	Key            string
@@ -102,17 +110,20 @@ type agentRunner struct {
 	taskMgr    *TaskManager
 	cronSched  *CronScheduler
 	mainHist   *HistoryBuffer
-	secPanes   *SecondaryPanePtyManager
-	stdout     io.Writer
-	stderr     io.Writer
-	myPID      int
+	stdout              io.Writer
+	stderr              io.Writer
+	myPID               int
+	proxyStdClient      *http.Client
+	proxyInsecureClient *http.Client
 
 	mu               sync.Mutex
 	flushMu          sync.Mutex
 	daemonCtx        context.Context
 	conn             *protocol.Conn
+	connWriter       *protocol.AsyncWriter
 	handshakeSettled bool
 	ptyProc          PtyProcess
+	ptyStdinWriter   *protocol.AsyncWriter
 	ptyBatcher       *StreamBatcher
 	ptyCols          int
 	ptyRows          int
@@ -121,8 +132,9 @@ type agentRunner struct {
 	pendingOutBytes  int
 	streamMgr        *StreamSessionManager
 	proxyHandler     *ProxyHandler
-	dataConns        []*protocol.Conn
+	dataConns        map[string]*protocol.Conn
 	dataCancel       context.CancelFunc
+	dataWG           sync.WaitGroup
 
 	lastPong       atomic.Int64
 	activeFileRPC  atomic.Int64
@@ -208,39 +220,32 @@ func RunDaemon(ctx context.Context, opts DaemonStartOpts) error {
 	tm := NewTaskManager(filepath.Join(cfgDir, "tasks"), true)
 	defer tm.Shutdown()
 
-	r := &agentRunner{
-		opts:      opts,
-		store:     store,
-		dm:        dm,
-		hostID:    hostID,
-		hostName:  hostName,
-		hostname:  hostname,
-		machineID: machineID,
-		localIP:   getLocalIP(),
-		startMs:   time.Now().UnixMilli(),
-		permMode:  permMode,
-		taskMgr:   tm,
-		mainHist:  NewHistoryBuffer(DefaultMaxHistoryBytes, false, DefaultMaxHistoryLines),
-		stdout:    stdout,
-		stderr:    stderr,
-		myPID:     os.Getpid(),
-		ptyCols:   80,
-		ptyRows:   24,
-		daemonCtx: ctx,
-	}
+	proxyStdClient, proxyInsecureClient := NewSharedProxyHTTPClients()
+	defer proxyStdClient.CloseIdleConnections()
+	defer proxyInsecureClient.CloseIdleConnections()
 
-	r.secPanes = NewSecondaryPanePtyManager(
-		"",
-		"",
-		nil,
-		DefaultMaxHistoryBytes,
-		func(pkt []byte) { r.sendBinary(pkt) },
-		func(ctrl map[string]any) {
-			id, _ := ctrl["paneId"].(string)
-			r.sendControl(ctrl, id)
-		},
-	)
-	defer r.secPanes.CloseAll()
+	r := &agentRunner{
+		opts:                opts,
+		store:               store,
+		dm:                  dm,
+		hostID:              hostID,
+		hostName:            hostName,
+		hostname:            hostname,
+		machineID:           machineID,
+		localIP:             getLocalIP(),
+		startMs:             time.Now().UnixMilli(),
+		permMode:            permMode,
+		taskMgr:             tm,
+		mainHist:            NewHistoryBuffer(DefaultMaxHistoryBytes, false, DefaultMaxHistoryLines),
+		stdout:              stdout,
+		stderr:              stderr,
+		myPID:               os.Getpid(),
+		proxyStdClient:      proxyStdClient,
+		proxyInsecureClient: proxyInsecureClient,
+		ptyCols:             80,
+		ptyRows:             24,
+		daemonCtx:           ctx,
+	}
 
 	r.cronSched = NewCronScheduler(CronSchedulerOptions{
 		StorageFile: filepath.Join(cfgDir, "cron.json"),
@@ -313,7 +318,7 @@ func RunDaemon(ctx context.Context, opts DaemonStartOpts) error {
 		}
 
 		exp := math.Min(float64(r.reconnectCount), 8)
-		delay := time.Duration(1000*math.Pow(1.5, exp)) * time.Millisecond
+		delay := time.Duration(float64(agentBaseReconnectDelay) * math.Pow(1.5, exp))
 		if delay > maxReconnectDelay {
 			delay = maxReconnectDelay
 		}
@@ -330,34 +335,106 @@ func RunDaemon(ctx context.Context, opts DaemonStartOpts) error {
 	}
 }
 
-func (r *agentRunner) activeConn() *protocol.Conn {
+func newConnAsyncWriter(conn *protocol.Conn, writeTimeout time.Duration, onAbortOrErr func()) *protocol.AsyncWriter {
+	if writeTimeout <= 0 {
+		writeTimeout = 15 * time.Second
+	}
+	return protocol.NewAsyncWriter(protocol.AsyncWriterOptions{
+		MaxBytes:             protocol.DefaultWSQueueMaxBytes,
+		EnablePriority:       true,
+		HighPriorityMaxBytes: 4 * 1024 * 1024,
+		WriteFn: func(frame protocol.AsyncFrame) error {
+			sendCtx, cancel := context.WithTimeout(context.Background(), writeTimeout)
+			defer cancel()
+			if frame.Binary {
+				return conn.SendBinary(sendCtx, frame.Data)
+			}
+			return conn.SendText(sendCtx, string(frame.Data))
+		},
+		OnAbort: onAbortOrErr,
+		OnError: func(error) {
+			if onAbortOrErr != nil {
+				onAbortOrErr()
+			}
+		},
+	})
+}
+
+func encodeControlFrame(conn *protocol.Conn, payload map[string]any, id string) (protocol.AsyncFrame, error) {
+	if conn.Caps().BinaryControl {
+		pkt, err := protocol.EncodeControlJSONPacket(payload, protocol.ClampPacketID(id))
+		if err != nil {
+			return protocol.AsyncFrame{}, err
+		}
+		return protocol.AsyncFrame{Binary: true, Data: pkt}, nil
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return protocol.AsyncFrame{}, err
+	}
+	return protocol.AsyncFrame{Binary: false, Data: []byte(protocol.WSPrefixJSON + string(raw))}, nil
+}
+
+func enqueueConnControl(conn *protocol.Conn, writer *protocol.AsyncWriter, payload map[string]any, id string) bool {
+	if conn == nil || writer == nil {
+		return false
+	}
+	frame, err := encodeControlFrame(conn, payload, id)
+	if err != nil {
+		return false
+	}
+	typ, _ := payload["type"].(string)
+	if protocol.ShouldPrioritizeControlType(typ) {
+		return writer.EnqueuePriority(frame)
+	}
+	return writer.Enqueue(frame)
+}
+
+func isPriorityBinaryPacket(pkt []byte) bool {
+	if len(pkt) == 0 {
+		return false
+	}
+	switch pkt[0] {
+	case protocol.MsgTerminalRaw, protocol.MsgStreamInput, protocol.MsgStreamOutput, protocol.MsgHistorySync, protocol.MsgControlJSON:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *agentRunner) activeConn() (*protocol.Conn, *protocol.AsyncWriter) {
 	r.mu.Lock()
 	c := r.conn
+	w := r.connWriter
 	r.mu.Unlock()
-	return c
+	return c, w
 }
 
 func (r *agentRunner) sendControl(payload map[string]any, id string) {
-	c := r.activeConn()
-	if c == nil {
-		return
-	}
-	sendCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = c.SendControl(sendCtx, payload, id)
+	c, w := r.activeConn()
+	enqueueConnControl(c, w, payload, id)
 }
 
 func (r *agentRunner) sendBinary(pkt []byte) {
-	c := r.activeConn()
-	if c == nil || len(pkt) == 0 {
+	if len(pkt) == 0 {
 		return
 	}
-	sendCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = c.SendBinary(sendCtx, pkt)
+	_, w := r.activeConn()
+	if w == nil {
+		return
+	}
+	frame := protocol.AsyncFrame{Binary: true, Data: pkt}
+	if isPriorityBinaryPacket(pkt) {
+		_ = w.EnqueuePriority(frame)
+	} else {
+		_ = w.Enqueue(frame)
+	}
 }
 
-func (r *agentRunner) sendMainTerminalChunk(c *protocol.Conn, chunk []byte) error {
+func (r *agentRunner) sendMainTerminalChunk(c *protocol.Conn, w *protocol.AsyncWriter, chunk []byte) error {
+	if c == nil || w == nil {
+		return errors.New("agent connection not active")
+	}
 	payload := chunk
 	if c.Caps().FramedTerminal {
 		var err error
@@ -366,9 +443,22 @@ func (r *agentRunner) sendMainTerminalChunk(c *protocol.Conn, chunk []byte) erro
 			return err
 		}
 	}
-	sendCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return c.SendBinary(sendCtx, payload)
+	if !w.EnqueuePriority(protocol.AsyncFrame{Binary: true, Data: payload}) {
+		return errors.New("agent high-priority queue full or closed")
+	}
+	return nil
+}
+
+func (r *agentRunner) writeMainPTY(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	r.mu.Lock()
+	sw := r.ptyStdinWriter
+	r.mu.Unlock()
+	if sw != nil {
+		_ = sw.Enqueue(protocol.AsyncFrame{Binary: true, Data: data})
+	}
 }
 
 func (r *agentRunner) flushPendingOutput() {
@@ -377,9 +467,10 @@ func (r *agentRunner) flushPendingOutput() {
 
 	r.mu.Lock()
 	c := r.conn
+	w := r.connWriter
 	settled := r.handshakeSettled
 	queue := r.pendingOut
-	if c == nil || !settled || len(queue) == 0 {
+	if c == nil || w == nil || !settled || len(queue) == 0 {
 		r.mu.Unlock()
 		return
 	}
@@ -388,7 +479,7 @@ func (r *agentRunner) flushPendingOutput() {
 	r.mu.Unlock()
 
 	for i, chunk := range queue {
-		if err := r.sendMainTerminalChunk(c, chunk); err != nil {
+		if err := r.sendMainTerminalChunk(c, w, chunk); err != nil {
 			rem := queue[i:]
 			remBytes := 0
 			for _, b := range rem {
@@ -428,10 +519,15 @@ func (r *agentRunner) closeMainPTY() {
 	r.mu.Lock()
 	b := r.ptyBatcher
 	r.ptyBatcher = nil
+	sw := r.ptyStdinWriter
+	r.ptyStdinWriter = nil
 	p := r.ptyProc
 	r.ptyProc = nil
 	r.mu.Unlock()
 
+	if sw != nil {
+		sw.Close(false)
+	}
 	if b != nil {
 		b.Close()
 	}
@@ -462,11 +558,12 @@ func (r *agentRunner) spawnMainPTY(ctx context.Context) {
 
 		r.mu.Lock()
 		c := r.conn
+		w := r.connWriter
 		settled := r.handshakeSettled
 		hasPending := len(r.pendingOut) > 0
-		if c != nil && settled && !hasPending {
+		if c != nil && w != nil && settled && !hasPending {
 			r.mu.Unlock()
-			if err := r.sendMainTerminalChunk(c, batch); err == nil {
+			if err := r.sendMainTerminalChunk(c, w, batch); err == nil {
 				return
 			}
 			r.mu.Lock()
@@ -495,8 +592,17 @@ func (r *agentRunner) spawnMainPTY(ctx context.Context) {
 		return
 	}
 
+	stdinWriter := protocol.NewAsyncWriter(protocol.AsyncWriterOptions{
+		MaxBytes: protocol.DefaultStreamQueueMaxBytes,
+		WriteFn: func(frame protocol.AsyncFrame) error {
+			_, err := proc.Write(frame.Data)
+			return err
+		},
+	})
+
 	r.mu.Lock()
 	r.ptyProc = proc
+	r.ptyStdinWriter = stdinWriter
 	r.ptyBatcher = batcher
 	r.mu.Unlock()
 
@@ -512,12 +618,14 @@ func (r *agentRunner) spawnMainPTY(ctx context.Context) {
 			}
 		}
 		_, _ = proc.Wait()
+		stdinWriter.Close(false)
 		batcher.Close()
 
 		r.mu.Lock()
 		same := r.ptyGen == gen
 		if same {
 			r.ptyProc = nil
+			r.ptyStdinWriter = nil
 			r.ptyBatcher = nil
 		}
 		r.mu.Unlock()
@@ -550,6 +658,7 @@ func (r *agentRunner) connectAndServe(ctx context.Context) (rejectedErr error, e
 		"binaryFile":        "1",
 		"framedTerminal":    "1",
 		"proxyDataChannels": "1",
+		"maxProxyChunk":     strconv.Itoa(protocol.MaxProxyChunkBytes),
 	})
 	if err != nil {
 		return nil, err
@@ -582,13 +691,25 @@ func (r *agentRunner) connectAndServe(ctx context.Context) (rejectedErr error, e
 	connCtx, connCancel := context.WithCancel(ctx)
 	defer connCancel()
 
+	hbInterval, hbTimeout, _ := agentHeartbeatInterval, agentHeartbeatTimeout, agentHeartbeatWriteTimeout
+	connWriter := newConnAsyncWriter(conn, 15*time.Second, func() {
+		connCancel()
+		_ = conn.CloseNow()
+	})
+
 	proxyHandler := NewProxyHandler(ProxyHandlerOptions{
-		Enabled: !r.opts.NoProxy,
+		Enabled:        !r.opts.NoProxy,
+		MaxChunkBytes:  protocol.DefaultProxyChunkBytes,
+		StdClient:      r.proxyStdClient,
+		InsecureClient: r.proxyInsecureClient,
 		SendControl: func(msg map[string]any, id string) {
-			r.sendControl(msg, id)
+			enqueueConnControl(conn, connWriter, msg, id)
 		},
 		SendBinary: func(pkt []byte) {
-			r.sendBinary(pkt)
+			_ = connWriter.Enqueue(protocol.AsyncFrame{Binary: true, Data: pkt})
+		},
+		SendBinaryWait: func(sendCtx context.Context, pkt []byte) bool {
+			return connWriter.EnqueueWait(sendCtx, protocol.AsyncFrame{Binary: true, Data: pkt}, 512*1024)
 		},
 		OnActivity: func() {
 			r.lastPong.Store(time.Now().UnixMilli())
@@ -596,19 +717,22 @@ func (r *agentRunner) connectAndServe(ctx context.Context) (rejectedErr error, e
 	})
 
 	streamMgr := NewStreamSessionManager(
-		func(pkt []byte) { r.sendBinary(pkt) },
+		func(pkt []byte) {
+			_ = connWriter.EnqueuePriority(protocol.AsyncFrame{Binary: true, Data: pkt})
+		},
 		func(ctrl map[string]any) {
 			id := strVal(ctrl, "taskId")
 			if id == "" {
 				id = strVal(ctrl, "paneId")
 			}
-			r.sendControl(ctrl, id)
+			enqueueConnControl(conn, connWriter, ctrl, id)
 		},
 		DefaultMaxHistoryBytes,
 	)
 
 	r.mu.Lock()
 	r.conn = conn
+	r.connWriter = connWriter
 	r.handshakeSettled = false
 	r.proxyHandler = proxyHandler
 	r.streamMgr = streamMgr
@@ -618,15 +742,18 @@ func (r *agentRunner) connectAndServe(ctx context.Context) (rejectedErr error, e
 		r.closeDataChannels()
 		proxyHandler.CloseAll()
 		streamMgr.CloseAll()
+		connWriter.Close(false)
 		r.mu.Lock()
 		if r.conn == conn {
 			r.conn = nil
+			r.connWriter = nil
 			r.handshakeSettled = false
 			r.proxyHandler = nil
 			r.streamMgr = nil
 		}
 		r.mu.Unlock()
 		_ = conn.Close(websocket.StatusNormalClosure, "")
+		connWriter.Wait()
 	}()
 
 	// Registration grace timer (3s fallback if legacy Hub doesn't send registered)
@@ -636,7 +763,7 @@ func (r *agentRunner) connectAndServe(ctx context.Context) (rejectedErr error, e
 			r.handshakeSettled = true
 			cols, rows := r.ptyCols, r.ptyRows
 			r.mu.Unlock()
-			_ = conn.SendControl(connCtx, map[string]any{"type": "resize", "cols": cols, "rows": rows}, r.hostID)
+			enqueueConnControl(conn, connWriter, map[string]any{"type": "resize", "cols": cols, "rows": rows}, r.hostID)
 			r.flushPendingOutput()
 			return
 		}
@@ -644,9 +771,11 @@ func (r *agentRunner) connectAndServe(ctx context.Context) (rejectedErr error, e
 	})
 	defer graceTimer.Stop()
 
-	// Heartbeat loop
+	// Heartbeat loop (non-blocking enqueue to connWriter, immediate timeout detection on stalled connections)
+	hbDone := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(HeartbeatInterval)
+		defer close(hbDone)
+		ticker := time.NewTicker(hbInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -654,14 +783,22 @@ func (r *agentRunner) connectAndServe(ctx context.Context) (rejectedErr error, e
 				return
 			case <-ticker.C:
 				lastPong := time.UnixMilli(r.lastPong.Load())
-				if IsHeartbeatTimedOut(time.Now(), lastPong, int(r.activeFileRPC.Load()), HeartbeatTimeout) {
+				if IsHeartbeatTimedOut(time.Now(), lastPong, int(r.activeFileRPC.Load()), hbTimeout) {
 					connCancel()
-					_ = conn.Close(websocket.StatusGoingAway, "heartbeat timeout")
+					_ = conn.CloseNow()
 					return
 				}
-				_ = conn.SendControl(connCtx, map[string]any{"type": "ping"}, r.hostID)
+				if !enqueueConnControl(conn, connWriter, map[string]any{"type": "ping"}, r.hostID) {
+					connCancel()
+					_ = conn.CloseNow()
+					return
+				}
 			}
 		}
+	}()
+	defer func() {
+		connCancel()
+		<-hbDone
 	}()
 
 	for {
@@ -738,14 +875,10 @@ func (r *agentRunner) handleWSFrame(
 		case protocol.MsgTerminalRaw:
 			if dec, ok := protocol.DecodeBinaryPacket(data); ok {
 				if dec.ID == "main" {
-					r.mu.Lock()
-					p := r.ptyProc
-					r.mu.Unlock()
-					if p != nil {
-						_, _ = p.Write(dec.Payload)
-					}
+					r.writeMainPTY(dec.Payload)
 				} else {
-					r.secPanes.Write(dec.ID, dec.Payload)
+					ensureLegacyPaneStream(streamMgr, dec.ID, 80, 24)
+					streamMgr.WriteInput("pane-"+dec.ID, dec.Payload)
 				}
 				return nil
 			}
@@ -776,12 +909,7 @@ func (r *agentRunner) handleWSFrame(
 			}
 		}
 		if control == nil {
-			r.mu.Lock()
-			p := r.ptyProc
-			r.mu.Unlock()
-			if p != nil {
-				_, _ = p.Write(data)
-			}
+			r.writeMainPTY(data)
 			return nil
 		}
 	}
@@ -821,6 +949,14 @@ func (r *agentRunner) handleWSFrame(
 			if b, ok := caps["framedTerminal"].(bool); ok {
 				cur.FramedTerminal = b
 			}
+			if chunkN, ok := int64Val(caps, "maxProxyChunk"); ok && chunkN >= int64(protocol.DefaultProxyChunkBytes) {
+				n := int(chunkN)
+				if n > protocol.MaxProxyChunkBytes {
+					n = protocol.MaxProxyChunkBytes
+				}
+				cur.MaxProxyChunk = n
+				proxyHandler.SetMaxChunkBytes(n)
+			}
 			conn.SetCaps(cur)
 		}
 		r.handshakeSettled = true
@@ -832,7 +968,6 @@ func (r *agentRunner) handleWSFrame(
 		if isReconnection && r.mainHist.Size() > 0 {
 			r.sendHistorySync(false)
 		}
-		r.secPanes.SendAllHistorySync()
 		streamMgr.SendAllPaneHistorySync()
 
 		if sessionID := strVal(control, "proxyDataSessionId"); sessionID != "" && !r.opts.NoProxy {
@@ -843,7 +978,7 @@ func (r *agentRunner) handleWSFrame(
 			if count > 16 {
 				count = 16
 			}
-			r.openDataChannels(connCtx, sessionID, count, conn.Caps().BinaryControl)
+			r.openDataChannels(connCtx, sessionID, count, conn.Caps().BinaryControl, proxyHandler)
 		}
 
 	case "file_rpc":
@@ -894,7 +1029,7 @@ func (r *agentRunner) handleWSFrame(
 					}
 				}
 			}
-			_ = streamMgr.StartStream(StreamStartOpts{
+			streamMgr.StartStreamAsync(StreamStartOpts{
 				TaskID:      strVal(control, "taskId"),
 				Command:     strVal(control, "command"),
 				Cwd:         strVal(control, "cwd"),
@@ -908,7 +1043,7 @@ func (r *agentRunner) handleWSFrame(
 			})
 			return nil
 		}
-		HandleCmdExec(control, r.taskMgr, func(msg map[string]any, id string) { r.sendControl(msg, id) })
+		go HandleCmdExec(control, r.taskMgr, func(msg map[string]any, id string) { r.sendControl(msg, id) })
 
 	case "cmd_stream_input":
 		if b64 := strVal(control, "data"); b64 != "" {
@@ -937,7 +1072,8 @@ func (r *agentRunner) handleWSFrame(
 		rowsRaw, _ := int64Val(control, "rows")
 		cols, rows := ClampTermSize(int(colsRaw), int(rowsRaw))
 		if paneID != "" && paneID != "main" {
-			r.secPanes.Resize(paneID, cols, rows)
+			ensureLegacyPaneStream(streamMgr, paneID, cols, rows)
+			streamMgr.Resize("pane-"+paneID, cols, rows)
 			return nil
 		}
 		r.mu.Lock()
@@ -952,7 +1088,8 @@ func (r *agentRunner) handleWSFrame(
 	case "reset":
 		paneID := strVal(control, "paneId")
 		if paneID != "" && paneID != "main" {
-			r.secPanes.Reset(paneID)
+			streamMgr.Kill("pane-"+paneID, "SIGTERM")
+			ensureLegacyPaneStream(streamMgr, paneID, 80, 24)
 			return nil
 		}
 		r.mu.Lock()
@@ -973,9 +1110,9 @@ func (r *agentRunner) handleWSFrame(
 			streamID := "pane-" + paneID
 			if streamMgr.HasSession(streamID) {
 				streamMgr.SendHistorySync(streamID, paneID, true)
-				return nil
+			} else {
+				r.sendControl(map[string]any{"type": "history_sync", "paneId": paneID, "history": ""}, r.hostID)
 			}
-			r.secPanes.SendHistorySync(paneID, true)
 			return nil
 		}
 		r.sendHistorySync(true)
@@ -983,11 +1120,7 @@ func (r *agentRunner) handleWSFrame(
 	case "pane_close":
 		paneID := strVal(control, "paneId")
 		if paneID != "" && paneID != "main" {
-			streamID := "pane-" + paneID
-			if streamMgr.HasSession(streamID) {
-				streamMgr.Kill(streamID, "SIGTERM")
-			}
-			r.secPanes.ClosePane(paneID)
+			streamMgr.Kill("pane-"+paneID, "SIGTERM")
 		}
 	}
 	return nil
@@ -999,31 +1132,40 @@ func (r *agentRunner) closeDataChannels() {
 		r.dataCancel()
 		r.dataCancel = nil
 	}
-	conns := r.dataConns
+	conns := make([]*protocol.Conn, 0, len(r.dataConns))
+	for _, c := range r.dataConns {
+		if c != nil {
+			conns = append(conns, c)
+		}
+	}
 	r.dataConns = nil
 	r.mu.Unlock()
 
 	for _, c := range conns {
-		if c != nil {
-			_ = c.Close(websocket.StatusNormalClosure, "")
-		}
+		_ = c.CloseNow()
 	}
+	r.dataWG.Wait()
 }
 
-func (r *agentRunner) openDataChannels(parentCtx context.Context, sessionID string, count int, binaryControl bool) {
+func (r *agentRunner) openDataChannels(parentCtx context.Context, sessionID string, count int, binaryControl bool, proxyHandler *ProxyHandler) {
 	r.closeDataChannels()
 	dataCtx, dataCancel := context.WithCancel(parentCtx)
 	r.mu.Lock()
 	r.dataCancel = dataCancel
+	r.dataConns = make(map[string]*protocol.Conn, count)
 	r.mu.Unlock()
 
 	for i := 0; i < count; i++ {
 		channelID := strconv.Itoa(i)
-		go r.runDataChannel(dataCtx, sessionID, channelID, binaryControl)
+		r.dataWG.Add(1)
+		go func(cid string) {
+			defer r.dataWG.Done()
+			r.runDataChannel(dataCtx, sessionID, cid, binaryControl, proxyHandler)
+		}(channelID)
 	}
 }
 
-func (r *agentRunner) runDataChannel(ctx context.Context, sessionID, channelID string, binaryControl bool) {
+func (r *agentRunner) runDataChannel(ctx context.Context, sessionID, channelID string, binaryControl bool, ph *ProxyHandler) {
 	bcVal := "0"
 	if binaryControl {
 		bcVal = "1"
@@ -1033,6 +1175,7 @@ func (r *agentRunner) runDataChannel(ctx context.Context, sessionID, channelID s
 		"sessionId":     sessionID,
 		"channelId":     channelID,
 		"binaryControl": bcVal,
+		"maxProxyChunk": strconv.Itoa(protocol.MaxProxyChunkBytes),
 	})
 	if err != nil {
 		return
@@ -1042,52 +1185,113 @@ func (r *agentRunner) runDataChannel(ctx context.Context, sessionID, channelID s
 		headers.Set("x-admin-key", r.opts.Key)
 	}
 
+	attempt := 0
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		fatalReject, readErr := r.serveSingleDataChannel(ctx, wsURL, headers, channelID, attempt, binaryControl, ph)
+		if fatalReject || ctx.Err() != nil {
+			return
+		}
+		if readErr == nil {
+			attempt = 0
+		}
+		delays := agentDataReconnectDelays
+		if len(delays) == 0 {
+			delays = []time.Duration{time.Second}
+		}
+		idx := attempt
+		if idx >= len(delays) {
+			idx = len(delays) - 1
+		}
+		delay := delays[idx]
+		attempt++
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (r *agentRunner) serveSingleDataChannel(
+	ctx context.Context,
+	wsURL string,
+	headers http.Header,
+	channelID string,
+	attempt int,
+	binaryControl bool,
+	ph *ProxyHandler,
+) (fatalReject bool, err error) {
 	dialCtx, dialCancel := context.WithTimeout(ctx, HandshakeTimeout)
-	dc, _, err := protocol.Dial(dialCtx, wsURL, headers, false) // compression disabled
+	dc, resp, err := protocol.Dial(dialCtx, wsURL, headers, false) // compression disabled
 	dialCancel()
 	if err != nil {
-		return
+		if resp != nil {
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+				return true, err
+			}
+			_ = resp.Body.Close()
+		}
+		return false, err
 	}
 	dcCaps := dc.Caps()
 	dcCaps.BinaryControl = binaryControl
 	dc.SetCaps(dcCaps)
 
+	connKey := channelID + "#" + strconv.Itoa(attempt)
 	r.mu.Lock()
-	r.dataConns = append(r.dataConns, dc)
+	if r.dataConns != nil {
+		r.dataConns[connKey] = dc
+	}
 	r.mu.Unlock()
 
-	defer dc.Close(websocket.StatusNormalClosure, "")
-
-	ph := NewProxyHandler(ProxyHandlerOptions{
-		Enabled: !r.opts.NoProxy,
-		SendControl: func(msg map[string]any, id string) {
-			sendCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			_ = dc.SendControl(sendCtx, msg, id)
-		},
-		SendBinary: func(pkt []byte) {
-			sendCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			_ = dc.SendBinary(sendCtx, pkt)
-		},
-		OnActivity: func() {
-			r.lastPong.Store(time.Now().UnixMilli())
-		},
+	dcWriter := newConnAsyncWriter(dc, 15*time.Second, func() {
+		_ = dc.CloseNow()
 	})
-	defer ph.CloseAll()
+	sinkID := "dc-" + connKey
+	sink := NewProxySinkWithWait(
+		func(msg map[string]any, id string) {
+			enqueueConnControl(dc, dcWriter, msg, id)
+		},
+		func(pkt []byte) {
+			_ = dcWriter.Enqueue(protocol.AsyncFrame{Binary: true, Data: pkt})
+		},
+		func(sendCtx context.Context, pkt []byte) bool {
+			return dcWriter.EnqueueWait(sendCtx, protocol.AsyncFrame{Binary: true, Data: pkt}, 512*1024)
+		},
+	)
+
+	defer func() {
+		ph.CloseForSink(sinkID)
+		dcWriter.Close(false)
+		r.mu.Lock()
+		delete(r.dataConns, connKey)
+		r.mu.Unlock()
+		_ = dc.Close(websocket.StatusNormalClosure, "")
+		dcWriter.Wait()
+	}()
 
 	for {
-		isBin, data, err := dc.ReadMessage(ctx)
-		if err != nil {
-			return
+		isBin, data, readErr := dc.ReadMessage(ctx)
+		if readErr != nil {
+			var ce websocket.CloseError
+			if errors.As(readErr, &ce) && (ce.Code == websocket.StatusPolicyViolation || ce.Code == 4009 || ce.Code == websocket.StatusNormalClosure) {
+				return true, readErr
+			}
+			return false, readErr
 		}
 		if isBin && len(data) > 0 {
 			if data[0] == protocol.MsgControlJSON {
 				if ctrl, ok := protocol.DecodeControlJSONPacket(data); ok {
 					if strVal(ctrl, "type") == "ping" {
-						_ = dc.SendControl(ctx, map[string]any{"type": "pong"}, r.hostID)
+						enqueueConnControl(dc, dcWriter, map[string]any{"type": "pong"}, r.hostID)
 					} else {
-						ph.HandleControlMessage(ctrl)
+						ph.HandleControlMessageWithSink(ctrl, sinkID, sink)
 					}
 				}
 				continue
@@ -1102,13 +1306,33 @@ func (r *agentRunner) runDataChannel(ctx context.Context, sessionID, channelID s
 			var ctrl map[string]any
 			if json.Unmarshal([]byte(msgStr[len(protocol.WSPrefixJSON):]), &ctrl) == nil {
 				if strVal(ctrl, "type") == "ping" {
-					_ = dc.SendControl(ctx, map[string]any{"type": "pong"}, r.hostID)
+					enqueueConnControl(dc, dcWriter, map[string]any{"type": "pong"}, r.hostID)
 				} else {
-					ph.HandleControlMessage(ctrl)
+					ph.HandleControlMessageWithSink(ctrl, sinkID, sink)
 				}
 			}
 		}
 	}
+}
+
+func ensureLegacyPaneStream(streamMgr *StreamSessionManager, paneID string, cols, rows int) {
+	if paneID == "" || paneID == "main" || streamMgr == nil {
+		return
+	}
+	streamID := "pane-" + paneID
+	if streamMgr.HasSession(streamID) {
+		return
+	}
+	validCols, validRows := ClampTermSize(cols, rows)
+	streamMgr.StartStreamAsync(StreamStartOpts{
+		TaskID:      streamID,
+		Command:     DefaultShell(""),
+		Env:         map[string]string{"TERM_PROGRAM": "gemini-proxy-agent"},
+		Cols:        validCols,
+		Rows:        validRows,
+		TTY:         true,
+		Interactive: true,
+	})
 }
 
 func decodeBase64Any(s string) ([]byte, error) {

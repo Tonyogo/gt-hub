@@ -2,8 +2,10 @@ package terminal
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -768,5 +770,315 @@ func TestHostManagerReconnectClosedPeerAndCanceledRPC(t *testing.T) {
 	resFile := hm.SendFileRPC(canceled, "h-b", "list", "/", nil, nil, time.Second)
 	if resFile["success"] != false {
 		t.Fatalf("expected canceled SendFileRPC failure, got %+v", resFile)
+	}
+}
+
+func TestStreamChunkedDownloadPrefetchOrderingAndRangeZeroStat(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	fs := NewFileService(hm)
+
+	payload := make([]byte, 3*DefaultDownloadChunkSize+12345)
+	for i := range payload {
+		payload[i] = byte('A' + (i % 26))
+	}
+
+	var statCount atomic.Int32
+	var chunkReqCount atomic.Int32
+	var inflight atomic.Int32
+	var maxInflight atomic.Int32
+
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true, BinaryFile: true})
+	agentPeer.onControl = func(ctrl map[string]any) {
+		if ctrl["type"] != "file_rpc" {
+			return
+		}
+		reqID, _ := ctrl["reqId"].(string)
+		action, _ := ctrl["action"].(string)
+		params, _ := ctrl["params"].(map[string]any)
+		go func() {
+			if action == "stat" {
+				statCount.Add(1)
+				hm.HandleAgentRPCResponse(map[string]any{
+					"type":    "file_rpc_res",
+					"reqId":   reqID,
+					"success": true,
+					"data":    map[string]any{"size": float64(len(payload)), "isDirectory": false},
+				})
+				return
+			}
+			if action != "download_chunk" {
+				return
+			}
+			cur := inflight.Add(1)
+			for {
+				prev := maxInflight.Load()
+				if cur <= prev || maxInflight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inflight.Add(-1)
+			chunkReqCount.Add(1)
+
+			if rh, _ := params["rangeHeader"].(string); rh == "bytes=100-" {
+				// Return first slice in single RPC with range metadata + remaining chunks via stream.
+				end := len(payload) - 1
+				firstEnd := 100 + DefaultDownloadChunkSize
+				chunk := payload[100:firstEnd]
+				hm.HandleAgentRPCResponse(map[string]any{
+					"type":    "file_rpc_res",
+					"reqId":   reqID,
+					"success": true,
+					"data": map[string]any{
+						"size":        float64(len(payload)),
+						"offset":      float64(100),
+						"length":      float64(len(chunk)),
+						"rangeStart":  float64(100),
+						"rangeEnd":    float64(end),
+						"rangeLength": float64(len(payload) - 100),
+						"rawBuffer":   chunk,
+					},
+				})
+				return
+			}
+
+			if maxInline, ok := params["maxInlineBytes"].(int); ok && maxInline > 0 {
+				hm.HandleAgentRPCResponse(map[string]any{
+					"type":    "file_rpc_res",
+					"reqId":   reqID,
+					"success": true,
+					"data":    map[string]any{"tooLargeForInline": true, "size": float64(len(payload))},
+				})
+				return
+			}
+
+			offF, _ := numVal(params["offset"])
+			lenF, _ := numVal(params["length"])
+			off := int(offF)
+			length := int(lenF)
+			// Delay chunk 0 slightly so later chunks finish out of order and verify ordered reassembly.
+			if off == 0 {
+				time.Sleep(15 * time.Millisecond)
+			}
+			chunk := payload[off : off+length]
+			hm.HandleAgentRPCResponse(map[string]any{
+				"type":    "file_rpc_res",
+				"reqId":   reqID,
+				"success": true,
+				"data": map[string]any{
+					"size":      float64(len(payload)),
+					"offset":    float64(off),
+					"length":    float64(length),
+					"rawBuffer": chunk,
+				},
+			})
+		}()
+	}
+
+	_, err := hm.RegisterAgent(RegisterAgentOpts{HostID: "dl-host", AgentPeer: agentPeer})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Full stream download: should use multi-worker prefetch without StatFile
+	rc, totalSize, _, err := fs.OpenDownloadStream(context.Background(), "dl-host", "/tmp/big.bin", 0, 0, false, false)
+	if err != nil {
+		t.Fatalf("OpenDownloadStream: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("ReadAll full: %v", err)
+	}
+	if totalSize != int64(len(payload)) || !bytes.Equal(got, payload) {
+		t.Fatalf("full download mismatch: total=%d got=%d equal=%v", totalSize, len(got), bytes.Equal(got, payload))
+	}
+	if maxInflight.Load() < 2 {
+		t.Fatalf("expected concurrent prefetch workers >= 2, got %d", maxInflight.Load())
+	}
+
+	// Range download: should NOT issue StatFile RPC (0 extra Stat RTTs)
+	rngRes, err := fs.OpenRangeDownloadStream(context.Background(), "dl-host", "/tmp/big.bin", "bytes=100-")
+	if err != nil || rngRes.Reader == nil {
+		t.Fatalf("OpenRangeDownloadStream: res=%+v err=%v", rngRes, err)
+	}
+	rngBytes, err := io.ReadAll(rngRes.Reader)
+	_ = rngRes.Reader.Close()
+	if err != nil {
+		t.Fatalf("ReadAll range: %v", err)
+	}
+	if statCount.Load() != 0 {
+		t.Fatalf("expected 0 stat RPCs for range download, got %d", statCount.Load())
+	}
+	if !bytes.Equal(rngBytes, payload[100:]) {
+		t.Fatalf("range download mismatch: got=%d want=%d", len(rngBytes), len(payload)-100)
+	}
+}
+
+func TestUploadChunkGzipCompressionRoundTrip(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	fs := NewFileService(hm)
+
+	var seenBinary []byte
+	var seenParams map[string]any
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true, BinaryFile: true})
+	agentPeer.onBinary = func(pkt []byte) {
+		dec, ok := protocol.DecodeBinaryJSONBufferPacket(pkt)
+		if !ok || dec.MsgType != protocol.MsgFileChunkReq {
+			return
+		}
+		if p, ok := dec.Meta["params"].(map[string]any); ok {
+			seenParams = p
+		}
+		seenBinary = append([]byte(nil), dec.RawData...)
+		reqID := dec.ID
+		go hm.HandleAgentRPCResponse(map[string]any{
+			"type":    "file_rpc_res",
+			"reqId":   reqID,
+			"success": true,
+			"data":    map[string]any{"success": true},
+		})
+	}
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "up-host", AgentPeer: agentPeer})
+
+	plain := bytes.Repeat([]byte("log line compressible payload 1234567890\n"), 2000)
+	res := fs.UploadChunk(context.Background(), "up-host", "/tmp", "app.log", plain, 0, true, true)
+	if res["success"] != true {
+		t.Fatalf("UploadChunk failed: %+v", res)
+	}
+	if seenParams["encoding"] != "gzip" {
+		t.Fatalf("expected gzip encoding on compressible upload chunk, params=%+v", seenParams)
+	}
+	if len(seenBinary) >= len(plain) {
+		t.Fatalf("expected compressed payload smaller than plain (%d vs %d)", len(seenBinary), len(plain))
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(seenBinary))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	unzipped, _ := io.ReadAll(gr)
+	_ = gr.Close()
+	if !bytes.Equal(unzipped, plain) {
+		t.Fatalf("decompressed upload mismatch")
+	}
+}
+
+func TestSessionBinaryTerminalFraming(t *testing.T) {
+	sess := NewTerminalSession("bin-host", nil, "main")
+	defer sess.Destroy()
+
+	framedPeer := newMockPeer(protocol.Capabilities{BinaryControl: true, FramedTerminal: true})
+	legacyPeer := newMockPeer(protocol.Capabilities{})
+	sess.Attach(framedPeer)
+	sess.Attach(legacyPeer)
+
+	// Payload contains 0x08 (\b backspace), which must travel intact inside MsgTerminalRaw (0x03)
+	// and never collide with text WS frames or UTF-8 truncation.
+	rawOut := []byte("abc\x08\x08XYZ\r\n")
+	sess.HandleData(rawOut)
+	time.Sleep(25 * time.Millisecond)
+
+	framedPeer.mu.Lock()
+	var gotFramed []byte
+	for _, b := range framedPeer.binaries {
+		if pkt, ok := protocol.DecodeBinaryPacket(b); ok && pkt.MsgType == protocol.MsgTerminalRaw && pkt.ID == "main" {
+			gotFramed = append(gotFramed, pkt.Payload...)
+		}
+	}
+	framedTexts := len(framedPeer.texts)
+	framedPeer.mu.Unlock()
+
+	if framedTexts != 0 {
+		t.Fatalf("expected 0 text frames sent to FramedTerminal peer, got %d", framedTexts)
+	}
+	if !bytes.Equal(gotFramed, rawOut) {
+		t.Fatalf("framed output = %q, want %q", gotFramed, rawOut)
+	}
+
+	legacyPeer.mu.Lock()
+	legacyOut := strings.Join(legacyPeer.texts, "")
+	legacyBins := len(legacyPeer.binaries)
+	legacyPeer.mu.Unlock()
+	if legacyBins != 0 || legacyOut != string(rawOut) {
+		t.Fatalf("legacy peer got bins=%d text=%q, want 0 and %q", legacyBins, legacyOut, string(rawOut))
+	}
+
+	// History caching check on new FramedTerminal peer attach
+	framedLate := newMockPeer(protocol.Capabilities{BinaryControl: true, FramedTerminal: true})
+	sess.Attach(framedLate)
+	framedLate.mu.Lock()
+	var lateHist []byte
+	for _, b := range framedLate.binaries {
+		if pkt, ok := protocol.DecodeBinaryPacket(b); ok && pkt.MsgType == protocol.MsgTerminalRaw {
+			lateHist = append(lateHist, pkt.Payload...)
+		}
+	}
+	framedLate.mu.Unlock()
+	if !bytes.Contains(lateHist, []byte("XYZ")) {
+		t.Fatalf("expected binary history replay to framedLate, got %q", lateHist)
+	}
+}
+
+func BenchmarkFilePrefetchThroughput(b *testing.B) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	fs := NewFileService(hm)
+
+	payload := make([]byte, 4*1024*1024)
+	for i := range payload {
+		payload[i] = byte('a' + (i % 26))
+	}
+
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true, BinaryFile: true})
+	agentPeer.onControl = func(ctrl map[string]any) {
+		if ctrl["type"] != "file_rpc" {
+			return
+		}
+		reqID, _ := ctrl["reqId"].(string)
+		params, _ := ctrl["params"].(map[string]any)
+		go func() {
+			if maxInline, ok := params["maxInlineBytes"].(int); ok && maxInline > 0 {
+				hm.HandleAgentRPCResponse(map[string]any{
+					"type":    "file_rpc_res",
+					"reqId":   reqID,
+					"success": true,
+					"data":    map[string]any{"tooLargeForInline": true, "size": float64(len(payload))},
+				})
+				return
+			}
+			offF, _ := numVal(params["offset"])
+			lenF, _ := numVal(params["length"])
+			off := int(offF)
+			length := int(lenF)
+			hm.HandleAgentRPCResponse(map[string]any{
+				"type":    "file_rpc_res",
+				"reqId":   reqID,
+				"success": true,
+				"data": map[string]any{
+					"size":      float64(len(payload)),
+					"offset":    float64(off),
+					"length":    float64(length),
+					"rawBuffer": payload[off : off+length],
+				},
+			})
+		}()
+	}
+	if _, err := hm.RegisterAgent(RegisterAgentOpts{HostID: "bench-host", AgentPeer: agentPeer}); err != nil {
+		b.Fatal(err)
+	}
+
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rc, _, _, err := fs.OpenDownloadStream(context.Background(), "bench-host", fmt.Sprintf("/tmp/bench-%d.bin", i), 0, 0, false, false)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := io.Copy(io.Discard, rc); err != nil {
+			b.Fatal(err)
+		}
+		_ = rc.Close()
 	}
 }

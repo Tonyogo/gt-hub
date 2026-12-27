@@ -24,8 +24,84 @@ import (
 
 const (
 	DefaultMaxConcurrentProxy = 128
-	maxProxyChunkBytes        = 32 * 1024
+	maxProxyChunkBytes        = protocol.DefaultProxyChunkBytes
 )
+
+func clampProxyChunkBytes(n int) int {
+	if n <= protocol.DefaultProxyChunkBytes {
+		return protocol.DefaultProxyChunkBytes
+	}
+	if n >= protocol.MaxProxyChunkBytes {
+		return protocol.MaxProxyChunkBytes
+	}
+	return n
+}
+
+type ProxyResponseSink interface {
+	SendControl(msg map[string]any, id string)
+	SendBinary(pkt []byte)
+}
+
+type WaitingProxyResponseSink interface {
+	ProxyResponseSink
+	SendBinaryWait(ctx context.Context, pkt []byte) bool
+}
+
+type funcProxySink struct {
+	sendControl func(map[string]any, string)
+	sendBinary  func([]byte)
+}
+
+func (f funcProxySink) SendControl(msg map[string]any, id string) {
+	if f.sendControl != nil {
+		f.sendControl(msg, id)
+	}
+}
+
+func (f funcProxySink) SendBinary(pkt []byte) {
+	if f.sendBinary != nil {
+		f.sendBinary(pkt)
+	}
+}
+
+type waitingFuncProxySink struct {
+	funcProxySink
+	sendBinaryWait func(context.Context, []byte) bool
+}
+
+func (w waitingFuncProxySink) SendBinaryWait(ctx context.Context, pkt []byte) bool {
+	if w.sendBinaryWait != nil {
+		return w.sendBinaryWait(ctx, pkt)
+	}
+	w.SendBinary(pkt)
+	return ctx == nil || ctx.Err() == nil
+}
+
+func NewProxySink(sendControl func(map[string]any, string), sendBinary func([]byte)) ProxyResponseSink {
+	return funcProxySink{
+		sendControl: sendControl,
+		sendBinary:  sendBinary,
+	}
+}
+
+func NewProxySinkWithWait(
+	sendControl func(map[string]any, string),
+	sendBinary func([]byte),
+	sendBinaryWait func(context.Context, []byte) bool,
+) WaitingProxyResponseSink {
+	return waitingFuncProxySink{
+		funcProxySink: funcProxySink{
+			sendControl: sendControl,
+			sendBinary:  sendBinary,
+		},
+		sendBinaryWait: sendBinaryWait,
+	}
+}
+
+type proxyRoute struct {
+	sinkID string
+	sink   ProxyResponseSink
+}
 
 var defaultProbeTargets = []string{
 	"https://1.1.1.1/cdn-cgi/trace",
@@ -190,7 +266,17 @@ func ProbeOutboundTarget(ctx context.Context, targetURL string, timeout time.Dur
 	req.Header.Set("User-Agent", "gt-agent-probe/1.0")
 	req.Header.Set("Accept", "*/*")
 
-	client := &http.Client{Timeout: timeout}
+	tr := &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		DisableKeepAlives:   true,
+		TLSHandshakeTimeout: timeout,
+	}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return TargetProbeResult{URL: targetURL, OK: false, LatencyMs: elapsedMs(), Error: err.Error()}
@@ -207,15 +293,47 @@ func ProbeOutboundTarget(ctx context.Context, targetURL string, timeout time.Dur
 }
 
 type ProxyHandlerOptions struct {
-	Enabled       bool
-	MaxConcurrent int
-	SendControl   func(map[string]any, string)
-	SendBinary    func([]byte)
-	OnActivity    func()
+	Enabled        bool
+	MaxConcurrent  int
+	MaxChunkBytes  int
+	SendControl    func(map[string]any, string)
+	SendBinary     func([]byte)
+	SendBinaryWait func(context.Context, []byte) bool
+	OnActivity     func()
+	StdClient      *http.Client
+	InsecureClient *http.Client
+}
+
+func newProxyHTTPTransport(insecure bool) *http.Transport {
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	if insecure {
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	return tr
+}
+
+func NewSharedProxyHTTPClients() (std, insecure *http.Client) {
+	checkRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &http.Client{
+			Transport:     newProxyHTTPTransport(false),
+			CheckRedirect: checkRedirect,
+		}, &http.Client{
+			Transport:     newProxyHTTPTransport(true),
+			CheckRedirect: checkRedirect,
+		}
 }
 
 type httpProxyState struct {
 	reqID       string
+	sinkID      string
+	sink        ProxyResponseSink
 	cancel      context.CancelFunc
 	pw          *io.PipeWriter
 	reqWriter   *protocol.AsyncWriter
@@ -223,18 +341,42 @@ type httpProxyState struct {
 	isSpeedtest bool
 	aborted     atomic.Bool
 	paused      atomic.Bool
+	flowMu      sync.Mutex
+	lastFlowSeq int64
 	resumeCh    chan struct{}
 	recvBytes   atomic.Int64
 	startTime   time.Time
 }
 
+func (s *httpProxyState) applyFlowControl(paused bool, seq int64, hasSeq bool) {
+	s.flowMu.Lock()
+	if hasSeq && seq > 0 {
+		if seq <= s.lastFlowSeq {
+			s.flowMu.Unlock()
+			return
+		}
+		s.lastFlowSeq = seq
+	}
+	s.paused.Store(paused)
+	s.flowMu.Unlock()
+	if !paused {
+		select {
+		case s.resumeCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
 type tcpProxyState struct {
 	streamID          string
+	sinkID            string
+	sink              ProxyResponseSink
 	mu                sync.Mutex
 	conn              net.Conn
 	writer            *protocol.AsyncWriter
 	connecting        bool
 	cancelDial        context.CancelFunc
+	cancelStream      context.CancelFunc
 	pendingWrites     [][]byte
 	pendingWriteBytes int
 	closed            atomic.Bool
@@ -243,16 +385,19 @@ type tcpProxyState struct {
 const maxPendingTCPDialBytes = 1 * 1024 * 1024
 
 type ProxyHandler struct {
-	opts          ProxyHandlerOptions
-	maxConcurrent int
-	mu            sync.Mutex
-	httpReqs      map[string]*httpProxyState
-	tcpSockets    map[string]*tcpProxyState
-	seedMu        sync.Mutex
-	seedBuf       []byte
-	seedCounter   uint32
-	stdClient     *http.Client
+	opts           ProxyHandlerOptions
+	maxConcurrent  int
+	maxChunkBytes  atomic.Int32
+	mu             sync.Mutex
+	httpReqs       map[string]*httpProxyState
+	tcpSockets     map[string]*tcpProxyState
+	routes         map[string]proxyRoute
+	defaultSink    ProxyResponseSink
+	seedBuf        []byte
+	seedCounter    atomic.Uint32
+	stdClient      *http.Client
 	insecureClient *http.Client
+	ownsClients    bool
 }
 
 func NewProxyHandler(opts ProxyHandlerOptions) *ProxyHandler {
@@ -260,34 +405,149 @@ func NewProxyHandler(opts ProxyHandlerOptions) *ProxyHandler {
 	if maxC <= 0 {
 		maxC = DefaultMaxConcurrentProxy
 	}
-	seed := make([]byte, maxProxyChunkBytes)
+	seed := make([]byte, protocol.MaxProxyChunkBytes)
 	_, _ = rand.Read(seed)
-	return &ProxyHandler{
-		opts:          opts,
-		maxConcurrent: maxC,
-		httpReqs:      map[string]*httpProxyState{},
-		tcpSockets:    map[string]*tcpProxyState{},
-		seedBuf:       seed,
-		stdClient: &http.Client{
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
-		insecureClient: &http.Client{
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	stdClient := opts.StdClient
+	insecureClient := opts.InsecureClient
+	ownsClients := false
+	if stdClient == nil || insecureClient == nil {
+		ownsClients = true
+		defStd, defInsecure := NewSharedProxyHTTPClients()
+		if stdClient == nil {
+			stdClient = defStd
+		}
+		if insecureClient == nil {
+			insecureClient = defInsecure
+		}
+	}
+	var defSink ProxyResponseSink = funcProxySink{
+		sendControl: opts.SendControl,
+		sendBinary:  opts.SendBinary,
+	}
+	if opts.SendBinaryWait != nil {
+		defSink = waitingFuncProxySink{
+			funcProxySink: funcProxySink{
+				sendControl: opts.SendControl,
+				sendBinary:  opts.SendBinary,
 			},
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
+			sendBinaryWait: opts.SendBinaryWait,
+		}
+	}
+	ph := &ProxyHandler{
+		opts:           opts,
+		maxConcurrent:  maxC,
+		httpReqs:       map[string]*httpProxyState{},
+		tcpSockets:     map[string]*tcpProxyState{},
+		routes:         map[string]proxyRoute{},
+		defaultSink:    defSink,
+		seedBuf:        seed,
+		stdClient:      stdClient,
+		insecureClient: insecureClient,
+		ownsClients:    ownsClients,
+	}
+	ph.maxChunkBytes.Store(int32(clampProxyChunkBytes(opts.MaxChunkBytes)))
+	return ph
+}
+
+func (p *ProxyHandler) SetMaxChunkBytes(n int) {
+	p.maxChunkBytes.Store(int32(clampProxyChunkBytes(n)))
+}
+
+func (p *ProxyHandler) chunkBytes() int {
+	return clampProxyChunkBytes(int(p.maxChunkBytes.Load()))
+}
+
+func (p *ProxyHandler) resolveSink(sinkID string, sink ProxyResponseSink, id string) (ProxyResponseSink, string) {
+	if sink != nil {
+		return sink, sinkID
+	}
+	if id != "" {
+		p.mu.Lock()
+		route, ok := p.routes[id]
+		p.mu.Unlock()
+		if ok && route.sink != nil {
+			return route.sink, route.sinkID
+		}
+	}
+	return p.defaultSink, sinkID
+}
+
+func (p *ProxyHandler) sendControlToSink(sink ProxyResponseSink, msg map[string]any, id string) {
+	if sink != nil {
+		sink.SendControl(msg, id)
+		return
+	}
+	p.sendControl(msg, id)
+}
+
+func (p *ProxyHandler) sendChunkedToSink(sink ProxyResponseSink, msgType byte, id string, payload []byte) {
+	if sink == nil {
+		p.sendChunked(msgType, id, payload)
+		return
+	}
+	chunkLimit := p.chunkBytes()
+	safeID := protocol.ClampPacketID(id)
+	if len(payload) <= chunkLimit {
+		if pkt, err := protocol.EncodeBinaryPacket(msgType, safeID, payload); err == nil {
+			sink.SendBinary(pkt)
+		}
+		return
+	}
+	for off := 0; off < len(payload); off += chunkLimit {
+		end := off + chunkLimit
+		if end > len(payload) {
+			end = len(payload)
+		}
+		if pkt, err := protocol.EncodeBinaryPacket(msgType, safeID, payload[off:end]); err == nil {
+			sink.SendBinary(pkt)
+		}
 	}
 }
 
+func (p *ProxyHandler) sendChunkedToSinkWait(ctx context.Context, sink ProxyResponseSink, msgType byte, id string, payload []byte) bool {
+	if sink == nil {
+		sink = p.defaultSink
+	}
+	waitSink, hasWait := sink.(WaitingProxyResponseSink)
+	if !hasWait {
+		p.sendChunkedToSink(sink, msgType, id, payload)
+		return ctx == nil || ctx.Err() == nil
+	}
+	chunkLimit := p.chunkBytes()
+	safeID := protocol.ClampPacketID(id)
+	if len(payload) <= chunkLimit {
+		pkt, err := protocol.EncodeBinaryPacket(msgType, safeID, payload)
+		if err != nil {
+			return true
+		}
+		return waitSink.SendBinaryWait(ctx, pkt)
+	}
+	for off := 0; off < len(payload); off += chunkLimit {
+		end := off + chunkLimit
+		if end > len(payload) {
+			end = len(payload)
+		}
+		pkt, err := protocol.EncodeBinaryPacket(msgType, safeID, payload[off:end])
+		if err != nil {
+			continue
+		}
+		if !waitSink.SendBinaryWait(ctx, pkt) {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *ProxyHandler) nextRandomChunk(size int) []byte {
-	p.seedMu.Lock()
-	p.seedCounter++
-	v := binary.LittleEndian.Uint32(p.seedBuf[:4]) ^ p.seedCounter
-	binary.LittleEndian.PutUint32(p.seedBuf[:4], v)
 	out := make([]byte, size)
-	copy(out, p.seedBuf[:size])
-	p.seedMu.Unlock()
+	for off := 0; off < size; {
+		n := copy(out[off:], p.seedBuf)
+		off += n
+	}
+	v := p.seedCounter.Add(1)
+	if len(out) >= 4 {
+		binary.LittleEndian.PutUint32(out[:4], v)
+	}
 	return out
 }
 
@@ -301,15 +561,16 @@ func (p *ProxyHandler) sendChunked(msgType byte, id string, payload []byte) {
 	if p.opts.SendBinary == nil {
 		return
 	}
+	chunkLimit := p.chunkBytes()
 	safeID := protocol.ClampPacketID(id)
-	if len(payload) <= maxProxyChunkBytes {
+	if len(payload) <= chunkLimit {
 		if pkt, err := protocol.EncodeBinaryPacket(msgType, safeID, payload); err == nil {
 			p.opts.SendBinary(pkt)
 		}
 		return
 	}
-	for off := 0; off < len(payload); off += maxProxyChunkBytes {
-		end := off + maxProxyChunkBytes
+	for off := 0; off < len(payload); off += chunkLimit {
+		end := off + chunkLimit
 		if end > len(payload) {
 			end = len(payload)
 		}
@@ -326,13 +587,17 @@ func (p *ProxyHandler) ActiveCount() (httpCount, tcpCount int) {
 }
 
 func (p *ProxyHandler) HandleControlMessage(msg map[string]any) bool {
+	return p.HandleControlMessageWithSink(msg, "", nil)
+}
+
+func (p *ProxyHandler) HandleControlMessageWithSink(msg map[string]any, sinkID string, sink ProxyResponseSink) bool {
 	if msg == nil {
 		return false
 	}
 	typ := strVal(msg, "type")
 	switch typ {
 	case "proxy_http_start":
-		p.handleHTTPStart(msg)
+		p.handleHTTPStartWithSink(msg, sinkID, sink)
 		return true
 	case "proxy_http_req_end":
 		p.handleHTTPReqEnd(msg)
@@ -342,40 +607,38 @@ func (p *ProxyHandler) HandleControlMessage(msg map[string]any) bool {
 		return true
 	case "proxy_http_pause":
 		reqID := strVal(msg, "reqId")
+		seq, hasSeq := int64Val(msg, "seq")
 		p.mu.Lock()
 		st := p.httpReqs[reqID]
 		p.mu.Unlock()
 		if st != nil {
-			st.paused.Store(true)
+			st.applyFlowControl(true, seq, hasSeq)
 		}
 		return true
 	case "proxy_http_resume":
 		reqID := strVal(msg, "reqId")
+		seq, hasSeq := int64Val(msg, "seq")
 		p.mu.Lock()
 		st := p.httpReqs[reqID]
 		p.mu.Unlock()
 		if st != nil {
-			st.paused.Store(false)
-			select {
-			case st.resumeCh <- struct{}{}:
-			default:
-			}
+			st.applyFlowControl(false, seq, hasSeq)
 		}
 		return true
 	case "proxy_tcp_connect":
-		p.handleTCPConnect(msg)
+		p.handleTCPConnectWithSink(msg, sinkID, sink)
 		return true
 	case "proxy_tcp_close":
 		p.handleTCPClose(msg)
 		return true
 	case "proxy_list_ports":
-		p.handleListPorts(msg)
+		p.handleListPortsWithSink(msg, sink)
 		return true
 	case "proxy_net_ping":
-		p.handleNetPing(msg)
+		p.handleNetPingWithSink(msg, sink)
 		return true
 	case "proxy_net_probe":
-		p.handleNetProbe(msg)
+		p.handleNetProbeWithSink(msg, sink)
 		return true
 	default:
 		return false
@@ -407,9 +670,10 @@ func (p *ProxyHandler) HandleBinaryFrame(pkt protocol.BinaryPacket) bool {
 					p.mu.Lock()
 					if p.httpReqs[pkt.ID] == st {
 						delete(p.httpReqs, pkt.ID)
+						delete(p.routes, pkt.ID)
 					}
 					p.mu.Unlock()
-					p.sendControl(map[string]any{
+					p.sendControlToSink(st.sink, map[string]any{
 						"type":  "proxy_http_end",
 						"reqId": pkt.ID,
 						"error": "Request body buffer overflow",
@@ -447,9 +711,10 @@ func (p *ProxyHandler) HandleBinaryFrame(pkt protocol.BinaryPacket) bool {
 						p.mu.Lock()
 						if p.tcpSockets[pkt.ID] == st {
 							delete(p.tcpSockets, pkt.ID)
+							delete(p.routes, pkt.ID)
 						}
 						p.mu.Unlock()
-						p.sendControl(map[string]any{
+						p.sendControlToSink(st.sink, map[string]any{
 							"type":     "proxy_tcp_close",
 							"streamId": pkt.ID,
 							"error":    "TCP pre-connect buffer overflow",
@@ -475,9 +740,10 @@ func (p *ProxyHandler) HandleBinaryFrame(pkt protocol.BinaryPacket) bool {
 					p.mu.Lock()
 					if p.tcpSockets[pkt.ID] == st {
 						delete(p.tcpSockets, pkt.ID)
+						delete(p.routes, pkt.ID)
 					}
 					p.mu.Unlock()
-					p.sendControl(map[string]any{
+					p.sendControlToSink(st.sink, map[string]any{
 						"type":     "proxy_tcp_close",
 						"streamId": pkt.ID,
 						"error":    "TCP stream buffer overflow",
@@ -497,6 +763,11 @@ func (p *ProxyHandler) HandleBinaryFrame(pkt protocol.BinaryPacket) bool {
 }
 
 func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
+	p.handleHTTPStartWithSink(msg, "", nil)
+}
+
+func (p *ProxyHandler) handleHTTPStartWithSink(msg map[string]any, sinkID string, sink ProxyResponseSink) {
+	respSink, resolvedSinkID := p.resolveSink(sinkID, sink, "")
 	reqID := strVal(msg, "reqId")
 	method := strings.ToUpper(strings.TrimSpace(strVal(msg, "method")))
 	if method == "" {
@@ -511,7 +782,7 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 	insecure, _ := boolVal(msg, "insecure")
 
 	if !p.opts.Enabled {
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":  "proxy_http_end",
 			"reqId": reqID,
 			"error": "Proxy disabled on this agent",
@@ -523,7 +794,7 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 	p.mu.Lock()
 	if _, dup := p.httpReqs[reqID]; dup {
 		p.mu.Unlock()
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":  "proxy_http_end",
 			"reqId": reqID,
 			"error": "Duplicate proxy reqId",
@@ -534,7 +805,7 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 	active := len(p.httpReqs) + len(p.tcpSockets)
 	p.mu.Unlock()
 	if active >= p.maxConcurrent {
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":  "proxy_http_end",
 			"reqId": reqID,
 			"error": "Max concurrent proxy streams exceeded",
@@ -549,7 +820,7 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 		if err != nil {
 			errMsg = fmt.Sprintf("Invalid URL: %v", err)
 		}
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":  "proxy_http_end",
 			"reqId": reqID,
 			"error": errMsg,
@@ -559,7 +830,7 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 	}
 
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":  "proxy_http_end",
 			"reqId": reqID,
 			"error": fmt.Sprintf("Unsupported protocol: %s:", parsed.Scheme),
@@ -569,7 +840,7 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 	}
 
 	if parsed.Hostname() == "internal.speedtest" {
-		p.handleSpeedtestHTTP(reqID, parsed, bodyEnd)
+		p.handleSpeedtestHTTP(reqID, parsed, bodyEnd, resolvedSinkID, respSink)
 		return
 	}
 
@@ -617,7 +888,7 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 		if pw != nil {
 			_ = pw.Close()
 		}
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":  "proxy_http_end",
 			"reqId": reqID,
 			"error": err.Error(),
@@ -647,6 +918,8 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 
 	st := &httpProxyState{
 		reqID:     reqID,
+		sinkID:    resolvedSinkID,
+		sink:      respSink,
 		cancel:    cancel,
 		pw:        pw,
 		reqWriter: reqWriter,
@@ -664,7 +937,7 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 		if pw != nil {
 			_ = pw.Close()
 		}
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":  "proxy_http_end",
 			"reqId": reqID,
 			"error": "Duplicate proxy reqId",
@@ -673,6 +946,7 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 		return
 	}
 	p.httpReqs[reqID] = st
+	p.routes[reqID] = proxyRoute{sinkID: resolvedSinkID, sink: respSink}
 	p.mu.Unlock()
 
 	client := p.stdClient
@@ -693,6 +967,7 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 			p.mu.Lock()
 			if p.httpReqs[reqID] == st {
 				delete(p.httpReqs, reqID)
+				delete(p.routes, reqID)
 			}
 			p.mu.Unlock()
 		}()
@@ -706,7 +981,7 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 			if timedOut.Load() || ctx.Err() == context.DeadlineExceeded {
 				code = "ETIMEDOUT"
 			}
-			p.sendControl(map[string]any{
+			p.sendControlToSink(respSink, map[string]any{
 				"type":  "proxy_http_end",
 				"reqId": reqID,
 				"error": err.Error(),
@@ -730,7 +1005,7 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 				respHeaders[lk] = vals
 			}
 		}
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":          "proxy_http_headers",
 			"reqId":         reqID,
 			"statusCode":    resp.StatusCode,
@@ -738,33 +1013,42 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 			"headers":       respHeaders,
 		}, reqID)
 
-		buf := make([]byte, maxProxyChunkBytes)
+		buf := make([]byte, protocol.MaxProxyChunkBytes)
 		for {
-			for st.paused.Load() && !st.aborted.Load() {
-				select {
-				case <-st.resumeCh:
-				case <-ctx.Done():
-					return
-				case <-time.After(50 * time.Millisecond):
+			if st.paused.Load() && !st.aborted.Load() {
+				pauseTimer := time.NewTimer(50 * time.Millisecond)
+				for st.paused.Load() && !st.aborted.Load() {
+					select {
+					case <-st.resumeCh:
+					case <-ctx.Done():
+						pauseTimer.Stop()
+						return
+					case <-pauseTimer.C:
+						pauseTimer.Reset(50 * time.Millisecond)
+					}
 				}
+				pauseTimer.Stop()
 			}
 			if st.aborted.Load() {
 				return
 			}
-			n, rErr := resp.Body.Read(buf)
+			readCap := p.chunkBytes()
+			n, rErr := resp.Body.Read(buf[:readCap])
 			if n > 0 {
 				resetIdle()
 				if p.opts.OnActivity != nil {
 					p.opts.OnActivity()
 				}
-				p.sendChunked(protocol.MsgProxyHTTPResBody, reqID, buf[:n])
+				if !p.sendChunkedToSinkWait(ctx, respSink, protocol.MsgProxyHTTPResBody, reqID, buf[:n]) {
+					return
+				}
 			}
 			if rErr != nil {
 				if rErr == io.EOF {
 					if p.opts.OnActivity != nil {
 						p.opts.OnActivity()
 					}
-					p.sendControl(map[string]any{
+					p.sendControlToSink(respSink, map[string]any{
 						"type":  "proxy_http_end",
 						"reqId": reqID,
 					}, reqID)
@@ -773,7 +1057,7 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 					if timedOut.Load() {
 						code = "ETIMEDOUT"
 					}
-					p.sendControl(map[string]any{
+					p.sendControlToSink(respSink, map[string]any{
 						"type":  "proxy_http_end",
 						"reqId": reqID,
 						"error": rErr.Error(),
@@ -786,7 +1070,7 @@ func (p *ProxyHandler) handleHTTPStart(msg map[string]any) {
 	}()
 }
 
-func (p *ProxyHandler) handleSpeedtestHTTP(reqID string, parsed *url.URL, bodyEnd bool) {
+func (p *ProxyHandler) handleSpeedtestHTTP(reqID string, parsed *url.URL, bodyEnd bool, sinkID string, respSink ProxyResponseSink) {
 	switch parsed.Path {
 	case "/download":
 		totalBytes := 16 * 1024 * 1024
@@ -802,16 +1086,21 @@ func (p *ProxyHandler) handleSpeedtestHTTP(reqID string, parsed *url.URL, bodyEn
 			totalBytes = 256 * 1024 * 1024
 		}
 
+		dlCtx, dlCancel := context.WithCancel(context.Background())
 		st := &httpProxyState{
 			reqID:       reqID,
+			sinkID:      sinkID,
+			sink:        respSink,
+			cancel:      dlCancel,
 			isSpeedtest: true,
 			resumeCh:    make(chan struct{}, 1),
 		}
 		p.mu.Lock()
 		p.httpReqs[reqID] = st
+		p.routes[reqID] = proxyRoute{sinkID: sinkID, sink: respSink}
 		p.mu.Unlock()
 
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":          "proxy_http_headers",
 			"reqId":         reqID,
 			"statusCode":    200,
@@ -825,38 +1114,56 @@ func (p *ProxyHandler) handleSpeedtestHTTP(reqID string, parsed *url.URL, bodyEn
 
 		go func() {
 			defer func() {
+				dlCancel()
 				p.mu.Lock()
-				delete(p.httpReqs, reqID)
+				if p.httpReqs[reqID] == st {
+					delete(p.httpReqs, reqID)
+					delete(p.routes, reqID)
+				}
 				p.mu.Unlock()
 			}()
 
 			sent := 0
 			for sent < totalBytes {
-				if st.aborted.Load() {
+				if st.aborted.Load() || dlCtx.Err() != nil {
 					return
 				}
-				for st.paused.Load() && !st.aborted.Load() {
-					select {
-					case <-st.resumeCh:
-					case <-time.After(20 * time.Millisecond):
+				if st.paused.Load() && !st.aborted.Load() {
+					pauseTimer := time.NewTimer(20 * time.Millisecond)
+					for st.paused.Load() && !st.aborted.Load() {
+						select {
+						case <-st.resumeCh:
+						case <-dlCtx.Done():
+							pauseTimer.Stop()
+							return
+						case <-pauseTimer.C:
+							pauseTimer.Reset(20 * time.Millisecond)
+						}
 					}
+					pauseTimer.Stop()
+				}
+				if st.aborted.Load() || dlCtx.Err() != nil {
+					return
 				}
 				chunkSize := totalBytes - sent
-				if chunkSize > maxProxyChunkBytes {
-					chunkSize = maxProxyChunkBytes
+				maxChunk := p.chunkBytes()
+				if chunkSize > maxChunk {
+					chunkSize = maxChunk
 				}
 				chunk := p.nextRandomChunk(chunkSize)
 				if p.opts.OnActivity != nil {
 					p.opts.OnActivity()
 				}
-				p.sendChunked(protocol.MsgProxyHTTPResBody, reqID, chunk)
+				if !p.sendChunkedToSinkWait(dlCtx, respSink, protocol.MsgProxyHTTPResBody, reqID, chunk) {
+					return
+				}
 				sent += chunkSize
 			}
-			if !st.aborted.Load() {
+			if !st.aborted.Load() && dlCtx.Err() == nil {
 				if p.opts.OnActivity != nil {
 					p.opts.OnActivity()
 				}
-				p.sendControl(map[string]any{
+				p.sendControlToSink(respSink, map[string]any{
 					"type":  "proxy_http_end",
 					"reqId": reqID,
 				}, reqID)
@@ -866,19 +1173,22 @@ func (p *ProxyHandler) handleSpeedtestHTTP(reqID string, parsed *url.URL, bodyEn
 	case "/upload":
 		st := &httpProxyState{
 			reqID:       reqID,
+			sinkID:      sinkID,
+			sink:        respSink,
 			isSpeedtest: true,
 			startTime:   time.Now(),
 			resumeCh:    make(chan struct{}, 1),
 		}
 		p.mu.Lock()
 		p.httpReqs[reqID] = st
+		p.routes[reqID] = proxyRoute{sinkID: sinkID, sink: respSink}
 		p.mu.Unlock()
 		if bodyEnd {
 			p.handleHTTPReqEnd(map[string]any{"reqId": reqID})
 		}
 
 	default:
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":  "proxy_http_end",
 			"reqId": reqID,
 			"error": fmt.Sprintf("Unknown internal speedtest endpoint: %s", parsed.Path),
@@ -895,12 +1205,14 @@ func (p *ProxyHandler) handleHTTPReqEnd(msg map[string]any) {
 	if st == nil {
 		return
 	}
+	respSink, _ := p.resolveSink(st.sinkID, st.sink, reqID)
 	if p.opts.OnActivity != nil {
 		p.opts.OnActivity()
 	}
 	if st.isSpeedtest {
 		p.mu.Lock()
 		delete(p.httpReqs, reqID)
+		delete(p.routes, reqID)
 		p.mu.Unlock()
 		durMs := time.Since(st.startTime).Milliseconds()
 		if durMs < 1 {
@@ -910,7 +1222,7 @@ func (p *ProxyHandler) handleHTTPReqEnd(msg map[string]any) {
 			"receivedBytes":   st.recvBytes.Load(),
 			"agentDurationMs": durMs,
 		})
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":          "proxy_http_headers",
 			"reqId":         reqID,
 			"statusCode":    200,
@@ -921,8 +1233,8 @@ func (p *ProxyHandler) handleHTTPReqEnd(msg map[string]any) {
 				"cache-control":  "no-store",
 			},
 		}, reqID)
-		p.sendChunked(protocol.MsgProxyHTTPResBody, reqID, body)
-		p.sendControl(map[string]any{
+		p.sendChunkedToSink(respSink, protocol.MsgProxyHTTPResBody, reqID, body)
+		p.sendControlToSink(respSink, map[string]any{
 			"type":  "proxy_http_end",
 			"reqId": reqID,
 		}, reqID)
@@ -947,6 +1259,7 @@ func (p *ProxyHandler) handleHTTPAbort(msg map[string]any) {
 	st := p.httpReqs[reqID]
 	if st != nil {
 		delete(p.httpReqs, reqID)
+		delete(p.routes, reqID)
 	}
 	p.mu.Unlock()
 	if st != nil {
@@ -961,6 +1274,11 @@ func (p *ProxyHandler) handleHTTPAbort(msg map[string]any) {
 }
 
 func (p *ProxyHandler) handleTCPConnect(msg map[string]any) {
+	p.handleTCPConnectWithSink(msg, "", nil)
+}
+
+func (p *ProxyHandler) handleTCPConnectWithSink(msg map[string]any, sinkID string, sink ProxyResponseSink) {
+	respSink, resolvedSinkID := p.resolveSink(sinkID, sink, "")
 	streamID := strVal(msg, "streamId")
 	host := strings.TrimSpace(strVal(msg, "host"))
 	if host == "" {
@@ -973,7 +1291,7 @@ func (p *ProxyHandler) handleTCPConnect(msg map[string]any) {
 	}
 
 	if streamID == "" || len(streamID) > 255 || !hasPort || port < 1 || port > 65535 || host == "" {
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":     "proxy_tcp_close",
 			"streamId": streamID,
 			"error":    "Invalid proxy_tcp_connect parameters",
@@ -983,7 +1301,7 @@ func (p *ProxyHandler) handleTCPConnect(msg map[string]any) {
 	}
 
 	if !p.opts.Enabled {
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":     "proxy_tcp_close",
 			"streamId": streamID,
 			"error":    "Proxy disabled on this agent",
@@ -993,17 +1311,22 @@ func (p *ProxyHandler) handleTCPConnect(msg map[string]any) {
 	}
 
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	streamCtx, cancelStream := context.WithCancel(context.Background())
 	st := &tcpProxyState{
-		streamID:   streamID,
-		connecting: true,
-		cancelDial: cancelDial,
+		streamID:     streamID,
+		sinkID:       resolvedSinkID,
+		sink:         respSink,
+		connecting:   true,
+		cancelDial:   cancelDial,
+		cancelStream: cancelStream,
 	}
 
 	p.mu.Lock()
 	if _, dup := p.tcpSockets[streamID]; dup {
 		p.mu.Unlock()
 		cancelDial()
-		p.sendControl(map[string]any{
+		cancelStream()
+		p.sendControlToSink(respSink, map[string]any{
 			"type":     "proxy_tcp_close",
 			"streamId": streamID,
 			"error":    "Duplicate streamId",
@@ -1015,7 +1338,8 @@ func (p *ProxyHandler) handleTCPConnect(msg map[string]any) {
 	if active >= p.maxConcurrent {
 		p.mu.Unlock()
 		cancelDial()
-		p.sendControl(map[string]any{
+		cancelStream()
+		p.sendControlToSink(respSink, map[string]any{
 			"type":     "proxy_tcp_close",
 			"streamId": streamID,
 			"error":    "Max concurrent proxy streams exceeded",
@@ -1024,10 +1348,12 @@ func (p *ProxyHandler) handleTCPConnect(msg map[string]any) {
 		return
 	}
 	p.tcpSockets[streamID] = st
+	p.routes[streamID] = proxyRoute{sinkID: resolvedSinkID, sink: respSink}
 	p.mu.Unlock()
 
 	go func() {
 		defer cancelDial()
+		defer cancelStream()
 		addr := net.JoinHostPort(host, strconv.FormatInt(port, 10))
 		var dialer net.Dialer
 		conn, err := dialer.DialContext(dialCtx, "tcp", addr)
@@ -1035,10 +1361,11 @@ func (p *ProxyHandler) handleTCPConnect(msg map[string]any) {
 			p.mu.Lock()
 			if p.tcpSockets[streamID] == st {
 				delete(p.tcpSockets, streamID)
+				delete(p.routes, streamID)
 			}
 			p.mu.Unlock()
 			if !st.closed.Load() {
-				p.sendControl(map[string]any{
+				p.sendControlToSink(respSink, map[string]any{
 					"type":     "proxy_tcp_close",
 					"streamId": streamID,
 					"error":    err.Error(),
@@ -1060,10 +1387,12 @@ func (p *ProxyHandler) handleTCPConnect(msg map[string]any) {
 			},
 			OnAbort: func() {
 				st.closed.Store(true)
+				cancelStream()
 				_ = conn.Close()
 			},
 			OnError: func(error) {
 				st.closed.Store(true)
+				cancelStream()
 				_ = conn.Close()
 			},
 		})
@@ -1094,9 +1423,10 @@ func (p *ProxyHandler) handleTCPConnect(msg map[string]any) {
 				p.mu.Lock()
 				if p.tcpSockets[streamID] == st {
 					delete(p.tcpSockets, streamID)
+					delete(p.routes, streamID)
 				}
 				p.mu.Unlock()
-				p.sendControl(map[string]any{
+				p.sendControlToSink(respSink, map[string]any{
 					"type":     "proxy_tcp_close",
 					"streamId": streamID,
 					"error":    "TCP stream buffer overflow",
@@ -1109,19 +1439,23 @@ func (p *ProxyHandler) handleTCPConnect(msg map[string]any) {
 		if p.opts.OnActivity != nil {
 			p.opts.OnActivity()
 		}
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":     "proxy_tcp_connected",
 			"streamId": streamID,
 		}, streamID)
 
-		buf := make([]byte, maxProxyChunkBytes)
+		buf := make([]byte, protocol.MaxProxyChunkBytes)
 		for {
-			n, rErr := conn.Read(buf)
+			readCap := p.chunkBytes()
+			n, rErr := conn.Read(buf[:readCap])
 			if n > 0 {
 				if p.opts.OnActivity != nil {
 					p.opts.OnActivity()
 				}
-				p.sendChunked(protocol.MsgProxyTCPData, streamID, buf[:n])
+				if !p.sendChunkedToSinkWait(streamCtx, respSink, protocol.MsgProxyTCPData, streamID, buf[:n]) {
+					st.closed.Store(true)
+					break
+				}
 			}
 			if rErr != nil {
 				break
@@ -1132,13 +1466,14 @@ func (p *ProxyHandler) handleTCPConnect(msg map[string]any) {
 		stillActive := p.tcpSockets[streamID] == st
 		if stillActive {
 			delete(p.tcpSockets, streamID)
+			delete(p.routes, streamID)
 		}
 		p.mu.Unlock()
 		writer.Close(false)
 		_ = conn.Close()
 
 		if stillActive && !st.closed.Load() {
-			p.sendControl(map[string]any{
+			p.sendControlToSink(respSink, map[string]any{
 				"type":     "proxy_tcp_close",
 				"streamId": streamID,
 			}, streamID)
@@ -1152,12 +1487,14 @@ func (p *ProxyHandler) handleTCPClose(msg map[string]any) {
 	st := p.tcpSockets[streamID]
 	if st != nil {
 		delete(p.tcpSockets, streamID)
+		delete(p.routes, streamID)
 	}
 	p.mu.Unlock()
 	if st != nil {
 		st.closed.Store(true)
 		st.mu.Lock()
 		cancelDial := st.cancelDial
+		cancelStream := st.cancelStream
 		writer := st.writer
 		conn := st.conn
 		st.pendingWrites = nil
@@ -1165,6 +1502,9 @@ func (p *ProxyHandler) handleTCPClose(msg map[string]any) {
 		st.mu.Unlock()
 		if cancelDial != nil {
 			cancelDial()
+		}
+		if cancelStream != nil {
+			cancelStream()
 		}
 		if writer != nil {
 			writer.Close(false)
@@ -1175,13 +1515,14 @@ func (p *ProxyHandler) handleTCPClose(msg map[string]any) {
 	}
 }
 
-func (p *ProxyHandler) handleListPorts(msg map[string]any) {
+func (p *ProxyHandler) handleListPortsWithSink(msg map[string]any, sink ProxyResponseSink) {
+	respSink, _ := p.resolveSink("", sink, "")
 	reqID := strVal(msg, "reqId")
 	if reqID == "" {
 		return
 	}
 	if !p.opts.Enabled {
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":    "proxy_list_ports_res",
 			"reqId":   reqID,
 			"success": false,
@@ -1195,7 +1536,7 @@ func (p *ProxyHandler) handleListPorts(msg map[string]any) {
 		if ports == nil {
 			ports = []ListeningPortInfo{}
 		}
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":    "proxy_list_ports_res",
 			"reqId":   reqID,
 			"success": true,
@@ -1204,7 +1545,8 @@ func (p *ProxyHandler) handleListPorts(msg map[string]any) {
 	}()
 }
 
-func (p *ProxyHandler) handleNetPing(msg map[string]any) {
+func (p *ProxyHandler) handleNetPingWithSink(msg map[string]any, sink ProxyResponseSink) {
+	respSink, _ := p.resolveSink("", sink, "")
 	reqID := strVal(msg, "reqId")
 	if reqID == "" {
 		return
@@ -1212,20 +1554,21 @@ func (p *ProxyHandler) handleNetPing(msg map[string]any) {
 	if p.opts.OnActivity != nil {
 		p.opts.OnActivity()
 	}
-	p.sendControl(map[string]any{
+	p.sendControlToSink(respSink, map[string]any{
 		"type":           "proxy_net_ping_res",
 		"reqId":          reqID,
 		"agentTimestamp": time.Now().UnixMilli(),
 	}, reqID)
 }
 
-func (p *ProxyHandler) handleNetProbe(msg map[string]any) {
+func (p *ProxyHandler) handleNetProbeWithSink(msg map[string]any, sink ProxyResponseSink) {
+	respSink, _ := p.resolveSink("", sink, "")
 	reqID := strVal(msg, "reqId")
 	if reqID == "" {
 		return
 	}
 	if !p.opts.Enabled {
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":    "proxy_net_probe_res",
 			"reqId":   reqID,
 			"success": false,
@@ -1263,7 +1606,7 @@ func (p *ProxyHandler) handleNetProbe(msg map[string]any) {
 			}(i, target)
 		}
 		wg.Wait()
-		p.sendControl(map[string]any{
+		p.sendControlToSink(respSink, map[string]any{
 			"type":    "proxy_net_probe_res",
 			"reqId":   reqID,
 			"success": true,
@@ -1272,22 +1615,34 @@ func (p *ProxyHandler) handleNetProbe(msg map[string]any) {
 	}()
 }
 
-func (p *ProxyHandler) CloseAll() {
-	p.mu.Lock()
-	httpList := make([]*httpProxyState, 0, len(p.httpReqs))
-	for id, st := range p.httpReqs {
-		httpList = append(httpList, st)
-		delete(p.httpReqs, id)
+func (p *ProxyHandler) CloseForSink(sinkID string) {
+	if sinkID == "" {
+		return
 	}
-	tcpList := make([]*tcpProxyState, 0, len(p.tcpSockets))
+	p.mu.Lock()
+	var httpList []*httpProxyState
+	for id, st := range p.httpReqs {
+		if st.sinkID == sinkID {
+			httpList = append(httpList, st)
+			delete(p.httpReqs, id)
+			delete(p.routes, id)
+		}
+	}
+	var tcpList []*tcpProxyState
 	for id, st := range p.tcpSockets {
-		tcpList = append(tcpList, st)
-		delete(p.tcpSockets, id)
+		if st.sinkID == sinkID {
+			tcpList = append(tcpList, st)
+			delete(p.tcpSockets, id)
+			delete(p.routes, id)
+		}
 	}
 	p.mu.Unlock()
 
 	for _, st := range httpList {
 		st.aborted.Store(true)
+		if st.reqWriter != nil {
+			st.reqWriter.Close(false)
+		}
 		if st.cancel != nil {
 			st.cancel()
 		}
@@ -1297,6 +1652,86 @@ func (p *ProxyHandler) CloseAll() {
 	}
 	for _, st := range tcpList {
 		st.closed.Store(true)
-		_ = st.conn.Close()
+		st.mu.Lock()
+		cancelDial := st.cancelDial
+		cancelStream := st.cancelStream
+		writer := st.writer
+		conn := st.conn
+		st.pendingWrites = nil
+		st.pendingWriteBytes = 0
+		st.mu.Unlock()
+		if cancelDial != nil {
+			cancelDial()
+		}
+		if cancelStream != nil {
+			cancelStream()
+		}
+		if writer != nil {
+			writer.Close(false)
+		}
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}
+}
+
+func (p *ProxyHandler) CloseAll() {
+	p.mu.Lock()
+	httpList := make([]*httpProxyState, 0, len(p.httpReqs))
+	for id, st := range p.httpReqs {
+		httpList = append(httpList, st)
+		delete(p.httpReqs, id)
+		delete(p.routes, id)
+	}
+	tcpList := make([]*tcpProxyState, 0, len(p.tcpSockets))
+	for id, st := range p.tcpSockets {
+		tcpList = append(tcpList, st)
+		delete(p.tcpSockets, id)
+		delete(p.routes, id)
+	}
+	p.mu.Unlock()
+
+	for _, st := range httpList {
+		st.aborted.Store(true)
+		if st.reqWriter != nil {
+			st.reqWriter.Close(false)
+		}
+		if st.cancel != nil {
+			st.cancel()
+		}
+		if st.pw != nil {
+			_ = st.pw.CloseWithError(io.ErrClosedPipe)
+		}
+	}
+	for _, st := range tcpList {
+		st.closed.Store(true)
+		st.mu.Lock()
+		cancelDial := st.cancelDial
+		cancelStream := st.cancelStream
+		writer := st.writer
+		conn := st.conn
+		st.pendingWrites = nil
+		st.pendingWriteBytes = 0
+		st.mu.Unlock()
+		if cancelDial != nil {
+			cancelDial()
+		}
+		if cancelStream != nil {
+			cancelStream()
+		}
+		if writer != nil {
+			writer.Close(false)
+		}
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}
+	if p.ownsClients {
+		if p.stdClient != nil {
+			p.stdClient.CloseIdleConnections()
+		}
+		if p.insecureClient != nil {
+			p.insecureClient.CloseIdleConnections()
+		}
 	}
 }

@@ -1312,7 +1312,6 @@ export default function UnifiedTerminalView({
                   controlledHostId={activeHostId}
                   onControlledHostChange={handleHostChange}
                   hideInnerHostSelector={true}
-                  onConnectionChange={setConnectionStatus}
                   onSelectModeChange={setIsSelectMode}
                   onRequestAddNode={() => setIsAddNodeModalOpen(true)}
                 />

@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -733,5 +735,217 @@ func TestLocalAgentServerURL(t *testing.T) {
 				t.Fatalf("localAgentServerURL(%q) = %q, want %q", tc.host, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestLogServiceSSEKeepalive(t *testing.T) {
+	origInterval := logSSEKeepaliveInterval
+	logSSEKeepaliveInterval = 25 * time.Millisecond
+	defer func() { logSSEKeepaliveInterval = origInterval }()
+
+	srv := New(config.HubConfig{Host: "127.0.0.1", Port: 0, AdminSecretKey: "k"},
+		WithCronDir(t.TempDir()), WithScriptsDir(t.TempDir()), WithReleaseCacheDir(t.TempDir()))
+	defer srv.Shutdown(time.Second)
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/terminal/logs?stream=true", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("x-admin-key", "k")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	br := bufio.NewReader(resp.Body)
+	var sawKeepalive atomic.Bool
+	for i := 0; i < 8; i++ {
+		line, rErr := br.ReadString('\n')
+		if strings.HasPrefix(line, ": keepalive") {
+			sawKeepalive.Store(true)
+			break
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	if !sawKeepalive.Load() {
+		t.Fatal("expected ': keepalive' SSE comment frame during idle stream")
+	}
+}
+
+func TestBrowserWSBinaryTerminalFramingAndDownloadGzip(t *testing.T) {
+	t.Setenv("GT_CONFIG_DIR", t.TempDir())
+	t.Setenv("GT_AGENT_NAME", "bin-term-agent")
+
+	secret := "bin-secret-key"
+	workDir := t.TempDir()
+	srv := New(config.HubConfig{
+		Host:           "127.0.0.1",
+		Port:           0,
+		AdminSecretKey: secret,
+		TimeZone:       "Asia/Shanghai",
+		EnableUI:       false,
+	}, WithCronDir(t.TempDir()), WithScriptsDir(t.TempDir()), WithReleaseCacheDir(t.TempDir()))
+	defer srv.Shutdown(2 * time.Second)
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	agentCtx, agentCancel := context.WithCancel(context.Background())
+	defer agentCancel()
+	agentDone := make(chan error, 1)
+	go func() {
+		agentDone <- agent.RunDaemon(agentCtx, agent.DaemonStartOpts{
+			Server:    ts.URL,
+			Key:       secret,
+			HostID:    "bin-node-1",
+			Workspace: workDir,
+			Store:     config.NewStore(t.TempDir()),
+			Stdout:    io.Discard,
+			Stderr:    io.Discard,
+		})
+	}()
+	defer func() {
+		agentCancel()
+		select {
+		case <-agentDone:
+		case <-time.After(3 * time.Second):
+		}
+	}()
+
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if h := srv.HostManager().GetHost("bin-node-1"); h != nil && h.Status == "online" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if h := srv.HostManager().GetHost("bin-node-1"); h == nil || h.Status != "online" {
+		t.Fatalf("agent not online: %+v", h)
+	}
+
+	// Acquire WS ticket and connect with binaryControl=1&framedTerminal=1
+	reqTkt, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/auth/ticket", nil)
+	reqTkt.Header.Set("x-admin-key", secret)
+	respTkt, err := http.DefaultClient.Do(reqTkt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tktBody struct {
+		Ticket string `json:"ticket"`
+	}
+	_ = json.NewDecoder(respTkt.Body).Decode(&tktBody)
+	respTkt.Body.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/terminal/ws?hostId=bin-node-1&ticket=" + tktBody.Ticket + "&binaryControl=1&framedTerminal=1"
+	bConn, _, err := protocol.Dial(context.Background(), wsURL, nil, true)
+	if err != nil {
+		t.Fatalf("browser WS dial: %v", err)
+	}
+	defer bConn.Close(websocket.StatusNormalClosure, "")
+
+	// Send binary control ping -> expect MsgControlJSON pong with framedTerminal:true
+	pingPkt, err := protocol.EncodeControlJSONPacket(map[string]any{"type": "ping"}, "bin-node-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bConn.SendBinary(context.Background(), pingPkt); err != nil {
+		t.Fatal(err)
+	}
+	resizePkt, _ := protocol.EncodeControlJSONPacket(map[string]any{"type": "resize", "cols": 100, "rows": 30}, "bin-node-1")
+	if err := bConn.SendBinary(context.Background(), resizePkt); err != nil {
+		t.Fatal(err)
+	}
+	inPkt, _ := protocol.EncodeBinaryPacket(protocol.MsgTerminalRaw, "main", []byte("echo BIN_FRAMED_OK\r"))
+	if err := bConn.SendBinary(context.Background(), inPkt); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawPongFramed bool
+	var termOut bytes.Buffer
+	readDL := time.Now().Add(5 * time.Second)
+	for time.Now().Before(readDL) && (!sawPongFramed || !bytes.Contains(termOut.Bytes(), []byte("BIN_FRAMED_OK"))) {
+		rCtx, rCancel := context.WithTimeout(context.Background(), time.Second)
+		isBin, data, rErr := bConn.ReadMessage(rCtx)
+		rCancel()
+		if rErr != nil {
+			break
+		}
+		if !isBin || len(data) == 0 {
+			t.Fatalf("expected strictly binary frames when binaryControl=1&framedTerminal=1, got binary=%v data=%q", isBin, string(data))
+		}
+		switch data[0] {
+		case protocol.MsgControlJSON:
+			if ctrl, ok := protocol.DecodeControlJSONPacket(data); ok && ctrl["type"] == "pong" {
+				if ft, _ := ctrl["framedTerminal"].(bool); ft {
+					sawPongFramed = true
+				}
+			}
+		case protocol.MsgTerminalRaw:
+			if pkt, ok := protocol.DecodeBinaryPacket(data); ok {
+				termOut.Write(pkt.Payload)
+			}
+		}
+	}
+	if !sawPongFramed {
+		t.Fatal("expected binary pong with framedTerminal=true")
+	}
+	if !bytes.Contains(termOut.Bytes(), []byte("BIN_FRAMED_OK")) {
+		t.Fatalf("expected BIN_FRAMED_OK inside 0x03 MsgTerminalRaw frames, got %q", termOut.String())
+	}
+
+	// Verify /api/terminal/files/download emits gzip + X-Uncompressed-Length + Range without extra stat
+	samplePath := filepath.Join(workDir, "sample.log")
+	samplePayload := bytes.Repeat([]byte("log-line-for-gzip-stream\n"), 500)
+	if err := os.WriteFile(samplePath, samplePayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dlReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/terminal/files/download?hostId=bin-node-1&path="+samplePath+"&compress=1", nil)
+	dlReq.Header.Set("x-admin-key", secret)
+	dlReq.Header.Set("Accept-Encoding", "gzip")
+	dlResp, err := http.DefaultClient.Do(dlReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dlResp.Body.Close()
+	if dlResp.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected Content-Encoding=gzip, got %q", dlResp.Header.Get("Content-Encoding"))
+	}
+	if dlResp.Header.Get("X-Uncompressed-Length") != strconv.Itoa(len(samplePayload)) {
+		t.Fatalf("X-Uncompressed-Length = %q, want %d", dlResp.Header.Get("X-Uncompressed-Length"), len(samplePayload))
+	}
+	gr, err := gzip.NewReader(dlResp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainGot, _ := io.ReadAll(gr)
+	_ = gr.Close()
+	if !bytes.Equal(plainGot, samplePayload) {
+		t.Fatalf("gzipped download mismatch: got %d want %d", len(plainGot), len(samplePayload))
+	}
+
+	// Range download verification
+	rngReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/terminal/files/download?hostId=bin-node-1&path="+samplePath, nil)
+	rngReq.Header.Set("x-admin-key", secret)
+	rngReq.Header.Set("Range", "bytes=100-199")
+	rngResp, err := http.DefaultClient.Do(rngReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rngResp.Body.Close()
+	if rngResp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("range status = %d, want 206", rngResp.StatusCode)
+	}
+	rngBody, _ := io.ReadAll(rngResp.Body)
+	if !bytes.Equal(rngBody, samplePayload[100:200]) {
+		t.Fatalf("range slice mismatch: got %d bytes", len(rngBody))
 	}
 }

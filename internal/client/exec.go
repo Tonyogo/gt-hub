@@ -228,9 +228,12 @@ func RunInteractiveExec(ctx context.Context, c *ClientEnv, hostID, fullCommand s
 }
 
 var (
-	execSignalNotify  = signal.Notify
-	execSignalStop    = signal.Stop
-	execFallbackDelay = 3 * time.Second
+	execSignalNotify   = signal.Notify
+	execSignalStop     = signal.Stop
+	execFallbackDelay  = 3 * time.Second
+	execHBInterval     = 15 * time.Second
+	execHBTimeout      = 45 * time.Second
+	execHBWriteTimeout = 5 * time.Second
 )
 
 func runExecWS(
@@ -277,10 +280,13 @@ func runExecWS(
 			statusCode:        statusCode,
 		}
 	}
-	defer conn.Close(websocket.StatusNormalClosure, "Done")
-
 	wsCtx, cancelWS := context.WithCancel(ctx)
-	defer cancelWS()
+	var hbWG sync.WaitGroup
+	defer func() {
+		cancelWS()
+		hbWG.Wait()
+		_ = conn.Close(websocket.StatusNormalClosure, "Done")
+	}()
 
 	// Restore terminal state if interactive + TTY raw mode is enabled
 	var (
@@ -409,8 +415,11 @@ func runExecWS(
 	}
 
 	// Heartbeat goroutine (15s ping / 45s idle timeout)
+	hbInterval, hbTimeout, hbWriteTimeout := execHBInterval, execHBTimeout, execHBWriteTimeout
+	hbWG.Add(1)
 	go func() {
-		ticker := time.NewTicker(15 * time.Second)
+		defer hbWG.Done()
+		ticker := time.NewTicker(hbInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -420,12 +429,19 @@ func runExecWS(
 				activityMu.Lock()
 				idle := time.Since(lastActivity)
 				activityMu.Unlock()
-				if idle > 45*time.Second {
-					_ = conn.Close(websocket.StatusGoingAway, "heartbeat timeout")
+				if idle > hbTimeout {
+					_ = conn.CloseNow()
 					cancelWS()
 					return
 				}
-				_ = conn.SendText(wsCtx, `{"type":"ping"}`)
+				writeCtx, writeCancel := context.WithTimeout(wsCtx, hbWriteTimeout)
+				err := conn.SendText(writeCtx, `{"type":"ping"}`)
+				writeCancel()
+				if err != nil {
+					_ = conn.CloseNow()
+					cancelWS()
+					return
+				}
 			}
 		}
 	}()

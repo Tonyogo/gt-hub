@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -294,4 +295,71 @@ func TestRunCpEndToEnd(t *testing.T) {
 	if string(uploaded) != "abc123" {
 		t.Fatalf("uploaded = %q, want abc123", uploaded)
 	}
+}
+
+func TestCpDownloadWithGzipAndResumeRange(t *testing.T) {
+	payload := bytes.Repeat([]byte("compressible-cp-payload-0123456789\n"), 300)
+
+	t.Run("full download requests compress=1 and decodes gzip via X-Uncompressed-Length", func(t *testing.T) {
+		var gotCompress, gotAcceptEnc string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotCompress = r.URL.Query().Get("compress")
+			gotAcceptEnc = r.Header.Get("Accept-Encoding")
+			var buf bytes.Buffer
+			zw, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+			_, _ = zw.Write(payload)
+			_ = zw.Close()
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("X-Uncompressed-Length", strconv.Itoa(len(payload)))
+			w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+			_, _ = w.Write(buf.Bytes())
+		}))
+		defer srv.Close()
+
+		// Use custom Transport with DisableCompression so Go HTTP client does not strip Content-Encoding transparently
+		// if we want to inspect header handling, or verify standard transport + header both work.
+		env, _, _ := newTestClientEnv(t, srv.URL, "k")
+		env.HTTPClient = &http.Client{Transport: &http.Transport{DisableCompression: true}}
+		dest := filepath.Join(t.TempDir(), "gz.log")
+		if err := DownloadRemoteFile(context.Background(), env, "h1", "/remote/gz.log", dest); err != nil {
+			t.Fatalf("DownloadRemoteFile gzip: %v", err)
+		}
+		if gotCompress != "1" || !strings.Contains(gotAcceptEnc, "gzip") {
+			t.Fatalf("expected compress=1 & Accept-Encoding=gzip, got compress=%q enc=%q", gotCompress, gotAcceptEnc)
+		}
+		got, err := os.ReadFile(dest)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("decoded gzip content mismatch: err=%v len=%d want=%d", err, len(got), len(payload))
+		}
+	})
+
+	t.Run("resume forces Range and Accept-Encoding identity", func(t *testing.T) {
+		var gotRange, gotCompress, gotAcceptEnc string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotRange = r.Header.Get("Range")
+			gotCompress = r.URL.Query().Get("compress")
+			gotAcceptEnc = r.Header.Get("Accept-Encoding")
+			w.Header().Set("Content-Range", "bytes 100-"+strconv.Itoa(len(payload)-1)+"/"+strconv.Itoa(len(payload)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)-100))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[100:])
+		}))
+		defer srv.Close()
+
+		env, _, _ := newTestClientEnv(t, srv.URL, "k")
+		dest := filepath.Join(t.TempDir(), "resume.log")
+		if err := os.WriteFile(dest+".part", payload[:100], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := DownloadRemoteFile(context.Background(), env, "h1", "/remote/resume.log", dest); err != nil {
+			t.Fatalf("DownloadRemoteFile resume: %v", err)
+		}
+		if gotRange != "bytes=100-" || gotCompress != "" || gotAcceptEnc != "identity" {
+			t.Fatalf("unexpected resume request headers: range=%q compress=%q enc=%q", gotRange, gotCompress, gotAcceptEnc)
+		}
+		got, err := os.ReadFile(dest)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("resumed content mismatch: err=%v len=%d want=%d", err, len(got), len(payload))
+		}
+	})
 }

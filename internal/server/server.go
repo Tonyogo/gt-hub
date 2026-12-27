@@ -189,23 +189,27 @@ func New(cfg config.HubConfig, opts ...Option) *Server {
 }
 
 func securityHeadersMiddleware(next http.Handler) http.Handler {
+	rawAncestors := strings.TrimSpace(os.Getenv("GT_FRAME_ANCESTORS"))
+	isStrict := os.Getenv("GT_STRICT_FRAME_ANCESTORS") == "true"
+	cspHeader := ""
+	if rawAncestors != "" {
+		tokens := strings.FieldsFunc(rawAncestors, func(c rune) bool {
+			return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ','
+		})
+		if len(tokens) > 0 {
+			cspHeader = "frame-ancestors 'self' " + strings.Join(tokens, " ")
+		} else {
+			cspHeader = "frame-ancestors 'self'"
+		}
+	} else if isStrict {
+		cspHeader = "frame-ancestors 'self'"
+	}
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-
-		rawAncestors := strings.TrimSpace(os.Getenv("GT_FRAME_ANCESTORS"))
-		isStrict := os.Getenv("GT_STRICT_FRAME_ANCESTORS") == "true"
-		if rawAncestors != "" {
-			tokens := strings.FieldsFunc(rawAncestors, func(c rune) bool {
-				return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ','
-			})
-			if len(tokens) > 0 {
-				w.Header().Set("Content-Security-Policy", "frame-ancestors 'self' "+strings.Join(tokens, " "))
-			} else {
-				w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
-			}
-		} else if isStrict {
-			w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
+		if cspHeader != "" {
+			w.Header().Set("Content-Security-Policy", cspHeader)
 		}
 		next.ServeHTTP(w, r)
 	})

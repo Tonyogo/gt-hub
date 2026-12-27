@@ -655,3 +655,61 @@ func TestDownloadHandlerServesEmbeddedInstallers(t *testing.T) {
 		t.Fatalf("custom empty ResolveScriptPath /install.sh = %d, want 404", recMiss.Code)
 	}
 }
+
+type trickleReader struct {
+	chunks int
+	delay  time.Duration
+	sent   int
+}
+
+func (tr *trickleReader) Read(p []byte) (int, error) {
+	if tr.sent >= tr.chunks {
+		return 0, io.EOF
+	}
+	time.Sleep(tr.delay)
+	tr.sent++
+	msg := []byte("chunk-")
+	n := copy(p, msg)
+	return n, nil
+}
+
+func TestReleaseServiceSlowStreamingAssetNotCutByTotalTimeout(t *testing.T) {
+	// Total transfer time = 5 * 50ms = 250ms, exceeding StreamIdleTimeout=120ms,
+	// proving idle timeout resets on every chunk rather than cutting off streaming assets.
+	payload := strings.Repeat("chunk-", 5)
+	sum := sha256.Sum256([]byte(payload))
+	sumHex := hex.EncodeToString(sum[:])
+
+	rs := NewReleaseService(ReleaseOptions{
+		CacheDir:           t.TempDir(),
+		StreamIdleTimeout:  120 * time.Millisecond,
+		MaxDownloadTimeout: 2 * time.Second,
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.String() {
+				case "https://github.com/Tonyogo/gt-hub/releases/download/v1.4.0/SHA256SUMS.txt":
+					return &http.Response{
+						StatusCode: 200,
+						Body:       io.NopCloser(strings.NewReader(sumHex + "  gt-1.4.0-linux-x64.tar.gz\n")),
+					}, nil
+				case "https://github.com/Tonyogo/gt-hub/releases/download/v1.4.0/gt-1.4.0-linux-x64.tar.gz":
+					return &http.Response{
+						StatusCode: 200,
+						Body:       io.NopCloser(&trickleReader{chunks: 5, delay: 50 * time.Millisecond}),
+					}, nil
+				default:
+					return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader(""))}, nil
+				}
+			}),
+		},
+	})
+
+	res, err := rs.EnsureReleaseAsset(context.Background(), "v1.4.0", "gt-1.4.0-linux-x64.tar.gz")
+	if err != nil {
+		t.Fatalf("expected slow-but-steady streaming download to succeed, got: %v", err)
+	}
+	got, err := os.ReadFile(res.FilePath)
+	if err != nil || string(got) != payload {
+		t.Fatalf("downloaded payload mismatch: %q (err=%v)", string(got), err)
+	}
+}

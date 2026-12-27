@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Tonyogo/gt-hub/scripts"
@@ -27,7 +29,10 @@ import (
 const (
 	DefaultClientRepo         = "Tonyogo/gt-hub"
 	maxAssetBytes             = 100 * 1024 * 1024
-	upstreamTimeout           = 60 * time.Second
+	defaultHeaderTimeout      = 15 * time.Second
+	defaultStreamIdleTimeout  = 30 * time.Second
+	defaultMaxDownloadTimeout = 5 * time.Minute
+	upstreamTimeout           = defaultStreamIdleTimeout
 	defaultManifestTimeout    = 8 * time.Second
 	maxUpstreamRedirects      = 5
 	defaultManifestTTL        = 300 * time.Second
@@ -83,13 +88,15 @@ type ReleaseAssetResult struct {
 }
 
 type ReleaseOptions struct {
-	Repo            string
-	PinnedVersion   string
-	CacheDir        string
-	ManifestTTL     time.Duration
-	ManifestTimeout time.Duration
-	GitHubToken     string
-	HTTPClient      *http.Client
+	Repo               string
+	PinnedVersion      string
+	CacheDir           string
+	ManifestTTL        time.Duration
+	ManifestTimeout    time.Duration
+	StreamIdleTimeout  time.Duration
+	MaxDownloadTimeout time.Duration
+	GitHubToken        string
+	HTTPClient         *http.Client
 }
 
 type flightResult[T any] struct {
@@ -99,13 +106,15 @@ type flightResult[T any] struct {
 }
 
 type ReleaseService struct {
-	repo            string
-	configuredVer   string
-	cacheDir        string
-	manifestTTL     time.Duration
-	manifestTimeout time.Duration
-	githubToken     string
-	httpClient      *http.Client
+	repo               string
+	configuredVer      string
+	cacheDir           string
+	manifestTTL        time.Duration
+	manifestTimeout    time.Duration
+	streamIdleTimeout  time.Duration
+	maxDownloadTimeout time.Duration
+	githubToken        string
+	httpClient         *http.Client
 
 	mu           sync.Mutex
 	latestTag    string
@@ -177,22 +186,46 @@ func NewReleaseService(opts ReleaseOptions) *ReleaseService {
 		token = strings.TrimSpace(os.Getenv("GT_GITHUB_TOKEN"))
 	}
 
+	streamIdleTimeout := opts.StreamIdleTimeout
+	if streamIdleTimeout <= 0 {
+		streamIdleTimeout = defaultStreamIdleTimeout
+	}
+	maxDownloadTimeout := opts.MaxDownloadTimeout
+	if maxDownloadTimeout <= 0 {
+		maxDownloadTimeout = defaultMaxDownloadTimeout
+	}
+
 	client := opts.HTTPClient
 	if client == nil {
+		tr := &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   defaultHeaderTimeout,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          32,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   defaultHeaderTimeout,
+			ResponseHeaderTimeout: defaultHeaderTimeout,
+			ExpectContinueTimeout: time.Second,
+		}
 		client = &http.Client{
-			Timeout: upstreamTimeout,
+			Transport: tr,
 		}
 	}
 
 	return &ReleaseService{
-		repo:            repo,
-		configuredVer:   pinned,
-		cacheDir:        cacheDir,
-		manifestTTL:     ttl,
-		manifestTimeout: timeout,
-		githubToken:     token,
-		httpClient:      client,
-		downloads:       make(map[string]*flightResult[string]),
+		repo:               repo,
+		configuredVer:      pinned,
+		cacheDir:           cacheDir,
+		manifestTTL:        ttl,
+		manifestTimeout:    timeout,
+		streamIdleTimeout:  streamIdleTimeout,
+		maxDownloadTimeout: maxDownloadTimeout,
+		githubToken:        token,
+		httpClient:         client,
+		downloads:          make(map[string]*flightResult[string]),
 	}
 }
 
@@ -522,58 +555,65 @@ func (s *ReleaseService) resolveLatestTagFromUpstream(ctx context.Context) (stri
 	return "", &ReleaseError{StatusCode: http.StatusBadGateway, Message: "Unable to resolve latest gt release"}
 }
 
-func (s *ReleaseService) ResolveLatestManifest(ctx context.Context) (*ReleaseManifest, error) {
-	var tag string
+func (s *ReleaseService) resolveLatestTag(ctx context.Context) (string, error) {
 	if s.configuredVer != "latest" {
-		tag = s.configuredVer
-	} else {
-		s.mu.Lock()
-		if s.latestTag != "" && time.Now().Before(s.latestExpiry) {
-			tag = s.latestTag
-			s.mu.Unlock()
-		} else if s.manifestWait != nil {
-			wait := s.manifestWait
-			s.mu.Unlock()
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-wait.done:
-			}
-			if wait.err != nil {
-				return nil, wait.err
-			}
-			tag = wait.val
-		} else {
-			wait := &flightResult[string]{done: make(chan struct{})}
-			s.manifestWait = wait
-			s.mu.Unlock()
-
-			go func() {
-				upCtx, cancel := context.WithTimeout(context.Background(), s.manifestTimeout)
-				defer cancel()
-				resolved, err := s.resolveLatestTagFromUpstream(upCtx)
-				s.mu.Lock()
-				if err == nil {
-					s.latestTag = resolved
-					s.latestExpiry = time.Now().Add(s.manifestTTL)
-				}
-				wait.val = resolved
-				wait.err = err
-				s.manifestWait = nil
-				close(wait.done)
-				s.mu.Unlock()
-			}()
-
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-wait.done:
-			}
-			if wait.err != nil {
-				return nil, wait.err
-			}
-			tag = wait.val
+		return s.configuredVer, nil
+	}
+	s.mu.Lock()
+	if s.latestTag != "" && time.Now().Before(s.latestExpiry) {
+		tag := s.latestTag
+		s.mu.Unlock()
+		return tag, nil
+	}
+	if s.manifestWait != nil {
+		wait := s.manifestWait
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-wait.done:
 		}
+		if wait.err != nil {
+			return "", wait.err
+		}
+		return wait.val, nil
+	}
+
+	wait := &flightResult[string]{done: make(chan struct{})}
+	s.manifestWait = wait
+	s.mu.Unlock()
+
+	go func() {
+		upCtx, cancel := context.WithTimeout(context.Background(), s.manifestTimeout)
+		defer cancel()
+		resolved, err := s.resolveLatestTagFromUpstream(upCtx)
+		s.mu.Lock()
+		if err == nil {
+			s.latestTag = resolved
+			s.latestExpiry = time.Now().Add(s.manifestTTL)
+		}
+		wait.val = resolved
+		wait.err = err
+		s.manifestWait = nil
+		close(wait.done)
+		s.mu.Unlock()
+	}()
+
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-wait.done:
+	}
+	if wait.err != nil {
+		return "", wait.err
+	}
+	return wait.val, nil
+}
+
+func (s *ReleaseService) ResolveLatestManifest(ctx context.Context) (*ReleaseManifest, error) {
+	tag, err := s.resolveLatestTag(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	return &ReleaseManifest{
@@ -585,14 +625,76 @@ func (s *ReleaseService) ResolveLatestManifest(ctx context.Context) (*ReleaseMan
 	}, nil
 }
 
-func (s *ReleaseService) downloadAndVerifyAsset(ctx context.Context, tag, asset, filePath, expectedSHA256 string) (string, error) {
+type idleTimeoutReader struct {
+	r      io.Reader
+	reset  func()
+	errFn  func() error
+}
+
+func (itr *idleTimeoutReader) Read(p []byte) (int, error) {
+	n, err := itr.r.Read(p)
+	if n > 0 && itr.reset != nil {
+		itr.reset()
+	}
+	if err == nil && itr.errFn != nil {
+		if idleErr := itr.errFn(); idleErr != nil {
+			return n, idleErr
+		}
+	}
+	return n, err
+}
+
+func (s *ReleaseService) downloadAndVerifyAsset(
+	ctx context.Context,
+	tag, asset, filePath string,
+	expectedSHA256 string,
+	resolveExpected func(context.Context) (string, error),
+) (string, error) {
 	tagDir := filepath.Dir(filePath)
 	if err := os.MkdirAll(tagDir, 0o755); err != nil {
 		return "", &ReleaseError{StatusCode: http.StatusBadGateway, Message: fmt.Sprintf("Failed to create cache dir: %v", err)}
 	}
 
-	dlCtx, cancel := context.WithTimeout(ctx, upstreamTimeout)
+	dlCtx, cancel := context.WithTimeout(ctx, s.maxDownloadTimeout)
 	defer cancel()
+
+	var timedOut atomic.Bool
+	var timerMu sync.Mutex
+	timerStopped := false
+	var closeBodyMu sync.Mutex
+	var closeBodyFn func()
+	headerTimeout := defaultHeaderTimeout
+	if s.manifestTimeout > headerTimeout {
+		headerTimeout = s.manifestTimeout
+	}
+	idleTimer := time.AfterFunc(headerTimeout, func() {
+		timerMu.Lock()
+		alreadyStopped := timerStopped
+		timerMu.Unlock()
+		if !alreadyStopped {
+			timedOut.Store(true)
+			cancel()
+			closeBodyMu.Lock()
+			cb := closeBodyFn
+			closeBodyMu.Unlock()
+			if cb != nil {
+				cb()
+			}
+		}
+	})
+	defer func() {
+		timerMu.Lock()
+		timerStopped = true
+		idleTimer.Stop()
+		timerMu.Unlock()
+	}()
+	resetIdle := func() {
+		timerMu.Lock()
+		if !timerStopped {
+			idleTimer.Reset(s.streamIdleTimeout)
+		}
+		timerMu.Unlock()
+	}
 
 	dlURL := fmt.Sprintf("https://github.com/%s/releases/download/%s/%s", s.repo, tag, asset)
 	res, err := s.fetchFollowingSafeRedirects(dlCtx, dlURL, "")
@@ -600,6 +702,12 @@ func (s *ReleaseService) downloadAndVerifyAsset(ctx context.Context, tag, asset,
 		return "", err
 	}
 	defer res.Body.Close()
+	closeBodyMu.Lock()
+	closeBodyFn = func() { _ = res.Body.Close() }
+	closeBodyMu.Unlock()
+	if timedOut.Load() {
+		return "", &ReleaseError{StatusCode: http.StatusGatewayTimeout, Message: fmt.Sprintf("Upstream response timeout for %s/%s", tag, asset)}
+	}
 
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return "", &ReleaseError{StatusCode: http.StatusBadGateway, Message: fmt.Sprintf("Upstream returned HTTP %d for %s/%s", res.StatusCode, tag, asset)}
@@ -622,11 +730,25 @@ func (s *ReleaseService) downloadAndVerifyAsset(ctx context.Context, tag, asset,
 		_ = os.Remove(tmpPath)
 	}
 
+	resetIdle()
+	bodyReader := &idleTimeoutReader{
+		r:     io.LimitReader(res.Body, maxAssetBytes+1),
+		reset: resetIdle,
+		errFn: func() error {
+			if timedOut.Load() {
+				return context.DeadlineExceeded
+			}
+			return nil
+		},
+	}
+
 	h := sha256.New()
-	lr := io.LimitReader(res.Body, maxAssetBytes+1)
-	n, err := io.Copy(io.MultiWriter(f, h), lr)
+	n, err := io.Copy(io.MultiWriter(f, h), bodyReader)
 	if err != nil {
 		cleanupTmp()
+		if timedOut.Load() {
+			return "", &ReleaseError{StatusCode: http.StatusGatewayTimeout, Message: fmt.Sprintf("Stream idle timeout reading release asset %s/%s", tag, asset)}
+		}
 		return "", &ReleaseError{StatusCode: http.StatusBadGateway, Message: fmt.Sprintf("Failed to read release asset %s/%s: %v", tag, asset, err)}
 	}
 	if n > maxAssetBytes {
@@ -641,6 +763,15 @@ func (s *ReleaseService) downloadAndVerifyAsset(ctx context.Context, tag, asset,
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return "", &ReleaseError{StatusCode: http.StatusBadGateway, Message: fmt.Sprintf("Failed to close release asset %s/%s: %v", tag, asset, err)}
+	}
+
+	if expectedSHA256 == "" && resolveExpected != nil {
+		resolvedSHA, shaErr := resolveExpected(dlCtx)
+		if shaErr != nil {
+			_ = os.Remove(tmpPath)
+			return "", shaErr
+		}
+		expectedSHA256 = resolvedSHA
 	}
 
 	if expectedSHA256 != "" {
@@ -667,17 +798,14 @@ func (s *ReleaseService) EnsureReleaseAsset(ctx context.Context, versionParam, a
 		return nil, err
 	}
 
-	tag := validatedVer
-	if validatedVer == "latest" {
-		if s.configuredVer != "latest" {
-			tag = s.configuredVer
-		} else {
-			manifest, err := s.ResolveLatestManifest(ctx)
-			if err != nil {
-				return nil, err
-			}
-			tag = manifest.Tag
+	tag, err := func() (string, error) {
+		if validatedVer != "latest" {
+			return validatedVer, nil
 		}
+		return s.resolveLatestTag(ctx)
+	}()
+	if err != nil {
+		return nil, err
 	}
 
 	if err := ValidateReleaseAsset(assetParam, tag); err != nil {
@@ -702,32 +830,6 @@ func (s *ReleaseService) EnsureReleaseAsset(ctx context.Context, versionParam, a
 		}, nil
 	}
 
-	var expectedSHA256 string
-	if asset != "SHA256SUMS.txt" {
-		sumsRes, err := s.EnsureReleaseAsset(ctx, tag, "SHA256SUMS.txt")
-		if err != nil {
-			return nil, err
-		}
-		// Re-stat target file in case a concurrent download completed while waiting for SHA256SUMS.txt.
-		if st, err := os.Stat(filePath); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
-			return &ReleaseAssetResult{
-				FilePath:    filePath,
-				Tag:         tag,
-				Asset:       asset,
-				ContentType: ct,
-				Immutable:   immutable,
-			}, nil
-		}
-		rawSums, err := os.ReadFile(sumsRes.FilePath)
-		if err != nil {
-			return nil, &ReleaseError{StatusCode: http.StatusBadGateway, Message: fmt.Sprintf("Failed to read checksum file: %v", err)}
-		}
-		expectedSHA256 = ParseChecksumForAsset(string(rawSums), asset)
-		if expectedSHA256 == "" {
-			return nil, &ReleaseError{StatusCode: http.StatusBadGateway, Message: fmt.Sprintf("Missing SHA-256 checksum entry for %s in %s/SHA256SUMS.txt", asset, tag)}
-		}
-	}
-
 	flightKey := tag + "/" + asset
 	s.mu.Lock()
 	if f, exists := s.downloads[flightKey]; exists {
@@ -746,9 +848,69 @@ func (s *ReleaseService) EnsureReleaseAsset(ctx context.Context, versionParam, a
 		s.mu.Unlock()
 
 		go func() {
-			upCtx, cancel := context.WithTimeout(context.Background(), upstreamTimeout)
+			upCtx, cancel := context.WithTimeout(context.Background(), s.maxDownloadTimeout)
 			defer cancel()
-			downloadedPath, dlErr := s.downloadAndVerifyAsset(upCtx, tag, asset, filePath, expectedSHA256)
+
+			// Concurrently resolve expected SHA-256 alongside streaming the asset on cold cache.
+			var sumsWG sync.WaitGroup
+			var expectedSHA256 string
+			var sumsErr error
+			var resolveExpected func(context.Context) (string, error)
+
+			if asset != "SHA256SUMS.txt" {
+				sumsWG.Add(1)
+				go func() {
+					defer sumsWG.Done()
+					sumsRes, err := s.EnsureReleaseAsset(upCtx, tag, "SHA256SUMS.txt")
+					if err != nil {
+						sumsErr = err
+						cancel()
+						return
+					}
+					rawSums, err := os.ReadFile(sumsRes.FilePath)
+					if err != nil {
+						sumsErr = &ReleaseError{StatusCode: http.StatusBadGateway, Message: fmt.Sprintf("Failed to read checksum file: %v", err)}
+						cancel()
+						return
+					}
+					sha := ParseChecksumForAsset(string(rawSums), asset)
+					if sha == "" {
+						sumsErr = &ReleaseError{StatusCode: http.StatusBadGateway, Message: fmt.Sprintf("Missing SHA-256 checksum entry for %s in %s/SHA256SUMS.txt", asset, tag)}
+						cancel()
+						return
+					}
+					expectedSHA256 = sha
+				}()
+
+				resolveExpected = func(waitCtx context.Context) (string, error) {
+					doneCh := make(chan struct{})
+					go func() {
+						sumsWG.Wait()
+						close(doneCh)
+					}()
+					select {
+					case <-doneCh:
+					case <-waitCtx.Done():
+						return "", waitCtx.Err()
+					}
+					if sumsErr != nil {
+						return "", sumsErr
+					}
+					return expectedSHA256, nil
+				}
+			}
+
+			downloadedPath, dlErr := s.downloadAndVerifyAsset(upCtx, tag, asset, filePath, "", resolveExpected)
+			if dlErr != nil {
+				cancel()
+			}
+			if resolveExpected != nil {
+				sumsWG.Wait()
+				if sumsErr != nil && dlErr != nil {
+					dlErr = sumsErr
+				}
+			}
+
 			s.mu.Lock()
 			f.val = downloadedPath
 			f.err = dlErr

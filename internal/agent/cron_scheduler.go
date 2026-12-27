@@ -75,6 +75,7 @@ type CronSchedulerOptions struct {
 
 type CronScheduler struct {
 	mu                       sync.Mutex
+	ioMu                     sync.Mutex
 	storageFile              string
 	historyFile              string
 	cacheDir                 string
@@ -88,6 +89,10 @@ type CronScheduler struct {
 	lastScheduledTriggerTime map[string]int64
 	runningExecutions        map[string]string
 	reportCallbacks          []func(CronExecutionRecord)
+	jobsSeq                  uint64
+	lastWrittenJobsSeq       uint64
+	histSeq                  uint64
+	lastWrittenHistSeq       uint64
 	started                  bool
 }
 
@@ -211,48 +216,100 @@ func (s *CronScheduler) loadFromDisk() {
 	}
 }
 
-func (s *CronScheduler) saveJobsLocked() {
-	dir := filepath.Dir(s.storageFile)
+type cronJobsSnapshot struct {
+	seq            uint64
+	storageFile    string
+	serverTimezone string
+	jobs           []CronJobConfig
+}
+
+type cronHistorySnapshot struct {
+	seq         uint64
+	historyFile string
+	history     []CronExecutionRecord
+}
+
+func writeAtomicCronFile(path string, payload any) {
+	dir := filepath.Dir(path)
 	_ = os.MkdirAll(dir, 0o700)
+	raw, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".cron.*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	_, wErr := tmp.Write(raw)
+	cErr := tmp.Close()
+	if wErr == nil && cErr == nil {
+		if runtime.GOOS != "windows" {
+			_ = os.Chmod(tmpName, 0o600)
+		}
+		if os.Rename(tmpName, path) == nil {
+			return
+		}
+	}
+	_ = os.Remove(tmpName)
+}
+
+func (s *CronScheduler) captureJobsSnapshotLocked() cronJobsSnapshot {
+	s.jobsSeq++
 	jobs := make([]CronJobConfig, 0, len(s.jobOrder))
 	for _, id := range s.jobOrder {
 		if j, ok := s.jobs[id]; ok {
 			jobs = append(jobs, j)
 		}
 	}
-	payload := map[string]any{
-		"serverTimezone": s.ServerTimezone,
-		"jobs":           jobs,
-	}
-	raw, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
-		return
-	}
-	_ = os.WriteFile(s.storageFile, raw, 0o600)
-	if runtime.GOOS != "windows" {
-		_ = os.Chmod(s.storageFile, 0o600)
+	return cronJobsSnapshot{
+		seq:            s.jobsSeq,
+		storageFile:    s.storageFile,
+		serverTimezone: s.ServerTimezone,
+		jobs:           jobs,
 	}
 }
 
-func (s *CronScheduler) saveHistoryLocked() {
-	dir := filepath.Dir(s.historyFile)
-	_ = os.MkdirAll(dir, 0o700)
-	raw, err := json.MarshalIndent(s.history, "", "  ")
-	if err != nil {
+func (s *CronScheduler) persistJobsSnapshot(snap cronJobsSnapshot) {
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	if snap.seq <= s.lastWrittenJobsSeq {
 		return
 	}
-	_ = os.WriteFile(s.historyFile, raw, 0o600)
-	if runtime.GOOS != "windows" {
-		_ = os.Chmod(s.historyFile, 0o600)
+	writeAtomicCronFile(snap.storageFile, map[string]any{
+		"serverTimezone": snap.serverTimezone,
+		"jobs":           snap.jobs,
+	})
+	s.lastWrittenJobsSeq = snap.seq
+}
+
+func (s *CronScheduler) captureHistorySnapshotLocked() cronHistorySnapshot {
+	s.histSeq++
+	hist := make([]CronExecutionRecord, len(s.history))
+	copy(hist, s.history)
+	return cronHistorySnapshot{
+		seq:         s.histSeq,
+		historyFile: s.historyFile,
+		history:     hist,
 	}
 }
 
-func (s *CronScheduler) addHistoryLocked(rec CronExecutionRecord) {
+func (s *CronScheduler) persistHistorySnapshot(snap cronHistorySnapshot) {
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	if snap.seq <= s.lastWrittenHistSeq {
+		return
+	}
+	writeAtomicCronFile(snap.historyFile, snap.history)
+	s.lastWrittenHistSeq = snap.seq
+}
+
+func (s *CronScheduler) addHistoryLocked(rec CronExecutionRecord) cronHistorySnapshot {
 	s.history = append([]CronExecutionRecord{rec}, s.history...)
 	if len(s.history) > maxCronHistory {
 		s.history = s.history[:maxCronHistory]
 	}
-	s.saveHistoryLocked()
+	return s.captureHistorySnapshotLocked()
 }
 
 func (s *CronScheduler) emitReport(rec CronExecutionRecord) {
@@ -298,7 +355,6 @@ func (s *CronScheduler) Stop() {
 
 func (s *CronScheduler) SyncJobs(jobs []CronJobConfig, serverTimezone string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	if serverTimezone != "" && isValidTimezone(serverTimezone) {
 		s.ServerTimezone = serverTimezone
@@ -339,7 +395,7 @@ func (s *CronScheduler) SyncJobs(jobs []CronJobConfig, serverTimezone string) {
 		}
 	}
 
-	s.saveJobsLocked()
+	snap := s.captureJobsSnapshotLocked()
 	if s.started {
 		for _, id := range s.jobOrder {
 			if j, ok := s.jobs[id]; ok && j.Status == "active" {
@@ -347,6 +403,9 @@ func (s *CronScheduler) SyncJobs(jobs []CronJobConfig, serverTimezone string) {
 			}
 		}
 	}
+	s.mu.Unlock()
+
+	s.persistJobsSnapshot(snap)
 }
 
 func (s *CronScheduler) GetJobs() []CronJobConfig {
@@ -518,8 +577,9 @@ func (s *CronScheduler) executeJob(jobID, mode string, triggerTime int64) CronEx
 			Error:       fmt.Sprintf(`Job "%s" not found`, jobID),
 			DurationMs:  0,
 		}
-		s.addHistoryLocked(rec)
+		histSnap := s.addHistoryLocked(rec)
 		s.mu.Unlock()
+		s.persistHistorySnapshot(histSnap)
 		s.emitReport(rec)
 		return rec
 	}
@@ -569,8 +629,9 @@ func (s *CronScheduler) executeJob(jobID, mode string, triggerTime int64) CronEx
 					Status:      "skipped",
 					Error:       fmt.Sprintf("Skipped: previous execution %s is still running", activeExecID),
 				}
-				s.addHistoryLocked(rec)
+				histSnap := s.addHistoryLocked(rec)
 				s.mu.Unlock()
+				s.persistHistorySnapshot(histSnap)
 				s.emitReport(rec)
 				return rec
 			}
@@ -602,8 +663,9 @@ func (s *CronScheduler) executeJob(jobID, mode string, triggerTime int64) CronEx
 			ExitCode:    intPtr(1),
 			Error:       errMsg,
 		}
-		s.addHistoryLocked(rec)
+		histSnap := s.addHistoryLocked(rec)
 		s.mu.Unlock()
+		s.persistHistorySnapshot(histSnap)
 		s.emitReport(rec)
 		return rec
 	}
@@ -714,8 +776,9 @@ func (s *CronScheduler) executeJob(jobID, mode string, triggerTime int64) CronEx
 			if cur, ok := s.runningExecutions[job.ID]; ok && cur == executionID {
 				delete(s.runningExecutions, job.ID)
 			}
-			s.addHistoryLocked(rec)
+			histSnap := s.addHistoryLocked(rec)
 			s.mu.Unlock()
+			s.persistHistorySnapshot(histSnap)
 			s.emitReport(rec)
 			doneCh <- rec
 		},

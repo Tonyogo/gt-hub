@@ -1,6 +1,7 @@
 package client
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -225,7 +226,11 @@ func DownloadRemoteFile(ctx context.Context, c *ClientEnv, hostID, remotePath, l
 			}
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		reqURL := targetURL
+		if existingBytes == 0 {
+			reqURL += "&compress=1"
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if err != nil {
 			return err
 		}
@@ -234,6 +239,9 @@ func DownloadRemoteFile(ctx context.Context, c *ClientEnv, hostID, remotePath, l
 		}
 		if existingBytes > 0 {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existingBytes))
+			req.Header.Set("Accept-Encoding", "identity")
+		} else {
+			req.Header.Set("Accept-Encoding", "gzip")
 		}
 
 		resp, err := httpClient.Do(req)
@@ -303,6 +311,7 @@ func DownloadRemoteFile(ctx context.Context, c *ClientEnv, hostID, remotePath, l
 			currentExisting = existingBytes
 		}
 
+		isGzipBody := strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip")
 		var expectedTotal int64 = -1
 		if isPartial {
 			if cr := resp.Header.Get("Content-Range"); cr != "" {
@@ -312,8 +321,14 @@ func DownloadRemoteFile(ctx context.Context, c *ClientEnv, hostID, remotePath, l
 					}
 				}
 			}
+		} else if isGzipBody {
+			if rawUncomp := strings.TrimSpace(resp.Header.Get("X-Uncompressed-Length")); rawUncomp != "" {
+				if total, pErr := strconv.ParseInt(rawUncomp, 10, 64); pErr == nil && total >= 0 {
+					expectedTotal = total
+				}
+			}
 		}
-		if expectedTotal < 0 && resp.ContentLength >= 0 {
+		if expectedTotal < 0 && !isGzipBody && resp.ContentLength >= 0 {
 			expectedTotal = currentExisting + resp.ContentLength
 		}
 
@@ -323,7 +338,25 @@ func DownloadRemoteFile(ctx context.Context, c *ClientEnv, hostID, remotePath, l
 			return fmt.Errorf("Failed to write local file: %v", openErr)
 		}
 
-		_, copyErr := io.Copy(outFile, resp.Body)
+		var bodyReader io.Reader = resp.Body
+		var gzReader *gzip.Reader
+		if isGzipBody {
+			var gzErr error
+			gzReader, gzErr = gzip.NewReader(resp.Body)
+			if gzErr != nil {
+				_ = outFile.Close()
+				resp.Body.Close()
+				return fmt.Errorf("Failed to decode gzip download stream: %v", gzErr)
+			}
+			bodyReader = gzReader
+		}
+
+		_, copyErr := io.Copy(outFile, bodyReader)
+		if gzReader != nil {
+			if gzCloseErr := gzReader.Close(); gzCloseErr != nil && copyErr == nil {
+				copyErr = gzCloseErr
+			}
+		}
 		closeOutErr := outFile.Close()
 		resp.Body.Close()
 

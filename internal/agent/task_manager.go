@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -138,8 +139,37 @@ type taskRecord struct {
 	MaxOutBytes  int
 	TimeoutTimer *time.Timer
 	KillTimer    *time.Timer
-	LogFile      *os.File
-	LogBytes     int
+}
+
+const (
+	taskLogBufWriterBytes = 32 * 1024
+	taskMetaSaveDebounce  = 200 * time.Millisecond
+)
+
+type taskPersistOpKind uint8
+
+const (
+	persistOpWrite taskPersistOpKind = iota
+	persistOpCloseLog
+	persistOpRemoveTask
+	persistOpSaveMetaNow
+	persistOpSaveMetaDebounced
+	persistOpFlush
+	persistOpStop
+)
+
+type taskPersistOp struct {
+	kind     taskPersistOpKind
+	taskID   string
+	text     string
+	snapshot []persistedTaskMeta
+	done     chan struct{}
+}
+
+type taskLogWriter struct {
+	file *os.File
+	bw   *bufio.Writer
+	size int64
 }
 
 type persistedTaskMeta struct {
@@ -164,6 +194,13 @@ type TaskManager struct {
 	finishListeners []func(TaskFinishedEvent)
 	reconcileStop   chan struct{}
 	closed          bool
+
+	persistMu        sync.Mutex
+	persistQueue     []taskPersistOp
+	persistWake      chan struct{}
+	persistStopped   bool
+	persistStoppedCh chan struct{}
+	persistWG        sync.WaitGroup
 }
 
 func NewTaskManager(storageDir string, persist bool) *TaskManager {
@@ -184,6 +221,10 @@ func NewTaskManager(storageDir string, persist bool) *TaskManager {
 		}
 		tm.storageDir = storageDir
 		_ = os.MkdirAll(filepath.Join(storageDir, "logs"), 0o700)
+		tm.persistWake = make(chan struct{}, 1)
+		tm.persistStoppedCh = make(chan struct{})
+		tm.persistWG.Add(1)
+		go tm.persistenceLoop()
 		tm.loadFromDisk()
 	}
 	return tm
@@ -277,7 +318,7 @@ func (tm *TaskManager) loadFromDisk() {
 		tm.tasks[rec.TaskID] = rec
 	}
 	if changed {
-		tm.saveToDiskLocked()
+		tm.writeTasksJSONAtomic(tm.snapshotTasksLocked())
 	}
 }
 
@@ -290,16 +331,22 @@ func (tm *TaskManager) watchOrphanProcess(taskID string, pid int) {
 			return
 		case <-ticker.C:
 			alive := IsPIDAlive(pid)
+			var logSize int
+			var hasLogSize bool
+			if lp := tm.logFilePath(taskID); lp != "" {
+				if st, err := os.Stat(lp); err == nil {
+					logSize = int(st.Size())
+					hasLogSize = true
+				}
+			}
 			tm.mu.Lock()
 			rec := tm.tasks[taskID]
 			if rec == nil || rec.Status != "running" {
 				tm.mu.Unlock()
 				return
 			}
-			if lp := tm.logFilePath(taskID); lp != "" {
-				if st, err := os.Stat(lp); err == nil {
-					rec.TotalBytes = int(st.Size())
-				}
+			if hasLogSize {
+				rec.TotalBytes = logSize
 			}
 			if !alive {
 				rec.Status = "completed"
@@ -309,9 +356,13 @@ func (tm *TaskManager) watchOrphanProcess(taskID string, pid int) {
 				}
 				now := time.Now().UnixMilli()
 				rec.EndTime = &now
-				tm.saveToDiskLocked()
-				tm.emitFinishLocked(rec)
+				snap := tm.snapshotTasksLocked()
+				dispatch := tm.prepareFinishLocked(rec)
 				tm.mu.Unlock()
+				tm.flushTaskAndMeta(taskID, snap)
+				if dispatch != nil {
+					dispatch()
+				}
 				return
 			}
 			tm.mu.Unlock()
@@ -319,34 +370,384 @@ func (tm *TaskManager) watchOrphanProcess(taskID string, pid int) {
 	}
 }
 
-func (tm *TaskManager) saveToDiskLocked() {
-	jp := tm.tasksJSONPath()
-	if jp == "" {
-		return
-	}
-	_ = os.MkdirAll(filepath.Join(tm.storageDir, "logs"), 0o700)
+func (tm *TaskManager) snapshotTasksLocked() []persistedTaskMeta {
 	list := make([]persistedTaskMeta, 0, len(tm.tasks))
 	for _, t := range tm.tasks {
+		var exitCopy *int
+		if t.ExitCode != nil {
+			v := *t.ExitCode
+			exitCopy = &v
+		}
+		var endCopy *int64
+		if t.EndTime != nil {
+			v := *t.EndTime
+			endCopy = &v
+		}
 		list = append(list, persistedTaskMeta{
 			TaskID:     t.TaskID,
 			Command:    t.Command,
 			Cwd:        t.Cwd,
 			Status:     t.Status,
-			ExitCode:   t.ExitCode,
+			ExitCode:   exitCopy,
 			StartTime:  t.StartTime,
-			EndTime:    t.EndTime,
+			EndTime:    endCopy,
 			PID:        t.PID,
 			TotalBytes: t.TotalBytes,
 		})
 	}
+	return list
+}
+
+func (tm *TaskManager) writeTasksJSONAtomic(list []persistedTaskMeta) {
+	jp := tm.tasksJSONPath()
+	if jp == "" || list == nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Join(tm.storageDir, "logs"), 0o700)
 	raw, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
 		return
 	}
-	tmp := fmt.Sprintf("%s.%d.tmp", jp, os.Getpid())
-	if err := os.WriteFile(tmp, raw, 0o600); err == nil {
-		_ = os.Rename(tmp, jp)
+	tmpFile, err := os.CreateTemp(tm.storageDir, "tasks.json.*.tmp")
+	if err != nil {
+		return
 	}
+	tmpName := tmpFile.Name()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, jp); err != nil {
+		_ = os.Remove(tmpName)
+	}
+}
+
+func (tm *TaskManager) enqueuePersist(op taskPersistOp) bool {
+	if tm.storageDir == "" {
+		if op.done != nil {
+			close(op.done)
+		}
+		return false
+	}
+	tm.persistMu.Lock()
+	if tm.persistStopped {
+		tm.persistMu.Unlock()
+		if op.done != nil {
+			close(op.done)
+		}
+		return false
+	}
+	tm.persistQueue = append(tm.persistQueue, op)
+	tm.persistMu.Unlock()
+	select {
+	case tm.persistWake <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (tm *TaskManager) enqueueSaveMetaDebouncedLocked() {
+	if tm.storageDir == "" {
+		return
+	}
+	tm.enqueuePersist(taskPersistOp{
+		kind:     persistOpSaveMetaDebounced,
+		snapshot: tm.snapshotTasksLocked(),
+	})
+}
+
+func (tm *TaskManager) Flush() {
+	if tm.storageDir == "" {
+		return
+	}
+	done := make(chan struct{})
+	if !tm.enqueuePersist(taskPersistOp{kind: persistOpFlush, done: done}) {
+		return
+	}
+	select {
+	case <-done:
+	case <-tm.persistStoppedCh:
+	}
+}
+
+func (tm *TaskManager) flushTaskAndMeta(taskID string, snap []persistedTaskMeta) {
+	if tm.storageDir == "" {
+		return
+	}
+	tm.enqueuePersist(taskPersistOp{kind: persistOpCloseLog, taskID: taskID})
+	done := make(chan struct{})
+	if !tm.enqueuePersist(taskPersistOp{
+		kind:     persistOpSaveMetaNow,
+		snapshot: snap,
+		done:     done,
+	}) {
+		return
+	}
+	select {
+	case <-done:
+	case <-tm.persistStoppedCh:
+	}
+}
+
+func (tm *TaskManager) persistenceLoop() {
+	defer tm.persistWG.Done()
+	defer close(tm.persistStoppedCh)
+
+	writers := make(map[string]*taskLogWriter)
+	var pendingMeta []persistedTaskMeta
+	var metaDirty bool
+	var metaTimer *time.Timer
+	var metaTimerCh <-chan time.Time
+
+	stopMetaTimer := func() {
+		if metaTimer != nil {
+			metaTimer.Stop()
+			metaTimer = nil
+			metaTimerCh = nil
+		}
+	}
+
+	armMetaTimer := func() {
+		if metaTimer == nil {
+			metaTimer = time.NewTimer(taskMetaSaveDebounce)
+			metaTimerCh = metaTimer.C
+		} else {
+			if !metaTimer.Stop() {
+				select {
+				case <-metaTimer.C:
+				default:
+				}
+			}
+			metaTimer.Reset(taskMetaSaveDebounce)
+		}
+	}
+
+	flushAllWriters := func() {
+		for _, w := range writers {
+			if w.bw != nil {
+				_ = w.bw.Flush()
+			}
+		}
+	}
+
+	closeWriter := func(taskID string) {
+		w, ok := writers[taskID]
+		if !ok {
+			return
+		}
+		if w.bw != nil {
+			_ = w.bw.Flush()
+		}
+		if w.file != nil {
+			_ = w.file.Close()
+		}
+		delete(writers, taskID)
+	}
+
+	closeAllWriters := func() {
+		for id, w := range writers {
+			if w.bw != nil {
+				_ = w.bw.Flush()
+			}
+			if w.file != nil {
+				_ = w.file.Close()
+			}
+			delete(writers, id)
+		}
+	}
+
+	writeLog := func(taskID, text string) {
+		lp := tm.logFilePath(taskID)
+		if lp == "" || text == "" {
+			return
+		}
+		if len(text) > tm.maxBufferSize {
+			text = sliceStringTailUTF8(text, tm.maxBufferSize)
+		}
+		w := writers[taskID]
+		if w != nil && tm.maxBufferSize > 0 && w.size > 0 && w.size+int64(len(text)) > int64(tm.maxBufferSize) {
+			closeWriter(taskID)
+			w = nil
+			_ = os.Remove(lp + ".1")
+			_ = os.Rename(lp, lp+".1")
+		}
+		if w == nil {
+			_ = os.MkdirAll(filepath.Dir(lp), 0o700)
+			f, err := os.OpenFile(lp, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				return
+			}
+			var sz int64
+			if st, err := f.Stat(); err == nil {
+				sz = st.Size()
+			}
+			w = &taskLogWriter{
+				file: f,
+				bw:   bufio.NewWriterSize(f, taskLogBufWriterBytes),
+				size: sz,
+			}
+			writers[taskID] = w
+		}
+		n, _ := w.bw.WriteString(text)
+		w.size += int64(n)
+	}
+
+	for {
+		tm.persistMu.Lock()
+		batch := tm.persistQueue
+		tm.persistQueue = nil
+		tm.persistMu.Unlock()
+
+		dirtyWriters := make(map[string]struct{})
+		stopped := false
+		for i := range batch {
+			op := batch[i]
+			switch op.kind {
+			case persistOpWrite:
+				writeLog(op.taskID, op.text)
+				dirtyWriters[op.taskID] = struct{}{}
+			case persistOpCloseLog:
+				closeWriter(op.taskID)
+				delete(dirtyWriters, op.taskID)
+			case persistOpRemoveTask:
+				closeWriter(op.taskID)
+				delete(dirtyWriters, op.taskID)
+				if lp := tm.logFilePath(op.taskID); lp != "" {
+					_ = os.Remove(lp)
+					_ = os.Remove(lp + ".1")
+				}
+			case persistOpSaveMetaDebounced:
+				if op.snapshot != nil {
+					pendingMeta = op.snapshot
+					metaDirty = true
+					armMetaTimer()
+				}
+			case persistOpSaveMetaNow:
+				flushAllWriters()
+				if op.snapshot != nil {
+					pendingMeta = op.snapshot
+				}
+				stopMetaTimer()
+				if pendingMeta != nil {
+					tm.writeTasksJSONAtomic(pendingMeta)
+					pendingMeta = nil
+				}
+				metaDirty = false
+				if op.done != nil {
+					close(op.done)
+				}
+			case persistOpFlush:
+				flushAllWriters()
+				if metaDirty && pendingMeta != nil {
+					stopMetaTimer()
+					tm.writeTasksJSONAtomic(pendingMeta)
+					pendingMeta = nil
+					metaDirty = false
+				}
+				if op.done != nil {
+					close(op.done)
+				}
+			case persistOpStop:
+				tm.persistMu.Lock()
+				tm.persistStopped = true
+				tail := tm.persistQueue
+				tm.persistQueue = nil
+				tm.persistMu.Unlock()
+				for _, tOp := range tail {
+					switch tOp.kind {
+					case persistOpWrite:
+						writeLog(tOp.taskID, tOp.text)
+					case persistOpCloseLog:
+						closeWriter(tOp.taskID)
+					case persistOpRemoveTask:
+						closeWriter(tOp.taskID)
+						if lp := tm.logFilePath(tOp.taskID); lp != "" {
+							_ = os.Remove(lp)
+							_ = os.Remove(lp + ".1")
+						}
+					case persistOpSaveMetaDebounced, persistOpSaveMetaNow:
+						if tOp.snapshot != nil {
+							pendingMeta = tOp.snapshot
+							metaDirty = true
+						}
+					}
+					if tOp.done != nil {
+						close(tOp.done)
+					}
+				}
+				closeAllWriters()
+				stopMetaTimer()
+				if metaDirty && pendingMeta != nil {
+					tm.writeTasksJSONAtomic(pendingMeta)
+					pendingMeta = nil
+					metaDirty = false
+				}
+				if op.done != nil {
+					close(op.done)
+				}
+				stopped = true
+			}
+			if stopped {
+				return
+			}
+		}
+
+		for id := range dirtyWriters {
+			if w := writers[id]; w != nil && w.bw != nil {
+				_ = w.bw.Flush()
+			}
+		}
+
+		tm.persistMu.Lock()
+		hasMore := len(tm.persistQueue) > 0
+		tm.persistMu.Unlock()
+		if hasMore {
+			continue
+		}
+
+		select {
+		case <-tm.persistWake:
+		case <-metaTimerCh:
+			stopMetaTimer()
+			if metaDirty && pendingMeta != nil {
+				tm.writeTasksJSONAtomic(pendingMeta)
+				pendingMeta = nil
+				metaDirty = false
+			}
+		}
+	}
+}
+
+func (tm *TaskManager) readTaskLogData(taskID string) ([]byte, bool) {
+	lp := tm.logFilePath(taskID)
+	if lp == "" {
+		return nil, false
+	}
+	b1, err1 := os.ReadFile(lp + ".1")
+	b0, err0 := os.ReadFile(lp)
+	if err1 != nil && err0 != nil {
+		return nil, false
+	}
+	if len(b1) == 0 {
+		return b0, true
+	}
+	if len(b0) == 0 {
+		return b1, true
+	}
+	out := make([]byte, 0, len(b1)+len(b0))
+	out = append(out, b1...)
+	out = append(out, b0...)
+	return out, true
 }
 
 func (tm *TaskManager) pruneOldTasksLocked() {
@@ -357,10 +758,6 @@ func (tm *TaskManager) pruneOldTasksLocked() {
 	for id, t := range tm.tasks {
 		if t.Status != "running" && nowMs-t.StartTime > ttlMs {
 			delete(tm.tasks, id)
-			if t.LogFile != nil {
-				_ = t.LogFile.Close()
-				t.LogFile = nil
-			}
 			removed = append(removed, id)
 		}
 	}
@@ -379,21 +776,18 @@ func (tm *TaskManager) pruneOldTasksLocked() {
 			victim := done[0]
 			done = done[1:]
 			delete(tm.tasks, victim.TaskID)
-			if victim.LogFile != nil {
-				_ = victim.LogFile.Close()
-				victim.LogFile = nil
-			}
 			removed = append(removed, victim.TaskID)
 		}
 	}
 
 	if len(removed) > 0 && tm.storageDir != "" {
 		for _, id := range removed {
-			if lp := tm.logFilePath(id); lp != "" {
-				_ = os.Remove(lp)
-			}
+			tm.enqueuePersist(taskPersistOp{
+				kind:   persistOpRemoveTask,
+				taskID: id,
+			})
 		}
-		tm.saveToDiskLocked()
+		tm.enqueueSaveMetaDebouncedLocked()
 	}
 }
 
@@ -461,9 +855,9 @@ func reverseStrings(s []string) {
 	}
 }
 
-func (tm *TaskManager) emitFinishLocked(rec *taskRecord) {
+func (tm *TaskManager) prepareFinishLocked(rec *taskRecord) func() {
 	if rec.Notified || rec.Status == "running" {
-		return
+		return nil
 	}
 	rec.Notified = true
 	endMs := time.Now().UnixMilli()
@@ -517,18 +911,20 @@ func (tm *TaskManager) emitFinishLocked(rec *taskRecord) {
 		globalEv.Output = all
 	}
 
-	go func() {
-		for _, cb := range callbacks {
-			if cb != nil {
-				cb(cbEv)
+	return func() {
+		go func() {
+			for _, cb := range callbacks {
+				if cb != nil {
+					cb(cbEv)
+				}
 			}
-		}
-		for _, g := range globals {
-			if g != nil {
-				g(globalEv)
+			for _, g := range globals {
+				if g != nil {
+					g(globalEv)
+				}
 			}
-		}
-	}()
+		}()
+	}
 }
 
 func ifStr(cond bool, s string) string {
@@ -543,16 +939,17 @@ func (tm *TaskManager) StartTask(opts TaskStartOpts) (map[string]any, error) {
 		return map[string]any{"success": false, "error": err.Error()}, err
 	}
 	tm.mu.Lock()
-	defer tm.mu.Unlock()
-
 	if tm.closed {
+		tm.mu.Unlock()
 		return map[string]any{"success": false, "error": "TaskManager is shut down"}, nil
 	}
 	tm.pruneOldTasksLocked()
 
 	if existing, ok := tm.tasks[opts.TaskID]; ok {
+		status := existing.Status
+		startTime := existing.StartTime
 		if opts.OnFinish != nil {
-			if existing.Status == "running" {
+			if status == "running" {
 				existing.Callbacks = append(existing.Callbacks, opts.OnFinish)
 				if opts.IncludeFinishOutput {
 					existing.IncludeOut = true
@@ -561,15 +958,6 @@ func (tm *TaskManager) StartTask(opts TaskStartOpts) (map[string]any, error) {
 				so, se, all := "", "", ""
 				if opts.IncludeFinishOutput {
 					so, se, all = extractOutputFromRecord(existing, opts.FinishMaxOutputBytes)
-					if all == "" && tm.storageDir != "" {
-						if b, err := os.ReadFile(tm.logFilePath(existing.TaskID)); err == nil {
-							all = string(b)
-							if opts.FinishMaxOutputBytes > 0 {
-								all = sliceStringTailUTF8(all, opts.FinishMaxOutputBytes)
-							}
-							so = all
-						}
-					}
 				}
 				endMs := time.Now().UnixMilli()
 				if existing.EndTime != nil {
@@ -579,13 +967,18 @@ func (tm *TaskManager) StartTask(opts TaskStartOpts) (map[string]any, error) {
 				if dur < 0 {
 					dur = 0
 				}
+				var exitCopy *int
+				if existing.ExitCode != nil {
+					v := *existing.ExitCode
+					exitCopy = &v
+				}
 				ev := TaskFinishedEvent{
 					TaskID:     existing.TaskID,
 					Command:    existing.Command,
 					Cwd:        existing.Cwd,
-					Status:     existing.Status,
-					ExitCode:   existing.ExitCode,
-					StartTime:  existing.StartTime,
+					Status:     status,
+					ExitCode:   exitCopy,
+					StartTime:  startTime,
 					EndTime:    endMs,
 					DurationMs: dur,
 					Stdout:     so,
@@ -593,17 +986,38 @@ func (tm *TaskManager) StartTask(opts TaskStartOpts) (map[string]any, error) {
 					Output:     all,
 					TotalBytes: existing.TotalBytes,
 				}
+				needDisk := opts.IncludeFinishOutput && all == "" && tm.storageDir != ""
+				tm.mu.Unlock()
+				if needDisk {
+					tm.Flush()
+					if b, ok := tm.readTaskLogData(ev.TaskID); ok {
+						diskAll := string(b)
+						if opts.FinishMaxOutputBytes > 0 {
+							diskAll = sliceStringTailUTF8(diskAll, opts.FinishMaxOutputBytes)
+						}
+						ev.Output = diskAll
+						ev.Stdout = diskAll
+					}
+				}
 				cb := opts.OnFinish
 				go cb(ev)
+				return map[string]any{
+					"success":   true,
+					"taskId":    opts.TaskID,
+					"status":    status,
+					"startTime": startTime,
+				}, nil
 			}
 		}
+		tm.mu.Unlock()
 		return map[string]any{
 			"success":   true,
 			"taskId":    opts.TaskID,
-			"status":    existing.Status,
-			"startTime": existing.StartTime,
+			"status":    status,
+			"startTime": startTime,
 		}, nil
 	}
+	tm.mu.Unlock()
 
 	workingDir := ResolveWorkingDir(opts.Cwd)
 	if opts.Cwd != "" {
@@ -663,8 +1077,15 @@ func (tm *TaskManager) StartTask(opts TaskStartOpts) (map[string]any, error) {
 		})
 	}
 
+	tm.mu.Lock()
+	if tm.closed {
+		tm.mu.Unlock()
+		_ = KillProcessTree(cmd.Process.Pid, "SIGTERM")
+		return map[string]any{"success": false, "error": "TaskManager is shut down"}, nil
+	}
 	tm.tasks[opts.TaskID] = rec
-	tm.saveToDiskLocked()
+	tm.enqueueSaveMetaDebouncedLocked()
+	tm.mu.Unlock()
 
 	go tm.runTaskIO(rec, cmd, stdoutPipe, stderrPipe)
 
@@ -797,39 +1218,11 @@ func (tm *TaskManager) appendOutputLocked(rec *taskRecord, streamType, text stri
 	}
 
 	if tm.storageDir != "" {
-		tm.appendLogLocked(rec, text)
-	}
-}
-
-func (tm *TaskManager) appendLogLocked(rec *taskRecord, text string) {
-	lp := tm.logFilePath(rec.TaskID)
-	if lp == "" {
-		return
-	}
-	if rec.LogFile == nil {
-		_ = os.MkdirAll(filepath.Dir(lp), 0o700)
-		f, err := os.OpenFile(lp, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-		if err != nil {
-			return
-		}
-		if st, err := f.Stat(); err == nil {
-			rec.LogBytes = int(st.Size())
-		}
-		rec.LogFile = f
-	}
-	n, _ := rec.LogFile.WriteString(text)
-	rec.LogBytes += n
-	if rec.LogBytes > tm.maxBufferSize*3/2 {
-		_ = rec.LogFile.Close()
-		rec.LogFile = nil
-		if data, err := os.ReadFile(lp); err == nil && len(data) > tm.maxBufferSize {
-			trimmed := SliceUTF8Safe(data, len(data)-tm.maxBufferSize)
-			tmp := lp + ".trim.tmp"
-			if os.WriteFile(tmp, []byte(trimmed), 0o600) == nil {
-				_ = os.Rename(tmp, lp)
-				rec.LogBytes = len(trimmed)
-			}
-		}
+		tm.enqueuePersist(taskPersistOp{
+			kind:   persistOpWrite,
+			taskID: rec.TaskID,
+			text:   text,
+		})
 	}
 }
 
@@ -873,8 +1266,6 @@ func (tm *TaskManager) runTaskIO(rec *taskRecord, cmd *exec.Cmd, stdoutPipe, std
 	waitErr := cmd.Wait()
 
 	tm.mu.Lock()
-	defer tm.mu.Unlock()
-
 	if rec.TimeoutTimer != nil {
 		rec.TimeoutTimer.Stop()
 		rec.TimeoutTimer = nil
@@ -882,10 +1273,6 @@ func (tm *TaskManager) runTaskIO(rec *taskRecord, cmd *exec.Cmd, stdoutPipe, std
 	if rec.KillTimer != nil {
 		rec.KillTimer.Stop()
 		rec.KillTimer = nil
-	}
-	if rec.LogFile != nil {
-		_ = rec.LogFile.Close()
-		rec.LogFile = nil
 	}
 
 	endMs := time.Now().UnixMilli()
@@ -905,8 +1292,14 @@ func (tm *TaskManager) runTaskIO(rec *taskRecord, cmd *exec.Cmd, stdoutPipe, std
 		rec.ExitCode = &code
 	}
 
-	tm.saveToDiskLocked()
-	tm.emitFinishLocked(rec)
+	snap := tm.snapshotTasksLocked()
+	dispatch := tm.prepareFinishLocked(rec)
+	tm.mu.Unlock()
+
+	tm.flushTaskAndMeta(rec.TaskID, snap)
+	if dispatch != nil {
+		dispatch()
+	}
 }
 
 func trimIncompleteUTF8Tail(b []byte) int {
@@ -961,7 +1354,7 @@ func (tm *TaskManager) handleTimeout(taskID string, timeoutMs int) {
 	rec.KillTimer = time.AfterFunc(time.Second, func() {
 		_ = KillProcessTree(pid, "SIGKILL")
 	})
-	tm.saveToDiskLocked()
+	tm.enqueueSaveMetaDebouncedLocked()
 	tm.mu.Unlock()
 
 	_ = KillProcessTree(pid, "SIGTERM")
@@ -971,20 +1364,33 @@ func (tm *TaskManager) GetTask(taskID string, offset int) (map[string]any, error
 	if err := validateTaskID(taskID); err != nil {
 		return map[string]any{"success": false, "error": err.Error()}, nil
 	}
-	tm.mu.Lock()
-	defer tm.mu.Unlock()
-
-	rec, ok := tm.tasks[taskID]
-	if !ok {
-		return map[string]any{"success": false, "error": fmt.Sprintf("No such task: %s", taskID)}, nil
-	}
 	if offset < 0 {
 		offset = 0
 	}
-	totalBytes := rec.TotalBytes
-	var incStdout, incStderr, incOutput string
 
-	if len(rec.Chunks) > 0 {
+	tm.mu.Lock()
+	rec, ok := tm.tasks[taskID]
+	if !ok {
+		tm.mu.Unlock()
+		return map[string]any{"success": false, "error": fmt.Sprintf("No such task: %s", taskID)}, nil
+	}
+	status := rec.Status
+	startTime := rec.StartTime
+	totalBytes := rec.TotalBytes
+	hasChunks := len(rec.Chunks) > 0
+	var exitAny any
+	if rec.ExitCode != nil {
+		exitAny = *rec.ExitCode
+	}
+	var endAny any
+	endMs := time.Now().UnixMilli()
+	if rec.EndTime != nil {
+		endMs = *rec.EndTime
+		endAny = *rec.EndTime
+	}
+
+	var incStdout, incStderr, incOutput string
+	if hasChunks {
 		var so, se, all strings.Builder
 		for _, c := range rec.Chunks {
 			if c.EndOffset <= offset {
@@ -1004,10 +1410,18 @@ func (tm *TaskManager) GetTask(taskID string, offset int) (map[string]any, error
 		incStdout = so.String()
 		incStderr = se.String()
 		incOutput = all.String()
-	} else if lp := tm.logFilePath(taskID); lp != "" {
-		if data, err := os.ReadFile(lp); err == nil {
+	}
+	tm.mu.Unlock()
+
+	if !hasChunks && tm.storageDir != "" {
+		tm.Flush()
+		if data, ok := tm.readTaskLogData(taskID); ok {
 			totalBytes = len(data)
-			rec.TotalBytes = totalBytes
+			tm.mu.Lock()
+			if cur := tm.tasks[taskID]; cur != nil {
+				cur.TotalBytes = totalBytes
+			}
+			tm.mu.Unlock()
 			if offset < totalBytes {
 				incOutput = SliceUTF8Safe(data, offset)
 				incStdout = incOutput
@@ -1015,28 +1429,15 @@ func (tm *TaskManager) GetTask(taskID string, offset int) (map[string]any, error
 		}
 	}
 
-	endMs := time.Now().UnixMilli()
-	if rec.EndTime != nil {
-		endMs = *rec.EndTime
-	}
-	dur := endMs - rec.StartTime
+	dur := endMs - startTime
 	if dur < 0 {
 		dur = 0
 	}
 
-	var exitAny any
-	if rec.ExitCode != nil {
-		exitAny = *rec.ExitCode
-	}
-	var endAny any
-	if rec.EndTime != nil {
-		endAny = *rec.EndTime
-	}
-
 	return map[string]any{
 		"success":      true,
-		"taskId":       rec.TaskID,
-		"status":       rec.Status,
+		"taskId":       taskID,
+		"status":       status,
 		"exitCode":     exitAny,
 		"stdout":       incStdout,
 		"stderr":       incStderr,
@@ -1045,7 +1446,7 @@ func (tm *TaskManager) GetTask(taskID string, offset int) (map[string]any, error
 		"outputOffset": totalBytes,
 		"totalBytes":   totalBytes,
 		"durationMs":   dur,
-		"startTime":    rec.StartTime,
+		"startTime":    startTime,
 		"endTime":      endAny,
 	}, nil
 }
@@ -1077,7 +1478,7 @@ func (tm *TaskManager) KillTask(taskID, signal string) (map[string]any, error) {
 	rec.KillTimer = time.AfterFunc(time.Second, func() {
 		_ = KillProcessTree(pid, "SIGKILL")
 	})
-	tm.saveToDiskLocked()
+	tm.enqueueSaveMetaDebouncedLocked()
 	tm.mu.Unlock()
 
 	_ = KillProcessTree(pid, signal)
@@ -1159,10 +1560,6 @@ func (tm *TaskManager) Shutdown() {
 			rec.KillTimer.Stop()
 			rec.KillTimer = nil
 		}
-		if rec.LogFile != nil {
-			_ = rec.LogFile.Close()
-			rec.LogFile = nil
-		}
 		if rec.Status == "running" && rec.PID > 0 {
 			runningPIDs = append(runningPIDs, rec.PID)
 		}
@@ -1171,6 +1568,19 @@ func (tm *TaskManager) Shutdown() {
 
 	for _, pid := range runningPIDs {
 		_ = KillProcessTree(pid, "SIGTERM")
+	}
+
+	if tm.storageDir != "" {
+		done := make(chan struct{})
+		tm.enqueuePersist(taskPersistOp{
+			kind: persistOpStop,
+			done: done,
+		})
+		select {
+		case <-done:
+		case <-tm.persistStoppedCh:
+		}
+		tm.persistWG.Wait()
 	}
 }
 

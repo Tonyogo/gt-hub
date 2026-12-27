@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -743,3 +744,389 @@ type failingResponseWriter struct {
 func (f *failingResponseWriter) Header() http.Header         { return f.hdr }
 func (f *failingResponseWriter) WriteHeader(int)             {}
 func (f *failingResponseWriter) Write([]byte) (int, error)   { return 0, io.ErrClosedPipe }
+
+func TestHTTPProxyFlowControlOrderAndBufferCap(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	pb := NewProxyBridge(hm)
+
+	var mu sync.Mutex
+	var flowSeqs []int64
+	var flowTypes []string
+	var aborted bool
+	abortCh := make(chan struct{}, 1)
+
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	var capturedReqID string
+	headersSent := make(chan string, 1)
+	agentPeer.onControl = func(ctrl map[string]any) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch ctrl["type"] {
+		case "proxy_http_start":
+			capturedReqID, _ = ctrl["reqId"].(string)
+			go func(reqID string) {
+				pb.HandleAgentControlMessage("flow-host", map[string]any{
+					"type":       "proxy_http_headers",
+					"reqId":      reqID,
+					"statusCode": float64(200),
+					"headers":    map[string]any{},
+				})
+				headersSent <- reqID
+			}(capturedReqID)
+		case "proxy_http_pause", "proxy_http_resume":
+			flowTypes = append(flowTypes, ctrl["type"].(string))
+			switch v := ctrl["seq"].(type) {
+			case uint64:
+				flowSeqs = append(flowSeqs, int64(v))
+			case int64:
+				flowSeqs = append(flowSeqs, v)
+			case float64:
+				flowSeqs = append(flowSeqs, int64(v))
+			}
+		case "proxy_http_abort":
+			aborted = true
+			select {
+			case abortCh <- struct{}{}:
+			default:
+			}
+		}
+	}
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "flow-host", AgentPeer: agentPeer})
+
+	// Slow ResponseWriter that waits on gate before consuming body chunks
+	gate := make(chan struct{})
+	slowRW := &blockingResponseWriter{
+		hdr: make(http.Header),
+		beforeWrite: func() {
+			<-gate
+		},
+	}
+
+	doneHTTP := make(chan struct{})
+	go func() {
+		defer close(doneHTTP)
+		defer func() { _ = recover() }()
+		pb.HandleHTTPProxyRequest(slowRW, httptest.NewRequest(http.MethodGet, "/flow", nil), HTTPProxyOpts{
+			HostID:    "flow-host",
+			TargetURL: "http://127.0.0.1:8080/flow",
+		})
+	}()
+
+	reqID := <-headersSent
+	// Push > httpDownstreamPauseBytes (256KB) -> should emit pause with seq=1
+	chunk := bytes.Repeat([]byte("A"), 300*1024)
+	pb.HandleAgentBinaryFrame("flow-host", protocol.BinaryPacket{
+		MsgType: protocol.MsgProxyHTTPResBody,
+		ID:      reqID,
+		Payload: chunk,
+	})
+	// Push another chunk within limit, then overflow past 4 MiB to test buffer cap
+	for i := 0; i < 14; i++ {
+		pb.HandleAgentBinaryFrame("flow-host", protocol.BinaryPacket{
+			MsgType: protocol.MsgProxyHTTPResBody,
+			ID:      reqID,
+			Payload: chunk,
+		})
+	}
+
+	select {
+	case <-abortCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected proxy_http_abort on 4MB downstream buffer cap overflow")
+	}
+
+	close(gate)
+	func() {
+		defer func() { _ = recover() }()
+		<-doneHTTP
+	}()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !aborted {
+		t.Fatal("expected aborted=true")
+	}
+	if len(flowSeqs) == 0 || flowTypes[0] != "proxy_http_pause" {
+		t.Fatalf("expected pause flow control first, got types=%v seqs=%v", flowTypes, flowSeqs)
+	}
+	for i := 1; i < len(flowSeqs); i++ {
+		if flowSeqs[i] <= flowSeqs[i-1] {
+			t.Fatalf("non-monotonic flow seqs: %v", flowSeqs)
+		}
+	}
+}
+
+type blockingResponseWriter struct {
+	hdr         http.Header
+	beforeWrite func()
+}
+
+func (b *blockingResponseWriter) Header() http.Header { return b.hdr }
+func (b *blockingResponseWriter) WriteHeader(int)     {}
+func (b *blockingResponseWriter) Write(p []byte) (int, error) {
+	if b.beforeWrite != nil {
+		b.beforeWrite()
+	}
+	return len(p), nil
+}
+
+func TestForwardProxyConnectClosedStreamStopsImmediately(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	pb := NewProxyBridge(hm)
+
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	var tcpDataCount atomic.Int32
+	connectedCh := make(chan string, 1)
+	agentPeer.onControl = func(ctrl map[string]any) {
+		if ctrl["type"] == "proxy_tcp_connect" {
+			sid := ctrl["streamId"].(string)
+			go pb.HandleAgentControlMessage("fp-host", map[string]any{
+				"type":     "proxy_tcp_connected",
+				"streamId": sid,
+			})
+			connectedCh <- sid
+		}
+	}
+	agentPeer.onBinary = func([]byte) {
+		tcpDataCount.Add(1)
+	}
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "fp-host", Name: "fp-host", AgentPeer: agentPeer})
+
+	fp := NewHTTPForwardProxy(true, true, "", hm, pb)
+	defer fp.CloseAll()
+	ts := httptest.NewServer(fp.WrapHandler(nil))
+	defer ts.Close()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(ts.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	creds := base64.StdEncoding.EncodeToString([]byte("fp-host:"))
+	_, _ = io.WriteString(conn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic "+creds+"\r\n\r\n")
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "200 Connection Established") {
+		t.Fatalf("CONNECT failed: %q err=%v", statusLine, err)
+	}
+	_, _ = br.ReadString('\n')
+
+	sid := <-connectedCh
+	// Simulate remote/agent closing the stream first
+	pb.HandleAgentControlMessage("fp-host", map[string]any{
+		"type":     "proxy_tcp_close",
+		"streamId": sid,
+	})
+
+	// Wait briefly for CONNECT pump goroutine to observe EOF/close when writing
+	_, _ = io.WriteString(conn, "after-close-bytes")
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if fp.ActiveConnectCount() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if fp.ActiveConnectCount() != 0 {
+		t.Fatalf("expected CONNECT stream to close immediately after upstream close, remaining=%d", fp.ActiveConnectCount())
+	}
+}
+
+type bufferedMockPeer struct {
+	*mockPeer
+	buffered atomic.Int64
+}
+
+func (b *bufferedMockPeer) BufferedAmount() int64 {
+	return b.buffered.Load()
+}
+
+func (b *bufferedMockPeer) ReadMessage(ctx context.Context) (bool, []byte, error) {
+	select {
+	case <-ctx.Done():
+		return false, nil, ctx.Err()
+	case <-b.closeCh:
+		return false, nil, io.EOF
+	}
+}
+
+func TestMaxDataChannelsCleanupClosedPeers(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	pb := NewProxyBridge(hm)
+
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	if _, err := hm.RegisterAgent(RegisterAgentOpts{HostID: "dc-cap-host", AgentPeer: agentPeer}); err != nil {
+		t.Fatal(err)
+	}
+	pb.RegisterAgentSession("dc-cap-host", "sess-cap")
+
+	chCtx, chCancel := context.WithCancel(context.Background())
+	defer chCancel()
+
+	peers := make([]*mockPeer, 0, maxDataChannelsPerHost)
+	for i := 0; i < maxDataChannelsPerHost; i++ {
+		dp := newMockPeer(protocol.Capabilities{BinaryControl: true})
+		peers = append(peers, dp)
+		req := httptest.NewRequest(http.MethodGet, "/api/terminal/agent-data-ws?hostId=dc-cap-host&sessionId=sess-cap&channelId="+string(rune('a'+i)), nil)
+		go pb.HandleAgentDataConnection(chCtx, dp, req)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if pb.GetDataChannelCount("dc-cap-host") == maxDataChannelsPerHost {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := pb.GetDataChannelCount("dc-cap-host"); got != maxDataChannelsPerHost {
+		t.Fatalf("expected %d active channels, got %d", maxDataChannelsPerHost, got)
+	}
+
+	// Mark 4 peers closed directly to simulate dead slots still present in hostDataChannels
+	// before HandleAgentDataConnection cleans them up, and verify replacement channels succeed.
+	for i := 0; i < 4; i++ {
+		peers[i].mu.Lock()
+		peers[i].closed = true
+		peers[i].mu.Unlock()
+	}
+
+	for i := 0; i < 4; i++ {
+		rep := newMockPeer(protocol.Capabilities{BinaryControl: true})
+		req := httptest.NewRequest(http.MethodGet, "/api/terminal/agent-data-ws?hostId=dc-cap-host&sessionId=sess-cap&channelId=r"+string(rune('0'+i)), nil)
+		go pb.HandleAgentDataConnection(chCtx, rep, req)
+	}
+
+	deadline2 := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline2) {
+		if pb.GetDataChannelCount("dc-cap-host") == maxDataChannelsPerHost {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := pb.GetDataChannelCount("dc-cap-host"); got != maxDataChannelsPerHost {
+		t.Fatalf("expected %d active channels after replacing closed slots, got %d", maxDataChannelsPerHost, got)
+	}
+
+	// With 16 truly live channels, the 17th must still be rejected with 1008.
+	extra := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	pb.HandleAgentDataConnection(chCtx, extra, httptest.NewRequest(http.MethodGet, "/api/terminal/agent-data-ws?hostId=dc-cap-host&sessionId=sess-cap&channelId=extra", nil))
+	if !extra.closed || extra.closeCode != websocket.StatusPolicyViolation {
+		t.Fatalf("expected 17th live channel rejected with 1008, got closed=%v code=%d", extra.closed, extra.closeCode)
+	}
+
+	for _, dp := range peers {
+		_ = dp.Close(1000, "done")
+	}
+}
+
+func TestProxyBridgeSingleStreamCongestionIsolation(t *testing.T) {
+	origHighWater := cliStreamCongestionHighWaterBytes
+	cliStreamCongestionHighWaterBytes = 1024
+	defer func() {
+		cliStreamCongestionHighWaterBytes = origHighWater
+	}()
+
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	pb := NewProxyBridge(hm)
+
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true, MaxProxyChunk: protocol.MaxProxyChunkBytes})
+	var agentClosed []map[string]any
+	var agentMu sync.Mutex
+	agentPeer.onControl = func(ctrl map[string]any) {
+		if ctrl["type"] == "proxy_tcp_close" {
+			agentMu.Lock()
+			agentClosed = append(agentClosed, ctrl)
+			agentMu.Unlock()
+		}
+	}
+	if _, err := hm.RegisterAgent(RegisterAgentOpts{HostID: "cong-host", AgentPeer: agentPeer}); err != nil {
+		t.Fatal(err)
+	}
+
+	cliPeer := &bufferedMockPeer{mockPeer: newMockPeer(protocol.Capabilities{BinaryControl: true, MaxProxyChunk: protocol.MaxProxyChunkBytes})}
+	var cliMu sync.Mutex
+	var cliClosed []map[string]any
+	var cliLightData bytes.Buffer
+	cliRegCh := make(chan struct{}, 1)
+	cliPeer.onControl = func(ctrl map[string]any) {
+		switch ctrl["type"] {
+		case "registered":
+			select {
+			case cliRegCh <- struct{}{}:
+			default:
+			}
+		case "proxy_tcp_close":
+			cliMu.Lock()
+			cliClosed = append(cliClosed, ctrl)
+			cliMu.Unlock()
+		}
+	}
+	cliPeer.onBinary = func(raw []byte) {
+		if pkt, ok := protocol.DecodeBinaryPacket(raw); ok && pkt.MsgType == protocol.MsgProxyTCPData && pkt.ID == "s-light" {
+			cliMu.Lock()
+			cliLightData.Write(pkt.Payload)
+			cliMu.Unlock()
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go pb.HandleCLIConnection(ctx, cliPeer, httptest.NewRequest(http.MethodGet, "/api/terminal/proxy-ws?hostId=cong-host", nil))
+	<-cliRegCh
+
+	for _, sid := range []string{"s-heavy", "s-light"} {
+		pb.handleCLIMessage(cliPeer, "cong-host", false, []byte(protocol.WSPrefixJSON+`{"type":"proxy_tcp_connect","streamId":"`+sid+`","host":"127.0.0.1","port":8080}`))
+	}
+
+	// Accumulate significantly more downstream traffic on s-heavy than s-light while under watermark.
+	pb.HandleAgentBinaryFrame("cong-host", protocol.BinaryPacket{
+		MsgType: protocol.MsgProxyTCPData,
+		ID:      "s-heavy",
+		Payload: bytes.Repeat([]byte("H"), 4096),
+	})
+	pb.HandleAgentBinaryFrame("cong-host", protocol.BinaryPacket{
+		MsgType: protocol.MsgProxyTCPData,
+		ID:      "s-light",
+		Payload: []byte("ok-"),
+	})
+
+	// Simulate cliPeer exceeding cliStreamCongestionHighWaterBytes.
+	cliPeer.buffered.Store(2048)
+	pb.HandleAgentBinaryFrame("cong-host", protocol.BinaryPacket{
+		MsgType: protocol.MsgProxyTCPData,
+		ID:      "s-heavy",
+		Payload: bytes.Repeat([]byte("H"), 512),
+	})
+
+	// s-light must remain open and keep forwarding even after s-heavy was evicted.
+	pb.HandleAgentBinaryFrame("cong-host", protocol.BinaryPacket{
+		MsgType: protocol.MsgProxyTCPData,
+		ID:      "s-light",
+		Payload: []byte("alive"),
+	})
+
+	cliMu.Lock()
+	gotLight := cliLightData.String()
+	cClosed := append([]map[string]any(nil), cliClosed...)
+	cliMu.Unlock()
+
+	agentMu.Lock()
+	aClosed := append([]map[string]any(nil), agentClosed...)
+	agentMu.Unlock()
+
+	if gotLight != "ok-alive" {
+		t.Fatalf("expected healthy s-light stream to continue receiving ok-alive, got %q", gotLight)
+	}
+	if len(cClosed) != 1 || cClosed[0]["streamId"] != "s-heavy" || cClosed[0]["code"] != "ENOBUFS" {
+		t.Fatalf("expected only s-heavy evicted on cliPeer with ENOBUFS, got %+v", cClosed)
+	}
+	if len(aClosed) != 1 || aClosed[0]["streamId"] != "s-heavy" || aClosed[0]["code"] != "ENOBUFS" {
+		t.Fatalf("expected only s-heavy closed on agentPeer with ENOBUFS, got %+v", aClosed)
+	}
+	cancel()
+}

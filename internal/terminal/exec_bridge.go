@@ -314,20 +314,20 @@ func (eb *ExecBridge) HandleAgentStreamBinary(hostID string, raw []byte) {
 	if !ok || pkt.MsgType != protocol.MsgStreamOutput {
 		return
 	}
-	canonicalID := eb.hm.ResolveCanonicalHostID(hostID)
-	if canonicalID == "" {
-		canonicalID = hostID
-	}
 
 	eb.mu.Lock()
 	sess := eb.activeSessions[pkt.ID]
 	eb.mu.Unlock()
-	if sess == nil || (sess.hostID != hostID && sess.hostID != canonicalID) || sess.cliPeer == nil || !sess.cliPeer.IsOpen() {
+	if sess == nil || sess.cliPeer == nil || !sess.cliPeer.IsOpen() {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = sess.cliPeer.SendBinary(ctx, pkt.Payload)
-	cancel()
+	if sess.hostID != hostID {
+		canonicalID := eb.hm.ResolveCanonicalHostID(hostID)
+		if canonicalID == "" || sess.hostID != canonicalID {
+			return
+		}
+	}
+	_ = sess.cliPeer.SendBinary(context.Background(), pkt.Payload)
 }
 
 func (eb *ExecBridge) HandleAgentStreamControl(hostID string, msg map[string]any) {
@@ -339,14 +339,23 @@ func (eb *ExecBridge) HandleAgentStreamControl(hostID string, msg map[string]any
 	if taskID == "" {
 		return
 	}
-	canonicalID := eb.hm.ResolveCanonicalHostID(hostID)
-	if canonicalID == "" {
-		canonicalID = hostID
-	}
 
 	eb.mu.Lock()
 	sess := eb.activeSessions[taskID]
-	if sess == nil || (sess.hostID != hostID && sess.hostID != canonicalID) || sess.cliPeer == nil || !sess.cliPeer.IsOpen() {
+	eb.mu.Unlock()
+	if sess == nil || sess.cliPeer == nil || !sess.cliPeer.IsOpen() {
+		return
+	}
+	if sess.hostID != hostID {
+		canonicalID := eb.hm.ResolveCanonicalHostID(hostID)
+		if canonicalID == "" || sess.hostID != canonicalID {
+			return
+		}
+	}
+
+	eb.mu.Lock()
+	sess = eb.activeSessions[taskID]
+	if sess == nil || sess.cliPeer == nil || !sess.cliPeer.IsOpen() {
 		eb.mu.Unlock()
 		return
 	}
@@ -364,9 +373,7 @@ func (eb *ExecBridge) HandleAgentStreamControl(hostID string, msg map[string]any
 	if typ == "cmd_stream_data" {
 		if b64, _ := msg["data"].(string); b64 != "" {
 			if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_ = sess.cliPeer.SendBinary(ctx, raw)
-				cancel()
+				_ = sess.cliPeer.SendBinary(context.Background(), raw)
 			}
 		}
 		return
@@ -442,7 +449,5 @@ func (eb *ExecBridge) sendStreamInputToAgent(hostID, taskID string, buf []byte) 
 	if err != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = peer.SendBinary(ctx, pkt)
-	cancel()
+	_ = peer.SendBinary(context.Background(), pkt)
 }

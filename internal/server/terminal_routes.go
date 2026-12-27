@@ -131,6 +131,8 @@ var compressedExts = map[string]bool{
 	".woff": true, ".woff2": true, ".pdf": true,
 }
 
+var logSSEKeepaliveInterval = 25 * time.Second
+
 func isCompressibleDownload(filename string) bool {
 	return !compressedExts[strings.ToLower(filepath.Ext(filename))]
 }
@@ -414,7 +416,7 @@ func RegisterTerminalRoutes(mux *http.ServeMux, s *Server) {
 
 		rangeHeader := r.Header.Get("Range")
 		if rangeHeader != "" {
-			totalSize, _, _, err := s.fileSvc.StatFile(r.Context(), hostID, targetPath)
+			rangeRes, err := s.fileSvc.OpenRangeDownloadStream(r.Context(), hostID, targetPath, rangeHeader)
 			if err != nil {
 				writeJSON(w, mapRPCErrorToHTTPStatus(err.Error(), http.StatusInternalServerError), map[string]any{
 					"success": false,
@@ -422,14 +424,24 @@ func RegisterTerminalRoutes(mux *http.ServeMux, s *Server) {
 				})
 				return
 			}
-			rng, unsat := parseRangeHeader(rangeHeader, totalSize)
-			if unsat {
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
+			if rangeRes.Unsatisfiable {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", rangeRes.TotalSize))
 				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 				return
 			}
-			if rng != nil {
-				rc, _, _, err := s.fileSvc.OpenDownloadStream(r.Context(), hostID, targetPath, rng.start, rng.length, true, false)
+			if rangeRes.Reader != nil {
+				defer rangeRes.Reader.Close()
+				w.Header().Set("Content-Type", mimeType)
+				w.Header().Set("Accept-Ranges", "bytes")
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", rangeRes.Start, rangeRes.End, rangeRes.TotalSize))
+				w.Header().Set("Content-Length", strconv.FormatInt(rangeRes.Length, 10))
+				w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, url.PathEscape(filename)))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = io.Copy(w, rangeRes.Reader)
+				return
+			}
+			if rangeRes.LegacyNeeded {
+				totalSize, _, _, err := s.fileSvc.StatFile(r.Context(), hostID, targetPath)
 				if err != nil {
 					writeJSON(w, mapRPCErrorToHTTPStatus(err.Error(), http.StatusInternalServerError), map[string]any{
 						"success": false,
@@ -437,16 +449,32 @@ func RegisterTerminalRoutes(mux *http.ServeMux, s *Server) {
 					})
 					return
 				}
-				defer rc.Close()
+				rng, unsat := parseRangeHeader(rangeHeader, totalSize)
+				if unsat {
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
+					w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+					return
+				}
+				if rng != nil {
+					rc, _, _, err := s.fileSvc.OpenDownloadStream(r.Context(), hostID, targetPath, rng.start, rng.length, true, false)
+					if err != nil {
+						writeJSON(w, mapRPCErrorToHTTPStatus(err.Error(), http.StatusInternalServerError), map[string]any{
+							"success": false,
+							"error":   err.Error(),
+						})
+						return
+					}
+					defer rc.Close()
 
-				w.Header().Set("Content-Type", mimeType)
-				w.Header().Set("Accept-Ranges", "bytes")
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", rng.start, rng.end, rng.totalSize))
-				w.Header().Set("Content-Length", strconv.FormatInt(rng.length, 10))
-				w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, url.PathEscape(filename)))
-				w.WriteHeader(http.StatusPartialContent)
-				_, _ = io.Copy(w, rc)
-				return
+					w.Header().Set("Content-Type", mimeType)
+					w.Header().Set("Accept-Ranges", "bytes")
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", rng.start, rng.end, rng.totalSize))
+					w.Header().Set("Content-Length", strconv.FormatInt(rng.length, 10))
+					w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, url.PathEscape(filename)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = io.Copy(w, rc)
+					return
+				}
 			}
 		}
 
@@ -477,6 +505,9 @@ func RegisterTerminalRoutes(mux *http.ServeMux, s *Server) {
 		if wantsCompress && isCompressibleDownload(filename) {
 			w.Header().Set("Content-Encoding", "gzip")
 			w.Header().Set("Vary", "Accept-Encoding")
+			if totalSize >= 0 {
+				w.Header().Set("X-Uncompressed-Length", strconv.FormatInt(totalSize, 10))
+			}
 			w.WriteHeader(http.StatusOK)
 			if isGzipped {
 				_, _ = io.Copy(w, rc)
@@ -829,16 +860,39 @@ func RegisterTerminalRoutes(mux *http.ServeMux, s *Server) {
 			flusher.Flush()
 		}
 
-		ch, unsub := s.logSvc.Subscribe()
+		ch, takeDropped, unsub := s.logSvc.SubscribeWithStats()
 		defer unsub()
+
+		ticker := time.NewTicker(logSSEKeepaliveInterval)
+		defer ticker.Stop()
 
 		for {
 			select {
 			case <-r.Context().Done():
 				return
+			case <-ticker.C:
+				if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+					return
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
 			case entry, ok := <-ch:
 				if !ok {
 					return
+				}
+				if dropped := takeDropped(); dropped > 0 {
+					gapPayload, _ := json.Marshal(map[string]any{
+						"type": "log",
+						"log": map[string]any{
+							"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+							"level":     "warn",
+							"message":   fmt.Sprintf("[Logs] Dropped %d live log entries due to slow consumer", dropped),
+						},
+					})
+					if _, err := fmt.Fprintf(w, "data: %s\n\n", gapPayload); err != nil {
+						return
+					}
 				}
 				payload, _ := json.Marshal(map[string]any{
 					"type": "log",

@@ -439,3 +439,304 @@ func TestHTTPProxyConnectPipelinedAndChunkedAndCancel(t *testing.T) {
 		t.Fatalf("expected chunked framing preserved, got %q", plain)
 	}
 }
+
+func TestTCPTunnelAndExecHeartbeatStalledWrite(t *testing.T) {
+	origInterval, origTimeout, origWriteTO := execHBInterval, execHBTimeout, execHBWriteTimeout
+	origPInt, origPTo, origPWTO := proxyHBInterval, proxyHBTimeout, proxyHBWriteTimeout
+	execHBInterval = 20 * time.Millisecond
+	execHBTimeout = 60 * time.Millisecond
+	execHBWriteTimeout = 40 * time.Millisecond
+	proxyHBInterval = 20 * time.Millisecond
+	proxyHBTimeout = 60 * time.Millisecond
+	proxyHBWriteTimeout = 40 * time.Millisecond
+	defer func() {
+		execHBInterval = origInterval
+		execHBTimeout = origTimeout
+		execHBWriteTimeout = origWriteTO
+		proxyHBInterval = origPInt
+		proxyHBTimeout = origPTo
+		proxyHBWriteTimeout = origPWTO
+	}()
+
+	stallCh := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/terminal/exec-ws" {
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := protocol.Accept(w, r, false)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		// Read exec_start, reply exec_started, then stop reading so heartbeat times out.
+		_, _, _ = conn.ReadMessage(r.Context())
+		_ = conn.SendText(r.Context(), `{"type":"exec_started","capabilities":{"stdinEof":true}}`)
+		<-stallCh
+	}))
+	defer func() {
+		close(stallCh)
+		srv.Close()
+	}()
+
+	env, _, _ := newTestClientEnv(t, srv.URL, "secret")
+	env.Streams.In = strings.NewReader("")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	code, err := RunStreamExec(ctx, env, "h1", "sleep 5", ExecOptions{Mode: "stream", TimeoutMs: 3000}, time.Now())
+	if elapsed := time.Since(start); elapsed >= 1500*time.Millisecond {
+		t.Fatalf("RunStreamExec hung on stalled heartbeat/close: %v (code=%d err=%v)", elapsed, code, err)
+	}
+
+	proxyStall := make(chan struct{})
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := protocol.Accept(w, r, false)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		<-proxyStall
+	}))
+	defer func() {
+		close(proxyStall)
+		proxySrv.Close()
+	}()
+
+	tun := NewTCPTunnelClient(proxySrv.URL, "secret", "h1")
+	tCtx, tCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer tCancel()
+	if err := tun.Connect(tCtx); err != nil {
+		t.Fatalf("tun.Connect: %v", err)
+	}
+	defer tun.Close()
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		tun.mu.Lock()
+		c := tun.conn
+		tun.mu.Unlock()
+		if c == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tun.mu.Lock()
+	c := tun.conn
+	tun.mu.Unlock()
+	if c != nil {
+		t.Fatal("expected stalled TCPTunnelClient heartbeat to close connection promptly")
+	}
+}
+
+func TestTCPTunnelClientSlowConsumerIsolation(t *testing.T) {
+	origInt, origTO := proxyHBInterval, proxyHBTimeout
+	proxyHBInterval = 40 * time.Millisecond
+	proxyHBTimeout = 2 * time.Second
+	defer func() {
+		proxyHBInterval = origInt
+		proxyHBTimeout = origTO
+	}()
+
+	var mu sync.Mutex
+	var proxyQuery string
+	var closedByClient []map[string]any
+	pongCount := 0
+	var serverConn *protocol.Conn
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		proxyQuery = r.URL.RawQuery
+		mu.Unlock()
+
+		conn, err := protocol.Accept(w, r, false)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		mu.Lock()
+		serverConn = conn
+		mu.Unlock()
+
+		_ = conn.SendText(r.Context(), protocol.WSPrefixJSON+`{"type":"registered","capabilities":{"maxProxyChunk":65536}}`)
+
+		for {
+			isBin, msg, err := conn.ReadMessage(r.Context())
+			if err != nil {
+				return
+			}
+			if isBin {
+				continue
+			}
+			str := strings.TrimPrefix(string(msg), protocol.WSPrefixJSON)
+			var ctrl map[string]any
+			if json.Unmarshal([]byte(str), &ctrl) != nil {
+				continue
+			}
+			switch ctrl["type"] {
+			case "ping":
+				mu.Lock()
+				pongCount++
+				mu.Unlock()
+				_ = conn.SendText(r.Context(), protocol.WSPrefixJSON+`{"type":"pong"}`)
+			case "proxy_tcp_connect":
+				sid, _ := ctrl["streamId"].(string)
+				_ = conn.SendText(r.Context(), protocol.WSPrefixJSON+`{"type":"proxy_tcp_connected","streamId":"`+sid+`"}`)
+			case "proxy_tcp_close":
+				mu.Lock()
+				closedByClient = append(closedByClient, ctrl)
+				mu.Unlock()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	tun := NewTCPTunnelClient(srv.URL, "secret", "h-iso")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := tun.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer tun.Close()
+
+	// Wait for registered maxProxyChunk negotiation to take effect.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if tun.currentChunkBytes() == protocol.MaxProxyChunkBytes {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := tun.currentChunkBytes(); got != protocol.MaxProxyChunkBytes {
+		t.Fatalf("currentChunkBytes = %d, want %d", got, protocol.MaxProxyChunkBytes)
+	}
+
+	slowGate := make(chan struct{})
+	defer close(slowGate)
+	slowStarted := make(chan struct{}, 1)
+	slowClosed := make(chan string, 1)
+	slowStream := tun.OpenStream(
+		ctx,
+		"127.0.0.1",
+		9001,
+		func([]byte) {
+			select {
+			case slowStarted <- struct{}{}:
+			default:
+			}
+			<-slowGate
+		},
+		func(reason string) {
+			select {
+			case slowClosed <- reason:
+			default:
+			}
+		},
+		nil,
+	)
+
+	var fastBuf bytes.Buffer
+	var fastMu sync.Mutex
+	fastConnected := make(chan struct{}, 1)
+	fastClosed := make(chan string, 1)
+	fastStream := tun.OpenStream(
+		ctx,
+		"127.0.0.1",
+		9002,
+		func(b []byte) {
+			fastMu.Lock()
+			fastBuf.Write(b)
+			fastMu.Unlock()
+		},
+		func(reason string) {
+			select {
+			case fastClosed <- reason:
+			default:
+			}
+		},
+		func() {
+			select {
+			case fastConnected <- struct{}{}:
+			default:
+			}
+		},
+	)
+	<-fastConnected
+
+	mu.Lock()
+	sc := serverConn
+	mu.Unlock()
+	if sc == nil {
+		t.Fatal("serverConn missing")
+	}
+
+	// Send first frame to slowStream to park its drain goroutine on slowGate.
+	firstPkt, _ := protocol.EncodeBinaryPacket(protocol.MsgProxyTCPData, slowStream.id, []byte("first"))
+	_ = sc.SendBinary(ctx, firstPkt)
+	<-slowStarted
+
+	// Flood > DefaultStreamQueueMaxBytes (4 MiB) to overflow ONLY slowStream.
+	floodChunk := bytes.Repeat([]byte("S"), 512*1024)
+	floodPkt, _ := protocol.EncodeBinaryPacket(protocol.MsgProxyTCPData, slowStream.id, floodChunk)
+	for i := 0; i < 10; i++ {
+		_ = sc.SendBinary(ctx, floodPkt)
+	}
+
+	select {
+	case reason := <-slowClosed:
+		if !strings.Contains(reason, "overflow") {
+			t.Fatalf("unexpected slowStream close reason: %q", reason)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slowStream overflow close")
+	}
+
+	// Fast stream and heartbeat must continue unaffected.
+	fastPkt, _ := protocol.EncodeBinaryPacket(protocol.MsgProxyTCPData, fastStream.id, []byte("fast-ok"))
+	_ = sc.SendBinary(ctx, fastPkt)
+
+	fastDeadline := time.Now().Add(time.Second)
+	for time.Now().Before(fastDeadline) {
+		fastMu.Lock()
+		got := fastBuf.String()
+		fastMu.Unlock()
+		if got == "fast-ok" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	fastMu.Lock()
+	gotFast := fastBuf.String()
+	fastMu.Unlock()
+	if gotFast != "fast-ok" {
+		t.Fatalf("fastStream output = %q, want fast-ok", gotFast)
+	}
+	select {
+	case r := <-fastClosed:
+		t.Fatalf("fastStream unexpectedly closed: %q", r)
+	default:
+	}
+
+	mu.Lock()
+	pq := proxyQuery
+	closedList := append([]map[string]any(nil), closedByClient...)
+	pongs := pongCount
+	mu.Unlock()
+
+	if !strings.Contains(pq, "maxProxyChunk=65536") {
+		t.Fatalf("proxy-ws query %q missing maxProxyChunk=65536", pq)
+	}
+	if len(closedList) != 1 || closedList[0]["streamId"] != slowStream.id || closedList[0]["code"] != "ENOBUFS" {
+		t.Fatalf("expected only slowStream evicted with ENOBUFS, got %+v", closedList)
+	}
+	if pongs == 0 {
+		// Wait briefly for at least one ping under short interval
+		time.Sleep(60 * time.Millisecond)
+		mu.Lock()
+		pongs = pongCount
+		mu.Unlock()
+		if pongs == 0 {
+			t.Fatalf("expected heartbeat ping loop to stay active during slow stream")
+		}
+	}
+}

@@ -36,18 +36,18 @@ func NewRestAdapter(serverURL, adminKey string, client *http.Client) *RestAdapte
 	}
 }
 
-func (a *RestAdapter) doJSON(ctx context.Context, method, endpoint string, body any) (map[string]any, error) {
+func (a *RestAdapter) doInto(ctx context.Context, method, endpoint string, body, target any) error {
 	var reqBody io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		reqBody = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, a.serverURL+endpoint, reqBody)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if a.adminKey != "" {
 		req.Header.Set("x-admin-key", a.adminKey)
@@ -58,43 +58,36 @@ func (a *RestAdapter) doJSON(ctx context.Context, method, endpoint string, body 
 
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxRestResponseBytes+1))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if len(respBytes) > maxRestResponseBytes {
-		return nil, fmt.Errorf("response body exceeds %d byte limit", maxRestResponseBytes)
+		return fmt.Errorf("response body exceeds %d byte limit", maxRestResponseBytes)
 	}
 
-	var out map[string]any
-	if len(bytes.TrimSpace(respBytes)) > 0 {
-		if err := json.Unmarshal(respBytes, &out); err != nil {
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				snippet := strings.TrimSpace(string(respBytes))
-				if len(snippet) > 256 {
-					snippet = snippet[:256]
-				}
-				return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet)
-			}
-			return nil, fmt.Errorf("invalid JSON response (HTTP %d): %w", resp.StatusCode, err)
-		}
-	}
-
+	trimmed := bytes.TrimSpace(respBytes)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := ""
-		if out != nil {
-			if e, ok := out["error"].(string); ok && e != "" {
-				msg = e
-			} else if m, ok := out["message"].(string); ok && m != "" {
-				msg = m
+		if len(trimmed) > 0 {
+			var errObj struct {
+				Error   string `json:"error"`
+				Message string `json:"message"`
+			}
+			if json.Unmarshal(trimmed, &errObj) == nil {
+				if errObj.Error != "" {
+					msg = errObj.Error
+				} else if errObj.Message != "" {
+					msg = errObj.Message
+				}
 			}
 		}
 		if msg == "" {
-			msg = strings.TrimSpace(string(respBytes))
+			msg = string(trimmed)
 			if len(msg) > 256 {
 				msg = msg[:256]
 			}
@@ -102,9 +95,22 @@ func (a *RestAdapter) doJSON(ctx context.Context, method, endpoint string, body 
 		if msg == "" {
 			msg = http.StatusText(resp.StatusCode)
 		}
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg)
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg)
 	}
 
+	if target != nil && len(trimmed) > 0 {
+		if err := json.Unmarshal(trimmed, target); err != nil {
+			return fmt.Errorf("invalid JSON response (HTTP %d): %w", resp.StatusCode, err)
+		}
+	}
+	return nil
+}
+
+func (a *RestAdapter) doJSON(ctx context.Context, method, endpoint string, body any) (map[string]any, error) {
+	var out map[string]any
+	if err := a.doInto(ctx, method, endpoint, body, &out); err != nil {
+		return nil, err
+	}
 	if out == nil {
 		return map[string]any{}, nil
 	}
@@ -112,26 +118,20 @@ func (a *RestAdapter) doJSON(ctx context.Context, method, endpoint string, body 
 }
 
 func (a *RestAdapter) ListNodes(ctx context.Context) ([]HostEntry, error) {
-	res, err := a.doJSON(ctx, http.MethodGet, "/api/terminal/hosts", nil)
-	if err != nil {
+	var res struct {
+		Hosts []HostEntry `json:"hosts"`
+	}
+	if err := a.doInto(ctx, http.MethodGet, "/api/terminal/hosts", nil, &res); err != nil {
 		return nil, err
 	}
-	rawHosts, _ := res["hosts"].([]any)
-	hosts := make([]HostEntry, 0, len(rawHosts))
-	for _, item := range rawHosts {
-		b, err := json.Marshal(item)
-		if err != nil {
-			continue
-		}
-		var h HostEntry
-		if err := json.Unmarshal(b, &h); err != nil {
-			continue
-		}
-		online := h.Status == "online"
-		h.Online = &online
-		hosts = append(hosts, h)
+	if res.Hosts == nil {
+		return []HostEntry{}, nil
 	}
-	return hosts, nil
+	for i := range res.Hosts {
+		online := res.Hosts[i].Status == "online"
+		res.Hosts[i].Online = &online
+	}
+	return res.Hosts, nil
 }
 
 func (a *RestAdapter) StartExec(ctx context.Context, hostID string, opts ExecOptions) (map[string]any, error) {

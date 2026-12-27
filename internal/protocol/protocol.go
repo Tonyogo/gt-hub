@@ -12,6 +12,11 @@ import (
 const ProtocolVersion = 2
 
 const (
+	DefaultProxyChunkBytes = 32 * 1024
+	MaxProxyChunkBytes     = 64 * 1024
+)
+
+const (
 	MsgStreamInput      byte = 0x01
 	MsgStreamOutput     byte = 0x02
 	MsgTerminalRaw      byte = 0x03
@@ -203,6 +208,15 @@ func DecodeBinaryJSONBufferPacket(buf []byte) (BinaryJSONBufferPacket, bool) {
 		Meta:    meta,
 		RawData: rawData,
 	}, true
+}
+
+func ShouldPrioritizeControlType(typ string) bool {
+	switch typ {
+	case "", "file_rpc", "file_rpc_res", "proxy_http_end", "proxy_http_req_end", "proxy_tcp_close":
+		return false
+	default:
+		return true
+	}
 }
 
 func IsValidControlPayload(obj map[string]any) bool {

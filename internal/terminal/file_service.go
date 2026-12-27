@@ -12,16 +12,62 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
 	DefaultDownloadChunkSize  = 512 * 1024
-	DefaultPrefetchWorkers    = 2
+	DefaultPrefetchWorkers    = 4
+	MaxPrefetchWorkers        = 6
 	DefaultUploadConcurrency  = 4
 	DefaultFileRPCTimeout     = 30 * time.Second
 	DefaultChunkFileTimeout   = 60 * time.Second
 )
+
+var fileCompressedExtensions = map[string]struct{}{
+	"zip": {}, "gz": {}, "tgz": {}, "7z": {}, "rar": {}, "bz2": {}, "xz": {}, "zst": {},
+	"png": {}, "jpg": {}, "jpeg": {}, "gif": {}, "webp": {}, "mp4": {}, "webm": {}, "mp3": {}, "woff2": {},
+}
+
+func isAlreadyCompressedFileName(name string) bool {
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
+	_, ok := fileCompressedExtensions[ext]
+	return ok
+}
+
+type RangeStreamResult struct {
+	Reader        io.ReadCloser
+	Unsatisfiable bool
+	Ignored       bool
+	LegacyNeeded  bool
+	Start         int64
+	End           int64
+	Length        int64
+	TotalSize     int64
+}
+
+type multiReadCloser struct {
+	r       io.Reader
+	closers []io.Closer
+}
+
+func (m *multiReadCloser) Read(p []byte) (int, error) {
+	return m.r.Read(p)
+}
+
+func (m *multiReadCloser) Close() error {
+	var firstErr error
+	for _, c := range m.closers {
+		if c == nil {
+			continue
+		}
+		if err := c.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
 
 var retryableRPCErrRe = regexp.MustCompile(`(?i)reconnected|previous RPC cancelled|not connected|offline`)
 
@@ -366,6 +412,81 @@ func (fs *FileService) singleChunkReader(resData any, preferGzipPassthrough bool
 	return io.NopCloser(bytes.NewReader(plain)), rawSize, false, nil
 }
 
+func (fs *FileService) OpenRangeDownloadStream(ctx context.Context, hostID, filePath, rangeHeader string) (*RangeStreamResult, error) {
+	if strings.TrimSpace(hostID) == "" {
+		return nil, fmt.Errorf("hostId is required")
+	}
+	res := fs.rpcWithRetry(ctx, hostID, "download_chunk", filePath, map[string]any{
+		"rangeHeader":    rangeHeader,
+		"maxChunkBytes":  DefaultDownloadChunkSize,
+		"maxInlineBytes": DefaultDownloadChunkSize,
+		"acceptEncoding": "gzip",
+	}, DefaultChunkFileTimeout, 3)
+	if ok, _ := res["success"].(bool); !ok || res["data"] == nil {
+		errMsg, _ := res["error"].(string)
+		if errMsg == "" {
+			errMsg = "Failed to fetch range from agent"
+		}
+		return nil, fmt.Errorf("%s", errMsg)
+	}
+	m, _ := res["data"].(map[string]any)
+	if m == nil {
+		return &RangeStreamResult{LegacyNeeded: true}, nil
+	}
+	if unsat, _ := m["rangeUnsatisfiable"].(bool); unsat {
+		totalSz, _ := numVal(m["size"])
+		return &RangeStreamResult{
+			Unsatisfiable: true,
+			TotalSize:     int64(totalSz),
+		}, nil
+	}
+	startF, hasStart := numVal(m["rangeStart"])
+	endF, hasEnd := numVal(m["rangeEnd"])
+	lenF, hasLen := numVal(m["rangeLength"])
+	sizeF, hasSize := numVal(m["size"])
+	if !hasStart || !hasEnd || !hasLen || !hasSize {
+		if ignored, _ := m["rangeIgnored"].(bool); ignored {
+			return &RangeStreamResult{Ignored: true}, nil
+		}
+		return &RangeStreamResult{LegacyNeeded: true}, nil
+	}
+
+	rngStart := int64(startF)
+	rngEnd := int64(endF)
+	rngLength := int64(lenF)
+	totalSize := int64(sizeF)
+
+	firstChunk, err := decodeAgentChunkBytes(res["data"], nil)
+	if err != nil {
+		return nil, err
+	}
+	firstLen := int64(len(firstChunk))
+	if firstLen >= rngLength {
+		return &RangeStreamResult{
+			Reader:    io.NopCloser(bytes.NewReader(firstChunk)),
+			Start:     rngStart,
+			End:       rngEnd,
+			Length:    rngLength,
+			TotalSize: totalSize,
+		}, nil
+	}
+
+	tailStart := rngStart + firstLen
+	tailLen := rngLength - firstLen
+	tailRC := fs.streamChunkedDownload(ctx, hostID, filePath, tailStart, tailLen, false)
+	combined := &multiReadCloser{
+		r:       io.MultiReader(bytes.NewReader(firstChunk), tailRC),
+		closers: []io.Closer{tailRC},
+	}
+	return &RangeStreamResult{
+		Reader:    combined,
+		Start:     rngStart,
+		End:       rngEnd,
+		Length:    rngLength,
+		TotalSize: totalSize,
+	}, nil
+}
+
 func (fs *FileService) streamChunkedDownload(ctx context.Context, hostID, filePath string, startOffset, totalLength int64, preferGzipPassthrough bool) io.ReadCloser {
 	pr, pw := io.Pipe()
 	go func() {
@@ -373,52 +494,23 @@ func (fs *FileService) streamChunkedDownload(ctx context.Context, hostID, filePa
 			_ = pw.Close()
 			return
 		}
-		gzipDisabled := false
-		for off := startOffset; off < startOffset+totalLength; off += DefaultDownloadChunkSize {
-			length := int64(DefaultDownloadChunkSize)
-			if off+length > startOffset+totalLength {
-				length = startOffset + totalLength - off
-			}
-			params := map[string]any{"offset": off, "length": length}
-			if !gzipDisabled {
-				params["acceptEncoding"] = "gzip"
-			}
-			res := fs.rpcWithRetry(ctx, hostID, "download_chunk", filePath, params, DefaultChunkFileTimeout, 3)
-			if ok, _ := res["success"].(bool); !ok || res["data"] == nil {
-				errMsg, _ := res["error"].(string)
-				if errMsg == "" {
-					errMsg = "Failed to read chunk from agent"
-				}
-				_ = pw.CloseWithError(fmt.Errorf("%s", errMsg))
-				return
-			}
-			if off == startOffset && length >= 4096 {
-				if m, ok := res["data"].(map[string]any); ok {
-					if enc, _ := m["encoding"].(string); enc != "gzip" {
-						gzipDisabled = true
-					}
-				}
-			}
 
-			var out []byte
-			var err error
-			if preferGzipPassthrough {
-				if m, ok := res["data"].(map[string]any); ok && m["encoding"] == "gzip" {
-					if rb, ok := m["rawBuffer"].([]byte); ok {
-						out = rb
-					} else if b64, ok := m["data"].(string); ok {
-						out, err = base64.StdEncoding.DecodeString(b64)
-					}
-				} else {
-					var plain []byte
-					plain, err = decodeAgentChunkBytes(res["data"], nil)
-					if err == nil {
-						out, err = gzipBytesBestSpeed(plain)
-					}
-				}
-			} else {
-				out, err = decodeAgentChunkBytes(res["data"], nil)
-			}
+		numChunks := int((totalLength + DefaultDownloadChunkSize - 1) / DefaultDownloadChunkSize)
+		workers := DefaultPrefetchWorkers
+		if workers < 1 {
+			workers = 1
+		} else if workers > MaxPrefetchWorkers {
+			workers = MaxPrefetchWorkers
+		}
+		if numChunks < workers {
+			workers = numChunks
+		}
+
+		// Fast path for single-chunk streams (avoids worker goroutine setup)
+		if numChunks == 1 {
+			params := map[string]any{"offset": startOffset, "length": totalLength, "acceptEncoding": "gzip"}
+			res := fs.rpcWithRetry(ctx, hostID, "download_chunk", filePath, params, DefaultChunkFileTimeout, 3)
+			out, err := fs.extractStreamChunk(res, preferGzipPassthrough)
 			if err != nil {
 				_ = pw.CloseWithError(err)
 				return
@@ -428,10 +520,146 @@ func (fs *FileService) streamChunkedDownload(ctx context.Context, hostID, filePa
 					return
 				}
 			}
+			_ = pw.Close()
+			return
 		}
+
+		type chunkResult struct {
+			idx        int
+			data       []byte
+			compressed bool
+			err        error
+		}
+
+		dlCtx, cancelDL := context.WithCancel(ctx)
+		defer cancelDL()
+
+		var gzipDisabled atomic.Bool
+		jobCh := make(chan int, workers)
+		doneCh := make(chan chunkResult, workers)
+
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobCh {
+					if dlCtx.Err() != nil {
+						return
+					}
+					off := startOffset + int64(idx)*DefaultDownloadChunkSize
+					length := int64(DefaultDownloadChunkSize)
+					if off+length > startOffset+totalLength {
+						length = startOffset + totalLength - off
+					}
+					params := map[string]any{"offset": off, "length": length}
+					if !gzipDisabled.Load() {
+						params["acceptEncoding"] = "gzip"
+					}
+					res := fs.rpcWithRetry(dlCtx, hostID, "download_chunk", filePath, params, DefaultChunkFileTimeout, 3)
+					compressed := false
+					if ok, _ := res["success"].(bool); ok {
+						if m, ok := res["data"].(map[string]any); ok {
+							if enc, _ := m["encoding"].(string); enc == "gzip" {
+								compressed = true
+							}
+						}
+					}
+					if idx == 0 && length >= 4096 && !compressed {
+						gzipDisabled.Store(true)
+					}
+					out, err := fs.extractStreamChunk(res, preferGzipPassthrough)
+					select {
+					case doneCh <- chunkResult{idx: idx, data: out, compressed: compressed, err: err}:
+					case <-dlCtx.Done():
+						return
+					}
+				}
+			}()
+		}
+
+		nextDispatch := 0
+		nextWrite := 0
+		pending := make(map[int][]byte, workers)
+
+		for nextDispatch < workers {
+			jobCh <- nextDispatch
+			nextDispatch++
+		}
+
+		for nextWrite < numChunks {
+			var res chunkResult
+			select {
+			case res = <-doneCh:
+			case <-dlCtx.Done():
+				cancelDL()
+				close(jobCh)
+				_ = pw.CloseWithError(dlCtx.Err())
+				wg.Wait()
+				return
+			}
+			if res.err != nil {
+				cancelDL()
+				close(jobCh)
+				_ = pw.CloseWithError(res.err)
+				wg.Wait()
+				return
+			}
+			pending[res.idx] = res.data
+
+			for {
+				out, ok := pending[nextWrite]
+				if !ok {
+					break
+				}
+				delete(pending, nextWrite)
+				nextWrite++
+				if nextDispatch < numChunks {
+					jobCh <- nextDispatch
+					nextDispatch++
+				}
+				if len(out) > 0 {
+					if _, wErr := pw.Write(out); wErr != nil {
+						cancelDL()
+						close(jobCh)
+						wg.Wait()
+						return
+					}
+				}
+			}
+		}
+
+		close(jobCh)
+		wg.Wait()
 		_ = pw.Close()
 	}()
 	return pr
+}
+
+func (fs *FileService) extractStreamChunk(res map[string]any, preferGzipPassthrough bool) ([]byte, error) {
+	if ok, _ := res["success"].(bool); !ok || res["data"] == nil {
+		errMsg, _ := res["error"].(string)
+		if errMsg == "" {
+			errMsg = "Failed to read chunk from agent"
+		}
+		return nil, fmt.Errorf("%s", errMsg)
+	}
+	if preferGzipPassthrough {
+		if m, ok := res["data"].(map[string]any); ok && m["encoding"] == "gzip" {
+			if rb, ok := m["rawBuffer"].([]byte); ok {
+				return rb, nil
+			}
+			if b64, ok := m["data"].(string); ok {
+				return base64.StdEncoding.DecodeString(b64)
+			}
+		}
+		plain, err := decodeAgentChunkBytes(res["data"], nil)
+		if err != nil {
+			return nil, err
+		}
+		return gzipBytesBestSpeed(plain)
+	}
+	return decodeAgentChunkBytes(res["data"], nil)
 }
 
 func (fs *FileService) UploadChunk(ctx context.Context, hostID, targetDir, filename string, data []byte, offset int64, truncate, isLast bool) map[string]any {
@@ -444,11 +672,27 @@ func (fs *FileService) UploadChunk(ctx context.Context, hostID, targetDir, filen
 		"truncate": truncate,
 		"isLast":   isLast,
 	}
+	wireData := data
 	peer := fs.hm.GetAgentPeer(hostID)
-	if peer == nil || !peer.Caps().BinaryFile {
-		params["data"] = base64.StdEncoding.EncodeToString(data)
+	supportsBinary := peer != nil && peer.Caps().BinaryFile
+	if supportsBinary && len(data) >= 4096 && !isAlreadyCompressedFileName(filename) {
+		compressible := true
+		if len(data) >= 65536 {
+			if probe, err := gzipBytesBestSpeed(data[:16384]); err != nil || float64(len(probe)) >= 16384*0.98 {
+				compressible = false
+			}
+		}
+		if compressible {
+			if gz, err := gzipBytesBestSpeed(data); err == nil && float64(len(gz)) < float64(len(data))*0.95 {
+				params["encoding"] = "gzip"
+				wireData = gz
+			}
+		}
 	}
-	return fs.hm.SendFileRPC(ctx, hostID, "upload_chunk", targetDir, params, data, DefaultChunkFileTimeout)
+	if !supportsBinary {
+		params["data"] = base64.StdEncoding.EncodeToString(wireData)
+	}
+	return fs.hm.SendFileRPC(ctx, hostID, "upload_chunk", targetDir, params, wireData, DefaultChunkFileTimeout)
 }
 
 func (fs *FileService) SaveUploadedStream(ctx context.Context, hostID, targetDir, filename string, r io.Reader) map[string]any {

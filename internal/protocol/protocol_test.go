@@ -163,6 +163,40 @@ func TestBinaryPacketEdgeCases(t *testing.T) {
 	}
 }
 
+func TestShouldPrioritizeControlType(t *testing.T) {
+	high := []string{
+		"ping", "pong", "registered", "rejected", "meta", "status",
+		"resize", "reset", "pane_close", "pane_exit", "agent_offline",
+		"history_req", "history_sync",
+		"cmd_exec", "cmd_exec_res", "cmd_task_finished",
+		"cmd_stream_input", "cmd_stream_data", "cmd_stream_resize", "cmd_stream_kill", "cmd_stream_exit", "cmd_stream_eof",
+		"exec_start", "exec_started", "exec_exit", "exec_stdin_eof", "exec_kill", "exec_error",
+		"cron_sync", "cron_sync_res", "cron_trigger", "cron_trigger_res", "cron_report", "cron_list", "cron_list_res", "cron_history", "cron_history_res", "cron_error",
+		"proxy_http_start", "proxy_http_headers", "proxy_http_pause", "proxy_http_resume", "proxy_http_abort",
+		"proxy_tcp_connect", "proxy_tcp_connected",
+		"proxy_list_ports", "proxy_list_ports_res", "proxy_net_ping", "proxy_net_ping_res", "proxy_net_probe", "proxy_net_probe_res",
+	}
+	for _, typ := range high {
+		if !ShouldPrioritizeControlType(typ) {
+			t.Fatalf("expected ShouldPrioritizeControlType(%q) = true", typ)
+		}
+	}
+
+	normal := []string{
+		"",
+		"file_rpc",
+		"file_rpc_res",
+		"proxy_http_end",
+		"proxy_http_req_end",
+		"proxy_tcp_close",
+	}
+	for _, typ := range normal {
+		if ShouldPrioritizeControlType(typ) {
+			t.Fatalf("expected ShouldPrioritizeControlType(%q) = false", typ)
+		}
+	}
+}
+
 func TestIsValidControlPayload(t *testing.T) {
 	for _, typ := range []string{"ping", "proxy_net_probe_res", "cron_sync_res"} {
 		if !IsValidControlPayload(map[string]any{"type": typ}) {

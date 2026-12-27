@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -87,6 +88,7 @@ func ExtractClientIP(r *http.Request, trustProxy bool) string {
 type AuthRateLimiter struct {
 	mu          sync.Mutex
 	failures    map[string]*failureRecord
+	entryCount  atomic.Int64
 	window      time.Duration
 	maxFailures int
 	maxEntries  int
@@ -115,6 +117,9 @@ func NewAuthRateLimiter(opts AuthRateLimiterOptions) *AuthRateLimiter {
 }
 
 func (rl *AuthRateLimiter) IsRateLimited(ip string) (bool, int) {
+	if rl.entryCount.Load() == 0 {
+		return false, 0
+	}
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
@@ -125,6 +130,7 @@ func (rl *AuthRateLimiter) IsRateLimited(ip string) (bool, int) {
 	now := time.Now()
 	if !now.Before(rec.resetAt) {
 		delete(rl.failures, ip)
+		rl.entryCount.Store(int64(len(rl.failures)))
 		return false, 0
 	}
 	if rec.count >= rl.maxFailures {
@@ -182,22 +188,28 @@ func (rl *AuthRateLimiter) RecordFailure(ip string) {
 		resetAt: now.Add(rl.window),
 		seq:     rl.seq,
 	}
+	rl.entryCount.Store(int64(len(rl.failures)))
 }
 
 func (rl *AuthRateLimiter) Clear(ip string) {
+	if rl.entryCount.Load() == 0 {
+		return
+	}
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	delete(rl.failures, ip)
+	if _, exists := rl.failures[ip]; exists {
+		delete(rl.failures, ip)
+		rl.entryCount.Store(int64(len(rl.failures)))
+	}
 }
 
 func (rl *AuthRateLimiter) Reset() {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	rl.failures = make(map[string]*failureRecord)
+	rl.entryCount.Store(0)
 }
 
 func (rl *AuthRateLimiter) Len() int {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-	return len(rl.failures)
+	return int(rl.entryCount.Load())
 }

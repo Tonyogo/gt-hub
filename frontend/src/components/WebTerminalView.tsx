@@ -67,11 +67,14 @@ import {
   patchCompositionHelper,
   TerminalImeController,
 } from '../utils/terminalImeHelper';
-import { useTerminalWebSocket } from './terminal/hooks/useTerminalWebSocket';
 import { requestAuthTicket } from '../utils/apiClient';
 import {
   isBinaryControlPacket,
   decodeBinaryControlFrame,
+  encodeBinaryControlFrame,
+  isBinaryTerminalPacket,
+  decodeBinaryTerminalFrame,
+  encodeBinaryTerminalFrame,
   parseTerminalTextControlFrame,
   toUint8Array,
 } from '../utils/terminalProtocol';
@@ -228,6 +231,8 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
   useEffect(() => {
     onPaneExitRef.current = onPaneExit;
   }, [onPaneExit]);
+  const paneIdRef = useRef(paneId);
+  paneIdRef.current = paneId;
   const onFocusPaneRef = useRef(onFocusPane);
   useEffect(() => {
     onFocusPaneRef.current = onFocusPane;
@@ -330,6 +335,25 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
   const connectSeqRef = useRef<number>(0);
   const lastPongTimeRef = useRef<number>(Date.now());
   const binaryControlConfirmedRef = useRef<boolean>(false);
+  const framedTerminalConfirmedRef = useRef<boolean>(false);
+
+  const sendControlFrame = useCallback((ws: WebSocket | null, payload: Record<string, any>) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (binaryControlConfirmedRef.current) {
+      ws.send(encodeBinaryControlFrame(payload, activeHostIdRef.current || paneIdRef.current || ''));
+      return;
+    }
+    ws.send(`JSON:${JSON.stringify(payload)}`);
+  }, []);
+
+  const sendTerminalInputFrame = useCallback((ws: WebSocket | null, data: string) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (framedTerminalConfirmedRef.current) {
+      ws.send(encodeBinaryTerminalFrame(data, paneIdRef.current || 'main'));
+      return;
+    }
+    ws.send(data);
+  }, []);
 
   const [isMobile, setIsMobile] = useState<boolean>(() => {
     return typeof window !== 'undefined'
@@ -549,9 +573,9 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
       lastSentRowsRef.current = rows;
       lastForcedResizeAtRef.current = force ? Date.now() : 0;
       console.debug(`[WebTerminal] Sending resize to backend: ${cols}x${rows} (force=${force})`);
-      wsRef.current.send(`JSON:${JSON.stringify({ type: 'resize', cols, rows, force })}`);
+      sendControlFrame(wsRef.current, { type: 'resize', cols, rows, force });
     }
-  }, []);
+  }, [sendControlFrame]);
 
   const safeFit = useCallback((forceResize: boolean = false): boolean => {
     if (!isMountedRef.current || !fitAddonRef.current || !xtermRef.current || !terminalContainerRef.current) {
@@ -654,6 +678,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
     lastSentRowsRef.current = 0;
     lastForcedResizeAtRef.current = 0;
     binaryControlConfirmedRef.current = false;
+    framedTerminalConfirmedRef.current = false;
 
     if (wsRef.current) {
       const oldWs = wsRef.current;
@@ -684,7 +709,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
       const host = window.location.host;
       const ticketParam = ticket ? `ticket=${encodeURIComponent(ticket)}` : (adminKey ? `x-admin-key=${encodeURIComponent(adminKey)}` : '');
       const paneParam = paneId && paneId !== 'main' ? `&paneId=${encodeURIComponent(paneId)}` : '';
-      const wsUrl = `${protocol}//${host}/api/terminal/ws?${ticketParam ? ticketParam + '&' : ''}hostId=${encodeURIComponent(activeHostIdRef.current)}${paneParam}&binaryControl=1`;
+      const wsUrl = `${protocol}//${host}/api/terminal/ws?${ticketParam ? ticketParam + '&' : ''}hostId=${encodeURIComponent(activeHostIdRef.current)}${paneParam}&binaryControl=1&framedTerminal=1`;
 
       const ws = new WebSocket(wsUrl);
       ws.binaryType = 'arraybuffer';
@@ -693,6 +718,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
       ws.onopen = () => {
         lastPongTimeRef.current = Date.now();
         binaryControlConfirmedRef.current = false;
+        framedTerminalConfirmedRef.current = false;
         console.debug('[WebTerminal] WebSocket connection established successfully');
         setIsConnecting(false);
         setIsConnected(true);
@@ -700,7 +726,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
         clearReconnectTimers();
         clearPingInterval();
 
-        // Probe Hub binaryControl support immediately so text JSON:{"type":"reset"} output is safely ignored once confirmed
+        // Probe Hub binaryControl & framedTerminal support immediately
         try {
           ws.send(`JSON:${JSON.stringify({ type: 'ping' })}`);
         } catch {}
@@ -718,7 +744,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
           }
           if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
             try {
-              wsRef.current.send(`JSON:${JSON.stringify({ type: 'ping' })}`);
+              sendControlFrame(wsRef.current, { type: 'ping' });
             } catch {}
           }
         }, 15000);
@@ -781,6 +807,9 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
             return true;
           }
           if (parsed.type === 'pong') {
+            if (parsed.framedTerminal === true) {
+              framedTerminalConfirmedRef.current = true;
+            }
             // Server keepalive heartbeat response
             return true;
           }
@@ -867,13 +896,22 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
             }
             return;
           }
-          const text = streamTextDecoderRef.current.decode(binaryBytes, { stream: true });
+          let payloadBytes = binaryBytes;
+          if (isBinaryTerminalPacket(binaryBytes)) {
+            const decoded = decodeBinaryTerminalFrame(binaryBytes);
+            if (!decoded) return;
+            binaryControlConfirmedRef.current = true;
+            framedTerminalConfirmedRef.current = true;
+            payloadBytes = decoded.payload;
+            if (payloadBytes.length === 0) return;
+          }
+          const text = streamTextDecoderRef.current.decode(payloadBytes, { stream: true });
           const combinedAltChunk = altScreenEscapeTailRef.current ? altScreenEscapeTailRef.current + text : text;
           isRemoteAltScreenRef.current = updateRemoteAltScreenState(isRemoteAltScreenRef.current, combinedAltChunk);
           altScreenEscapeTailRef.current = extractIncompleteEscapeTail(combinedAltChunk);
 
           if (!isActiveRef.current) {
-            backgroundQueueRef.current.push(binaryBytes);
+            backgroundQueueRef.current.push(payloadBytes);
             return;
           }
 
@@ -882,7 +920,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
           } else {
             const term = xtermRef.current;
             const wasAtBottom = isAtBottomRef.current;
-            term?.write(binaryBytes, () => {
+            term?.write(payloadBytes, () => {
               if (
                 !isRefittingRef.current &&
                 shouldScrollToBottom({ isReplaying: isReplayingRef.current, wasAtBottom, bufferType: term?.buffer.active.type }) &&
@@ -1018,9 +1056,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
           }
           const isSync = writeSchedulerRef.current?.isSyncActive?.() ?? false;
           const response = `\x1b[?2026;${isSync ? 1 : 2}$y`;
-          if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-            wsRef.current.send(response);
-          }
+          sendTerminalInputFrame(wsRef.current, response);
           return true;
         }
         return false;
@@ -1077,8 +1113,8 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
           mouseTrackingActive,
         });
         altScrollState = stepRes.nextState;
-        if (stepRes.payload && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(stepRes.payload);
+        if (stepRes.payload) {
+          sendTerminalInputFrame(wsRef.current, stepRes.payload);
         }
         return false;
       } else {
@@ -1279,9 +1315,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
 
       const encoded = encodeModifierKey(domEvent, isCtrl, isAlt, isShift);
       if (encoded !== null) {
-        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(encoded);
-        }
+        sendTerminalInputFrame(wsRef.current, encoded);
         term.focus();
         scrollToBottomSafe(term);
 
@@ -1447,8 +1481,8 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
           maxLineStepsPerEvent: 5,
         });
         altScrollState = stepRes.nextState;
-        if (stepRes.payload && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(stepRes.payload);
+        if (stepRes.payload) {
+          sendTerminalInputFrame(wsRef.current, stepRes.payload);
         }
         return false;
       }
@@ -1804,7 +1838,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
         if (isAltMouseTracking && cell && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
           const sgrTap = encodeSgrMouseTap(cell.col, cell.viewportRow);
           if (sgrTap) {
-            wsRef.current.send(sgrTap);
+            sendTerminalInputFrame(wsRef.current, sgrTap);
           }
         }
 
@@ -1874,9 +1908,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
         return;
       }
 
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send(data);
-      }
+      sendTerminalInputFrame(wsRef.current, data);
       if (data === '\r' || data === '\n' || isAtBottomRef.current) {
         isAtBottomRef.current = true;
         setIsAtBottom(true);
@@ -1942,7 +1974,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
         initWebSocket();
       } else if (wsRef.current.readyState === WebSocket.OPEN) {
         try {
-          wsRef.current.send(`JSON:${JSON.stringify({ type: 'ping' })}`);
+          sendControlFrame(wsRef.current, { type: 'ping' });
         } catch {}
         if (isActiveRef.current) {
           safeFit(false);
@@ -2420,7 +2452,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
   const handleSendInput = (data: string, shouldFocus = false) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       const isAppCursorMode = Boolean(xtermRef.current?.modes?.applicationCursorKeysMode);
-      wsRef.current.send(adaptNavigationSequenceToMode(data, isAppCursorMode));
+      sendTerminalInputFrame(wsRef.current, adaptNavigationSequenceToMode(data, isAppCursorMode));
     }
     if (shouldFocus) {
       xtermRef.current?.focus();
@@ -2818,9 +2850,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
     lastSentRowsRef.current = 0;
     lastForcedResizeAtRef.current = 0;
     reconnectAttemptRef.current = 0;
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(`JSON:${JSON.stringify({ type: 'reset' })}`);
-    }
+    sendControlFrame(wsRef.current, { type: 'reset' });
     backgroundQueueRef.current.clear();
     writeSchedulerRef.current?.clear();
     streamTextDecoderRef.current.decode();
@@ -2866,7 +2896,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
       clearReconnectTimers();
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         try {
-          wsRef.current.send(`JSON:${JSON.stringify({ type: 'pane_close', paneId })}`);
+          sendControlFrame(wsRef.current, { type: 'pane_close', paneId });
         } catch {}
         try {
           wsRef.current.close(1000, 'Pane closed');
@@ -2891,7 +2921,7 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
     }
   };
 
-  // Modular Custom Hooks (useTerminalWebSocket, useTerminalSelection, useTerminalIme)
+  // Modular Custom Hooks (useTerminalSelection, useTerminalIme)
   // are re-exported below for standalone consumption.
 
   return (
@@ -3289,7 +3319,6 @@ const WebTerminalView = React.forwardRef<WebTerminalHandle, WebTerminalViewProps
 });
 
 export {
-  useTerminalWebSocket,
   useTerminalSelection,
   useTerminalIme,
   TerminalMagnifierBubble,

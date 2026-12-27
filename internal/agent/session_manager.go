@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/base64"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -26,15 +27,23 @@ type StreamStartOpts struct {
 }
 
 type streamSession struct {
-	taskID       string
-	proc         PtyProcess
-	isPTY        bool
-	batcher      *StreamBatcher
-	history      *HistoryBuffer
-	timeoutTimer *time.Timer
-	mu           sync.Mutex
-	superseded   bool
-	exitEmitted  bool
+	taskID            string
+	proc              PtyProcess
+	stdinWriter       *protocol.AsyncWriter
+	isPTY             bool
+	batcher           *StreamBatcher
+	history           *HistoryBuffer
+	timeoutTimer      *time.Timer
+	readyCh           chan struct{}
+	mu                sync.Mutex
+	spawning          bool
+	killedBeforeSpawn bool
+	killSignal        string
+	hasPendingSize    bool
+	pendingCols       int
+	pendingRows       int
+	superseded        bool
+	exitEmitted       bool
 }
 
 type StreamSessionManager struct {
@@ -117,6 +126,77 @@ func (m *StreamSessionManager) SendAllPaneHistorySync() {
 	}
 }
 
+func (m *StreamSessionManager) newStdinWriter(sess *streamSession) *protocol.AsyncWriter {
+	return protocol.NewAsyncWriter(protocol.AsyncWriterOptions{
+		MaxBytes: protocol.DefaultStreamQueueMaxBytes,
+		WriteFn: func(frame protocol.AsyncFrame) error {
+			<-sess.readyCh
+			sess.mu.Lock()
+			proc := sess.proc
+			dead := sess.superseded || sess.exitEmitted
+			sess.mu.Unlock()
+			if dead || proc == nil {
+				return io.ErrClosedPipe
+			}
+			_, err := proc.Write(frame.Data)
+			return err
+		},
+		OnError: func(error) {},
+	})
+}
+
+func (m *StreamSessionManager) supersedeSession(taskID string) *streamSession {
+	m.mu.Lock()
+	old := m.sessions[taskID]
+	if old != nil {
+		delete(m.sessions, taskID)
+	}
+	m.mu.Unlock()
+	if old != nil {
+		old.mu.Lock()
+		old.superseded = true
+		if old.timeoutTimer != nil {
+			old.timeoutTimer.Stop()
+			old.timeoutTimer = nil
+		}
+		proc := old.proc
+		spawning := old.spawning
+		if spawning {
+			old.killedBeforeSpawn = true
+			old.killSignal = "SIGTERM"
+		}
+		old.mu.Unlock()
+		if old.stdinWriter != nil {
+			old.stdinWriter.Close(false)
+		}
+		if old.batcher != nil {
+			old.batcher.Close()
+		}
+		if !spawning && proc != nil {
+			_ = proc.Kill("SIGTERM")
+		}
+	}
+	return old
+}
+
+func (m *StreamSessionManager) newStreamBatcher(opts StreamStartOpts, paneHistory *HistoryBuffer) *StreamBatcher {
+	isPaneStream := strings.HasPrefix(opts.TaskID, "pane-")
+	immediate := 4096
+	if !opts.TTY && !isPaneStream {
+		immediate = 0
+	}
+	return NewStreamBatcher(func(batch []byte) {
+		if paneHistory != nil {
+			paneHistory.Push(batch)
+		}
+		if m.sendBinary != nil {
+			if pkt, err := protocol.EncodeBinaryPacket(protocol.MsgStreamOutput, protocol.ClampPacketID(opts.TaskID), batch); err == nil {
+				m.sendBinary(pkt)
+			}
+		}
+	}, 8*time.Millisecond, 64*1024, immediate)
+}
+
 func (m *StreamSessionManager) StartStream(opts StreamStartOpts) error {
 	workingDir := ResolveWorkingDir(opts.Cwd)
 	if opts.Cwd != "" {
@@ -139,47 +219,14 @@ func (m *StreamSessionManager) StartStream(opts StreamStartOpts) error {
 		}
 	}
 
-	m.mu.Lock()
-	var old *streamSession
-	if existing, ok := m.sessions[opts.TaskID]; ok {
-		old = existing
-		delete(m.sessions, opts.TaskID)
-	}
-	m.mu.Unlock()
-	if old != nil {
-		old.mu.Lock()
-		old.superseded = true
-		if old.timeoutTimer != nil {
-			old.timeoutTimer.Stop()
-			old.timeoutTimer = nil
-		}
-		old.mu.Unlock()
-		if old.batcher != nil {
-			old.batcher.Close()
-		}
-		_ = old.proc.Kill("SIGTERM")
-	}
+	m.supersedeSession(opts.TaskID)
 
 	isPaneStream := strings.HasPrefix(opts.TaskID, "pane-")
 	var paneHistory *HistoryBuffer
 	if isPaneStream {
 		paneHistory = NewHistoryBuffer(m.maxScrollbackBytes, false, DefaultMaxHistoryLines)
 	}
-
-	immediate := 4096
-	if !opts.TTY && !isPaneStream {
-		immediate = 0
-	}
-	batcher := NewStreamBatcher(func(batch []byte) {
-		if paneHistory != nil {
-			paneHistory.Push(batch)
-		}
-		if m.sendBinary != nil {
-			if pkt, err := protocol.EncodeBinaryPacket(protocol.MsgStreamOutput, protocol.ClampPacketID(opts.TaskID), batch); err == nil {
-				m.sendBinary(pkt)
-			}
-		}
-	}, 8*time.Millisecond, 64*1024, immediate)
+	batcher := m.newStreamBatcher(opts, paneHistory)
 
 	spawnOpts := SpawnOptions{
 		Command:        opts.Command,
@@ -220,7 +267,10 @@ func (m *StreamSessionManager) StartStream(opts StreamStartOpts) error {
 		isPTY:   driverLabel == "pty" || driverLabel == "conpty",
 		batcher: batcher,
 		history: paneHistory,
+		readyCh: make(chan struct{}),
 	}
+	sess.stdinWriter = m.newStdinWriter(sess)
+	close(sess.readyCh)
 
 	m.mu.Lock()
 	m.sessions[opts.TaskID] = sess
@@ -241,6 +291,180 @@ func (m *StreamSessionManager) StartStream(opts StreamStartOpts) error {
 
 	go m.pumpSession(sess)
 	return nil
+}
+
+// StartStreamAsync pre-registers the stream session and runs filesystem checks and process
+// spawning in the background so WebSocket read loops never block on slow spawns or PTY setup.
+func (m *StreamSessionManager) StartStreamAsync(opts StreamStartOpts) {
+	m.supersedeSession(opts.TaskID)
+
+	isPaneStream := strings.HasPrefix(opts.TaskID, "pane-")
+	var paneHistory *HistoryBuffer
+	if isPaneStream {
+		paneHistory = NewHistoryBuffer(m.maxScrollbackBytes, false, DefaultMaxHistoryLines)
+	}
+	batcher := m.newStreamBatcher(opts, paneHistory)
+
+	sess := &streamSession{
+		taskID:   opts.TaskID,
+		batcher:  batcher,
+		history:  paneHistory,
+		readyCh:  make(chan struct{}),
+		spawning: true,
+	}
+	sess.stdinWriter = m.newStdinWriter(sess)
+
+	m.mu.Lock()
+	m.sessions[opts.TaskID] = sess
+	m.mu.Unlock()
+
+	go m.finishAsyncStartStream(sess, opts)
+}
+
+func (m *StreamSessionManager) finishAsyncStartStream(sess *streamSession, opts StreamStartOpts) {
+	workingDir := ResolveWorkingDir(opts.Cwd)
+	if opts.Cwd != "" {
+		if _, err := os.Stat(workingDir); err != nil {
+			sess.mu.Lock()
+			sess.spawning = false
+			superseded := sess.superseded
+			sess.exitEmitted = true
+			sess.mu.Unlock()
+			close(sess.readyCh)
+			if sess.stdinWriter != nil {
+				sess.stdinWriter.Close(false)
+			}
+			sess.batcher.Close()
+			if sess.history != nil {
+				sess.history.Reset()
+			}
+			m.mu.Lock()
+			if m.sessions[opts.TaskID] == sess {
+				delete(m.sessions, opts.TaskID)
+			}
+			m.mu.Unlock()
+			if !superseded && m.sendControl != nil {
+				errMsg := fmt.Sprintf("\r\n\x1b[31m[Error] Working directory does not exist: %s\x1b[0m\r\n", workingDir)
+				m.sendControl(map[string]any{
+					"type":   "cmd_stream_data",
+					"taskId": opts.TaskID,
+					"data":   base64.StdEncoding.EncodeToString([]byte(errMsg)),
+				})
+				m.sendControl(map[string]any{
+					"type":     "cmd_stream_exit",
+					"taskId":   opts.TaskID,
+					"exitCode": 1,
+					"signal":   nil,
+				})
+			}
+			return
+		}
+	}
+
+	spawnOpts := SpawnOptions{
+		Command:        opts.Command,
+		Shell:          DefaultShell(""),
+		Cwd:            workingDir,
+		Env:            buildTaskEnv(opts.Env),
+		Cols:           opts.Cols,
+		Rows:           opts.Rows,
+		TTY:            opts.TTY,
+		RawBinaryStdin: !opts.TTY && opts.StdinEOF,
+	}
+
+	var proc PtyProcess
+	var driverLabel string
+	var err error
+	if opts.TTY && !opts.ForcePipe {
+		proc, driverLabel, err = SpawnPTY(spawnOpts)
+	} else {
+		proc, err = SpawnPipe(spawnOpts)
+		driverLabel = "pipe"
+	}
+	if err != nil {
+		sess.mu.Lock()
+		sess.spawning = false
+		superseded := sess.superseded
+		sess.exitEmitted = true
+		sess.mu.Unlock()
+		close(sess.readyCh)
+		if sess.stdinWriter != nil {
+			sess.stdinWriter.Close(false)
+		}
+		sess.batcher.Close()
+		if sess.history != nil {
+			sess.history.Reset()
+		}
+		m.mu.Lock()
+		if m.sessions[opts.TaskID] == sess {
+			delete(m.sessions, opts.TaskID)
+		}
+		m.mu.Unlock()
+		if !superseded && m.sendControl != nil {
+			m.sendControl(map[string]any{
+				"type":     "cmd_stream_exit",
+				"taskId":   opts.TaskID,
+				"exitCode": 1,
+				"signal":   nil,
+			})
+		}
+		return
+	}
+
+	sess.mu.Lock()
+	killed := sess.superseded || sess.killedBeforeSpawn
+	sig := sess.killSignal
+	hasPendingSize := sess.hasPendingSize
+	pCols, pRows := sess.pendingCols, sess.pendingRows
+	sess.proc = proc
+	sess.isPTY = driverLabel == "pty" || driverLabel == "conpty"
+	sess.spawning = false
+	if killed {
+		sess.exitEmitted = true
+	}
+	sess.mu.Unlock()
+
+	close(sess.readyCh)
+
+	if killed {
+		if sess.stdinWriter != nil {
+			sess.stdinWriter.Close(false)
+		}
+		sess.batcher.Close()
+		if sess.history != nil {
+			sess.history.Reset()
+		}
+		if sig == "" {
+			sig = "SIGTERM"
+		}
+		_ = proc.Kill(sig)
+		_, _ = proc.Wait()
+		m.mu.Lock()
+		if m.sessions[opts.TaskID] == sess {
+			delete(m.sessions, opts.TaskID)
+		}
+		m.mu.Unlock()
+		return
+	}
+
+	if hasPendingSize {
+		_ = proc.Resize(pCols, pRows)
+	}
+
+	if opts.TimeoutMs > 0 {
+		timer := time.AfterFunc(time.Duration(opts.TimeoutMs)*time.Millisecond, func() {
+			m.Kill(opts.TaskID, "SIGTERM")
+		})
+		sess.mu.Lock()
+		if sess.superseded || sess.exitEmitted {
+			timer.Stop()
+		} else {
+			sess.timeoutTimer = timer
+		}
+		sess.mu.Unlock()
+	}
+
+	m.pumpSession(sess)
 }
 
 func (m *StreamSessionManager) pumpSession(sess *streamSession) {
@@ -273,6 +497,9 @@ func (m *StreamSessionManager) pumpSession(sess *streamSession) {
 	}
 
 	sess.batcher.Close()
+	if sess.stdinWriter != nil {
+		sess.stdinWriter.Close(false)
+	}
 	if sess.history != nil {
 		sess.history.Reset()
 	}
@@ -294,33 +521,75 @@ func (m *StreamSessionManager) pumpSession(sess *streamSession) {
 }
 
 func (m *StreamSessionManager) WriteInput(taskID string, data []byte) {
+	if len(data) == 0 {
+		return
+	}
 	m.mu.Lock()
 	sess := m.sessions[taskID]
 	m.mu.Unlock()
-	if sess == nil || sess.proc == nil {
+	if sess == nil || sess.stdinWriter == nil {
 		return
 	}
-	_, _ = sess.proc.Write(data)
+	if !sess.stdinWriter.Enqueue(protocol.AsyncFrame{Binary: true, Data: data}) {
+		sess.stdinWriter.Close(false)
+		go func(s *streamSession) {
+			<-s.readyCh
+			s.mu.Lock()
+			proc := s.proc
+			closed := s.superseded || s.exitEmitted
+			s.mu.Unlock()
+			if !closed && proc != nil {
+				_ = proc.CloseStdin()
+			}
+		}(sess)
+	}
 }
 
 func (m *StreamSessionManager) Resize(taskID string, cols, rows int) {
 	m.mu.Lock()
 	sess := m.sessions[taskID]
 	m.mu.Unlock()
-	if sess == nil || sess.proc == nil {
+	if sess == nil {
 		return
 	}
-	_ = sess.proc.Resize(cols, rows)
+	sess.mu.Lock()
+	if sess.spawning {
+		sess.hasPendingSize = true
+		sess.pendingCols = cols
+		sess.pendingRows = rows
+		sess.mu.Unlock()
+		return
+	}
+	proc := sess.proc
+	sess.mu.Unlock()
+	if proc != nil {
+		_ = proc.Resize(cols, rows)
+	}
 }
 
 func (m *StreamSessionManager) SendEOF(taskID string) {
 	m.mu.Lock()
 	sess := m.sessions[taskID]
 	m.mu.Unlock()
-	if sess == nil || sess.proc == nil {
+	if sess == nil {
 		return
 	}
-	_ = sess.proc.CloseStdin()
+	if sess.stdinWriter != nil {
+		sess.stdinWriter.Close(true)
+	}
+	go func(s *streamSession) {
+		<-s.readyCh
+		if s.stdinWriter != nil {
+			s.stdinWriter.Wait()
+		}
+		s.mu.Lock()
+		proc := s.proc
+		closed := s.superseded || s.exitEmitted
+		s.mu.Unlock()
+		if !closed && proc != nil {
+			_ = proc.CloseStdin()
+		}
+	}(sess)
 }
 
 func (m *StreamSessionManager) Kill(taskID, signal string) {
@@ -338,15 +607,26 @@ func (m *StreamSessionManager) Kill(taskID, signal string) {
 		sess.timeoutTimer.Stop()
 		sess.timeoutTimer = nil
 	}
+	spawning := sess.spawning
+	if spawning {
+		sess.killedBeforeSpawn = true
+		sess.superseded = true
+		sess.killSignal = signal
+	}
+	proc := sess.proc
 	sess.mu.Unlock()
+
+	if sess.stdinWriter != nil {
+		sess.stdinWriter.Close(false)
+	}
 	if sess.batcher != nil {
 		sess.batcher.Close()
 	}
 	if sess.history != nil {
 		sess.history.Reset()
 	}
-	if sess.proc != nil {
-		_ = sess.proc.Kill(signal)
+	if !spawning && proc != nil {
+		_ = proc.Kill(signal)
 	}
 }
 

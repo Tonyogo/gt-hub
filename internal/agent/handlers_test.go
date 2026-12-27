@@ -542,3 +542,120 @@ func TestFileRPCDownloadChunkOverflowSafe(t *testing.T) {
 		}
 	}
 }
+
+func TestFileHandleCacheInvalidationAndGzipUpload(t *testing.T) {
+	ws := t.TempDir()
+	opts := FileRPCOptions{
+		DefaultPermissionMode: security.PermissionDefault,
+		DefaultWorkspace:      ws,
+		BinaryFile:            true,
+	}
+
+	// Upload compressible chunks using gzip content-encoding + file handle cache
+	part1 := bytes.Repeat([]byte("AAAABBBBCCCCDDDD"), 512)
+	part2 := bytes.Repeat([]byte("EEEEFFFFGGGGHHHH"), 512)
+	gzCompress := func(in []byte) []byte {
+		var buf bytes.Buffer
+		zw, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+		_, _ = zw.Write(in)
+		_ = zw.Close()
+		return buf.Bytes()
+	}
+
+	ctrls, _ := runFileRPC(t, map[string]any{
+		"reqId":  "gz-up-1",
+		"action": "upload_chunk",
+		"path":   ws,
+		"params": map[string]any{
+			"filename": "cached.log",
+			"offset":   int64(0),
+			"truncate": true,
+			"encoding": "gzip",
+		},
+	}, gzCompress(part1), opts)
+	if ctrls[0]["success"] != true {
+		t.Fatalf("gz upload chunk 1 failed: %+v", ctrls[0])
+	}
+
+	// Write handle should be cached while waiting for subsequent chunks
+	target := filepath.Join(ws, "cached.log")
+	if defaultFileHandleCache.Len() == 0 {
+		t.Fatalf("expected write handle cached before isLast=true")
+	}
+
+	ctrls, _ = runFileRPC(t, map[string]any{
+		"reqId":  "gz-up-2",
+		"action": "upload_chunk",
+		"path":   ws,
+		"params": map[string]any{
+			"filename": "cached.log",
+			"offset":   int64(len(part1)),
+			"isLast":   true,
+			"encoding": "gzip",
+		},
+	}, gzCompress(part2), opts)
+	if ctrls[0]["success"] != true {
+		t.Fatalf("gz upload chunk 2 failed: %+v", ctrls[0])
+	}
+
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("ReadFile cached.log: %v", err)
+	}
+	want := append(append([]byte(nil), part1...), part2...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("uploaded content mismatch: got %d bytes, want %d bytes", len(got), len(want))
+	}
+
+	// Sequential reads should keep handle cached; write/rename/delete must invalidate it
+	_, bins := runFileRPC(t, map[string]any{
+		"reqId":  "dl-cache-1",
+		"action": "download_chunk",
+		"path":   target,
+		"params": map[string]any{"offset": int64(0), "length": int64(128)},
+	}, nil, opts)
+	if len(bins) != 1 {
+		t.Fatalf("expected binary read chunk, got %d", len(bins))
+	}
+
+	key := fileHandleKey{path: filepath.Clean(target), writable: false}
+	defaultFileHandleCache.mu.Lock()
+	_, stillCached := defaultFileHandleCache.entries[key]
+	defaultFileHandleCache.mu.Unlock()
+	if !stillCached {
+		t.Fatalf("expected read handle cached for %s", target)
+	}
+
+	// Rename must invalidate cached handle
+	renamed := filepath.Join(ws, "renamed.log")
+	ctrls, _ = runFileRPC(t, map[string]any{
+		"reqId":  "rn-cache",
+		"action": "rename",
+		"path":   target,
+		"params": map[string]any{"newPath": renamed},
+	}, nil, opts)
+	if ctrls[0]["success"] != true {
+		t.Fatalf("rename failed: %+v", ctrls[0])
+	}
+	defaultFileHandleCache.mu.Lock()
+	_, cachedAfterRename := defaultFileHandleCache.entries[key]
+	defaultFileHandleCache.mu.Unlock()
+	if cachedAfterRename {
+		t.Fatalf("expected rename to invalidate read cache entry")
+	}
+
+	// Single-RPC Range header read
+	_, rangeBins := runFileRPC(t, map[string]any{
+		"reqId":  "dl-range",
+		"action": "download_chunk",
+		"path":   renamed,
+		"params": map[string]any{"rangeHeader": "bytes=10-25", "maxChunkBytes": int64(1024)},
+	}, nil, opts)
+	if len(rangeBins) != 1 {
+		t.Fatalf("expected 1 range binary response, got %d", len(rangeBins))
+	}
+	rpkt, ok := protocol.DecodeBinaryJSONBufferPacket(rangeBins[0])
+	if !ok || string(rpkt.RawData) != string(want[10:26]) {
+		t.Fatalf("range data mismatch: ok=%v got=%q want=%q", ok, string(rpkt.RawData), string(want[10:26]))
+	}
+}

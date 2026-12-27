@@ -140,6 +140,10 @@ type TerminalSession struct {
 	replayedSockets         map[PeerConn]bool
 	fragmentReplayedSockets map[PeerConn]bool
 	history                 *agent.HistoryBuffer
+	historyGen              uint64
+	sanitizedHist           string
+	sanitizedHistValid      bool
+	sanitizedHistGen        uint64
 	broadcastBatcher        *agent.StreamBatcher
 	currentCols             int
 	currentRows             int
@@ -169,7 +173,7 @@ func NewTerminalSession(hostID string, agentPeer PeerConn, paneID string) *Termi
 	}
 	s.broadcastBatcher = agent.NewStreamBatcher(func(batch []byte) {
 		s.broadcastToClients(batch)
-	}, 8*time.Millisecond, 64*1024, 4096)
+	}, 1*time.Millisecond, 64*1024, 4096)
 	return s
 }
 
@@ -186,30 +190,21 @@ func utf8ValidPrefixLen(b []byte) int {
 	return n
 }
 
+func peerUsesBinaryTerminal(ws PeerConn) bool {
+	if ws == nil {
+		return false
+	}
+	c := ws.Caps()
+	return c.BinaryControl && c.FramedTerminal
+}
+
 func (s *TerminalSession) broadcastToClients(batch []byte) {
 	if len(batch) == 0 {
 		return
 	}
 	s.mu.Lock()
-	var data []byte
-	if len(s.utf8Carry) > 0 {
-		data = make([]byte, len(s.utf8Carry)+len(batch))
-		copy(data, s.utf8Carry)
-		copy(data[len(s.utf8Carry):], batch)
-		s.utf8Carry = nil
-	} else {
-		data = batch
-	}
-	validEnd := utf8ValidPrefixLen(data)
-	if validEnd < len(data) {
-		s.utf8Carry = append([]byte(nil), data[validEnd:]...)
-		data = data[:validEnd]
-	}
-	if len(data) == 0 {
-		s.mu.Unlock()
-		return
-	}
-	peers := make([]PeerConn, 0, len(s.activeSockets))
+	framedPeers := make([]PeerConn, 0, len(s.activeSockets))
+	textPeers := make([]PeerConn, 0, len(s.activeSockets))
 	var dead []PeerConn
 	for ws := range s.activeSockets {
 		if ws == nil || !ws.IsOpen() {
@@ -219,23 +214,59 @@ func (s *TerminalSession) broadcastToClients(batch []byte) {
 		if ws.BufferedAmount() > slowClientBufferedLimit {
 			continue
 		}
-		peers = append(peers, ws)
+		if peerUsesBinaryTerminal(ws) {
+			framedPeers = append(framedPeers, ws)
+		} else {
+			textPeers = append(textPeers, ws)
+		}
 	}
 	for _, d := range dead {
 		delete(s.activeSockets, d)
 		delete(s.replayedSockets, d)
 		delete(s.fragmentReplayedSockets, d)
 	}
+
+	var textData []byte
+	if len(textPeers) > 0 {
+		if len(s.utf8Carry) > 0 {
+			textData = make([]byte, len(s.utf8Carry)+len(batch))
+			copy(textData, s.utf8Carry)
+			copy(textData[len(s.utf8Carry):], batch)
+			s.utf8Carry = nil
+		} else {
+			textData = batch
+		}
+		validEnd := utf8ValidPrefixLen(textData)
+		if validEnd < len(textData) {
+			s.utf8Carry = append([]byte(nil), textData[validEnd:]...)
+			textData = textData[:validEnd]
+		}
+	} else {
+		s.utf8Carry = nil
+	}
+	paneID := s.PaneID
 	s.mu.Unlock()
 
-	txt := string(data)
+	if len(framedPeers) == 0 && len(textData) == 0 {
+		return
+	}
+
 	var failed []PeerConn
-	for _, ws := range peers {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := ws.SendText(ctx, txt)
-		cancel()
-		if err != nil {
-			failed = append(failed, ws)
+	if len(framedPeers) > 0 {
+		if pkt, err := protocol.EncodeBinaryPacket(protocol.MsgTerminalRaw, protocol.ClampPacketID(paneID), batch); err == nil {
+			for _, ws := range framedPeers {
+				if err := ws.SendBinary(context.Background(), pkt); err != nil {
+					failed = append(failed, ws)
+				}
+			}
+		}
+	}
+	if len(textPeers) > 0 && len(textData) > 0 {
+		txt := string(textData)
+		for _, ws := range textPeers {
+			if err := ws.SendText(context.Background(), txt); err != nil {
+				failed = append(failed, ws)
+			}
 		}
 	}
 	if len(failed) > 0 {
@@ -363,19 +394,29 @@ func (s *TerminalSession) UpdateAgentPeer(agentPeer PeerConn) {
 }
 
 func (s *TerminalSession) sendHistoryChunks(ws PeerConn, sanitized string) {
+	if sanitized == "" {
+		return
+	}
+	binaryMode := peerUsesBinaryTerminal(ws)
+	paneID := protocol.ClampPacketID(s.PaneID)
+	sendChunk := func(chunk string) {
+		if binaryMode {
+			if pkt, err := protocol.EncodeBinaryPacket(protocol.MsgTerminalRaw, paneID, []byte(chunk)); err == nil {
+				_ = ws.SendBinary(context.Background(), pkt)
+			}
+			return
+		}
+		_ = ws.SendText(context.Background(), chunk)
+	}
 	if len(sanitized) <= sessionHistoryChunkSize {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = ws.SendText(ctx, sanitized)
-		cancel()
+		sendChunk(sanitized)
 		return
 	}
 	offset := 0
 	for offset < len(sanitized) {
 		rem := len(sanitized) - offset
 		if rem <= sessionHistoryChunkSize {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = ws.SendText(ctx, sanitized[offset:])
-			cancel()
+			sendChunk(sanitized[offset:])
 			break
 		}
 		windowSlice := sanitized[offset : offset+sessionHistoryChunkSize]
@@ -383,11 +424,33 @@ func (s *TerminalSession) sendHistoryChunks(ws PeerConn, sanitized string) {
 		if step <= 0 {
 			step = sessionHistoryChunkSize
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = ws.SendText(ctx, sanitized[offset:offset+step])
-		cancel()
+		sendChunk(sanitized[offset : offset+step])
 		offset += step
 	}
+}
+
+func (s *TerminalSession) sanitizedHistoryWithUnlock() string {
+	if s.sanitizedHistValid && s.sanitizedHistGen == s.historyGen {
+		sanitized := s.sanitizedHist
+		s.mu.Unlock()
+		return sanitized
+	}
+	gen := s.historyGen
+	rawHist := s.history.Bytes()
+	s.mu.Unlock()
+
+	if len(rawHist) == 0 {
+		return ""
+	}
+	sanitized := StripTerminalQuerySequences(string(rawHist))
+	s.mu.Lock()
+	if s.historyGen == gen {
+		s.sanitizedHist = sanitized
+		s.sanitizedHistGen = gen
+		s.sanitizedHistValid = true
+	}
+	s.mu.Unlock()
+	return sanitized
 }
 
 func (s *TerminalSession) requestAgentHistorySync() {
@@ -411,9 +474,8 @@ func (s *TerminalSession) requestAgentHistorySync() {
 				return
 			}
 			s.historyNeedsAgentSync = false
-			rawHist := s.history.Bytes()
 			var targets []PeerConn
-			if len(rawHist) > 0 {
+			if s.history.Size() > 0 {
 				for ws := range s.activeSockets {
 					if ws != nil && ws.IsOpen() && !s.replayedSockets[ws] {
 						targets = append(targets, ws)
@@ -421,16 +483,16 @@ func (s *TerminalSession) requestAgentHistorySync() {
 					}
 				}
 			}
-			s.mu.Unlock()
-
 			if len(targets) > 0 {
-				fallbackSanitized := StripTerminalQuerySequences(string(rawHist))
+				fallbackSanitized := s.sanitizedHistoryWithUnlock()
 				if fallbackSanitized != "" {
 					for _, ws := range targets {
 						s.sendHistoryChunks(ws, fallbackSanitized)
 					}
 				}
+				return
 			}
+			s.mu.Unlock()
 		})
 	}
 	s.mu.Unlock()
@@ -474,33 +536,34 @@ func (s *TerminalSession) Attach(ws PeerConn) {
 	hasSync := s.hasReceivedHistorySync
 	agentOpen := s.agentPeer != nil && s.agentPeer.IsOpen()
 	isOpen := ws.IsOpen()
-	var rawHist []byte
-	if histSize > 0 && isOpen {
-		rawHist = s.history.Bytes()
-	}
-	if !needsSync && len(rawHist) > 0 && isOpen {
+	if !needsSync && histSize > 0 && isOpen {
 		s.replayedSockets[ws] = true
 		if !hasSync {
 			s.fragmentReplayedSockets[ws] = true
 		}
+		if sanitized := s.sanitizedHistoryWithUnlock(); sanitized != "" {
+			s.sendHistoryChunks(ws, sanitized)
+		}
+		return
+	}
+	if needsSync && agentOpen {
 		s.mu.Unlock()
-		if sanitized := StripTerminalQuerySequences(string(rawHist)); sanitized != "" {
+		s.requestAgentHistorySync()
+		return
+	}
+	if histSize == 0 && agentOpen {
+		s.mu.Unlock()
+		s.requestAgentHistorySync()
+		return
+	}
+	if needsSync && histSize > 0 && isOpen {
+		s.replayedSockets[ws] = true
+		if sanitized := s.sanitizedHistoryWithUnlock(); sanitized != "" {
 			s.sendHistoryChunks(ws, sanitized)
 		}
 		return
 	}
 	s.mu.Unlock()
-
-	if (histSize == 0 || needsSync) && agentOpen {
-		s.requestAgentHistorySync()
-	} else if needsSync && len(rawHist) > 0 && isOpen {
-		s.mu.Lock()
-		s.replayedSockets[ws] = true
-		s.mu.Unlock()
-		if sanitized := StripTerminalQuerySequences(string(rawHist)); sanitized != "" {
-			s.sendHistoryChunks(ws, sanitized)
-		}
-	}
 }
 
 func (s *TerminalSession) Detach(ws PeerConn) {
@@ -515,6 +578,9 @@ func (s *TerminalSession) Detach(ws PeerConn) {
 			s.idleEvictionTimer = nil
 			if len(s.activeSockets) == 0 && (s.history.Size() > 0 || s.hasReceivedHistorySync) {
 				s.history.Reset()
+				s.historyGen++
+				s.sanitizedHist = ""
+				s.sanitizedHistValid = false
 				s.historyNeedsAgentSync = true
 			}
 			s.mu.Unlock()
@@ -535,8 +601,7 @@ func (s *TerminalSession) sendInputToAgent(data []byte) {
 		return
 	}
 	caps := peer.Caps()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	ctx := context.Background()
 
 	if paneID == "main" {
 		if caps.FramedTerminal {
@@ -688,9 +753,7 @@ func (s *TerminalSession) HandleHistorySync(raw string) {
 
 	if raw == "" {
 		var fallbackTargets []PeerConn
-		var rawHist []byte
 		if wasNeedingSync && s.history.Size() > 0 {
-			rawHist = s.history.Bytes()
 			for ws := range s.activeSockets {
 				if ws != nil && ws.IsOpen() && !s.replayedSockets[ws] {
 					fallbackTargets = append(fallbackTargets, ws)
@@ -698,14 +761,15 @@ func (s *TerminalSession) HandleHistorySync(raw string) {
 				}
 			}
 		}
-		s.mu.Unlock()
 		if len(fallbackTargets) > 0 {
-			if sanitized := StripTerminalQuerySequences(string(rawHist)); sanitized != "" {
+			if sanitized := s.sanitizedHistoryWithUnlock(); sanitized != "" {
 				for _, ws := range fallbackTargets {
 					s.sendHistoryChunks(ws, sanitized)
 				}
 			}
+			return
 		}
+		s.mu.Unlock()
 		return
 	}
 
@@ -713,6 +777,9 @@ func (s *TerminalSession) HandleHistorySync(raw string) {
 	sanitized := StripTerminalQuerySequences(raw)
 	s.history.Reset()
 	s.history.Push([]byte(sanitized))
+	s.historyGen++
+	s.sanitizedHist = ""
+	s.sanitizedHistValid = false
 	hasAltScreenEnter := altEnterRe.MatchString(sanitized)
 
 	var targets []PeerConn
@@ -776,6 +843,9 @@ func (s *TerminalSession) NotifyPaneExited(exitCode int) {
 	s.historyNeedsAgentSync = false
 	s.hasReceivedHistorySync = false
 	s.history.Reset()
+	s.historyGen++
+	s.sanitizedHist = ""
+	s.sanitizedHistValid = false
 	paneID := s.PaneID
 	hostID := s.HostID
 	s.mu.Unlock()
@@ -810,6 +880,9 @@ func (s *TerminalSession) Reset(notifyClients, resetAgentPty bool) {
 
 	s.mu.Lock()
 	s.history.Reset()
+	s.historyGen++
+	s.sanitizedHist = ""
+	s.sanitizedHistValid = false
 	s.historyNeedsAgentSync = false
 	s.hasReceivedHistorySync = false
 	s.replayedSockets = make(map[PeerConn]bool)
@@ -865,7 +938,13 @@ func (s *TerminalSession) Reset(notifyClients, resetAgentPty bool) {
 	for _, ws := range clients {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = ws.SendControl(ctx, map[string]any{"type": "reset"}, hostID)
-		_ = ws.SendText(ctx, "\x1b[2J\x1b[H\x1b[3J")
+		if peerUsesBinaryTerminal(ws) {
+			if pkt, err := protocol.EncodeBinaryPacket(protocol.MsgTerminalRaw, protocol.ClampPacketID(paneID), []byte("\x1b[2J\x1b[H\x1b[3J")); err == nil {
+				_ = ws.SendBinary(ctx, pkt)
+			}
+		} else {
+			_ = ws.SendText(ctx, "\x1b[2J\x1b[H\x1b[3J")
+		}
 		cancel()
 	}
 }
@@ -893,6 +972,9 @@ func (s *TerminalSession) Destroy() {
 	s.replayedSockets = make(map[PeerConn]bool)
 	s.fragmentReplayedSockets = make(map[PeerConn]bool)
 	s.history.Reset()
+	s.historyGen++
+	s.sanitizedHist = ""
+	s.sanitizedHistValid = false
 	s.historyNeedsAgentSync = false
 	s.hasReceivedHistorySync = false
 	s.pendingInputBuffer = nil
@@ -914,10 +996,17 @@ func (s *TerminalSession) HandleData(data []byte) {
 			return
 		}
 	}
+	s.mu.Lock()
 	s.history.Push(data)
+	s.historyGen++
+	s.sanitizedHist = ""
+	s.sanitizedHistValid = false
+	s.mu.Unlock()
 	s.broadcastBatcher.Push(data)
 }
 
 func (s *TerminalSession) GetHistory() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return string(s.history.Bytes())
 }

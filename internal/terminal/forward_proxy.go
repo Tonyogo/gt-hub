@@ -570,23 +570,43 @@ func (fp *HTTPForwardProxy) handleConnect(w http.ResponseWriter, r *http.Request
 	}
 
 	if len(headBytes) > 0 {
-		handle.Write(headBytes)
+		if accepted, _ := handle.WriteStatus(headBytes); !accepted {
+			cleanup(true)
+			return
+		}
 	}
 
 	go func(c net.Conn, sHandle *LocalTCPStreamHandle) {
 		defer cleanup(true)
 		br := bufio.NewReaderSize(c, 32*1024)
 		buf := make([]byte, 32*1024)
+		var bpTimer *time.Timer
+		defer func() {
+			if bpTimer != nil {
+				bpTimer.Stop()
+			}
+		}()
 		for {
 			n, rErr := br.Read(buf)
 			if n > 0 {
-				if !sHandle.Write(buf[:n]) {
-					// Backpressure poll until buffer drains or stream closes
+				accepted, highWater := sHandle.WriteStatus(buf[:n])
+				if !accepted {
+					return
+				}
+				if highWater {
 					for sHandle.GetBufferedAmount() >= 128*1024 {
+						if !sHandle.IsOpen() {
+							return
+						}
+						if bpTimer == nil {
+							bpTimer = time.NewTimer(10 * time.Millisecond)
+						} else {
+							bpTimer.Reset(10 * time.Millisecond)
+						}
 						select {
 						case <-closedCh:
 							return
-						case <-time.After(10 * time.Millisecond):
+						case <-bpTimer.C:
 						}
 					}
 				}

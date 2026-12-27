@@ -456,3 +456,448 @@ func TestRunnerEmbeddedSkipsDaemonStatusFile(t *testing.T) {
 		t.Fatalf("agent.json altered on exit: got %q err=%v", string(gotAfter), err)
 	}
 }
+
+func TestAgentHeartbeatTimeoutDuringStalledConnection(t *testing.T) {
+	origInt, origTO, origWTO, origDelay := agentHeartbeatInterval, agentHeartbeatTimeout, agentHeartbeatWriteTimeout, agentBaseReconnectDelay
+	agentHeartbeatInterval = 20 * time.Millisecond
+	agentHeartbeatTimeout = 60 * time.Millisecond
+	agentHeartbeatWriteTimeout = 40 * time.Millisecond
+	agentBaseReconnectDelay = 20 * time.Millisecond
+	defer func() {
+		agentHeartbeatInterval = origInt
+		agentHeartbeatTimeout = origTO
+		agentHeartbeatWriteTimeout = origWTO
+		agentBaseReconnectDelay = origDelay
+	}()
+
+	var connCount int
+	var mu sync.Mutex
+	reconnected := make(chan struct{})
+	stallFirst := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/terminal/agent-ws" {
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := protocol.Accept(w, r, false)
+		if err != nil {
+			return
+		}
+		caps := conn.Caps()
+		caps.BinaryControl = true
+		conn.SetCaps(caps)
+
+		mu.Lock()
+		connCount++
+		n := connCount
+		mu.Unlock()
+
+		_ = conn.SendControl(r.Context(), map[string]any{
+			"type":            "registered",
+			"hostId":          "h-hb-stall",
+			"name":            "hb-stall",
+			"status":          "online",
+			"protocolVersion": 2,
+		}, "h-hb-stall")
+
+		if n == 1 {
+			// Stall reading/replying so agent hits heartbeat timeout and reconnects.
+			defer conn.CloseNow()
+			<-stallFirst
+			return
+		}
+		close(reconnected)
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		for {
+			if _, _, err := conn.ReadMessage(r.Context()); err != nil {
+				return
+			}
+		}
+	}))
+	defer func() {
+		close(stallFirst)
+		srv.Close()
+	}()
+
+	store := config.NewStore(t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- RunDaemon(ctx, DaemonStartOpts{
+			Server:         srv.URL,
+			Key:            "k",
+			HostID:         "h-hb-stall",
+			InternalDaemon: true,
+			Embedded:       true,
+			Store:          store,
+		})
+	}()
+
+	select {
+	case <-reconnected:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("expected agent to detect heartbeat stall and reconnect promptly")
+	}
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("RunDaemon returned error: %v", err)
+	}
+}
+
+func TestPriorityConnWriterControlNeverStarvedByProxyBurst(t *testing.T) {
+	gate := make(chan struct{})
+	var mu sync.Mutex
+	var got []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := protocol.Accept(w, r, false)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		for {
+			isBin, data, err := conn.ReadMessage(r.Context())
+			if err != nil {
+				return
+			}
+			label := "unknown"
+			if isBin && len(data) > 0 {
+				if data[0] == protocol.MsgControlJSON {
+					if ctrl, ok := protocol.DecodeControlJSONPacket(data); ok {
+						label = "ctrl:" + strVal(ctrl, "type")
+					}
+				} else if pkt, ok := protocol.DecodeBinaryPacket(data); ok {
+					switch pkt.MsgType {
+					case protocol.MsgProxyTCPData:
+						label = "proxy:" + pkt.ID
+					case protocol.MsgTerminalRaw:
+						label = "term:" + pkt.ID
+					}
+				}
+			}
+			mu.Lock()
+			got = append(got, label)
+			mu.Unlock()
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	conn, _, err := protocol.Dial(context.Background(), wsURL, nil, false)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	caps := conn.Caps()
+	caps.BinaryControl = true
+	conn.SetCaps(caps)
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	var firstStarted sync.Once
+	startedCh := make(chan struct{})
+	baseWriter := protocol.NewAsyncWriter(protocol.AsyncWriterOptions{
+		MaxBytes:             protocol.DefaultWSQueueMaxBytes,
+		EnablePriority:       true,
+		HighPriorityMaxBytes: 4 * 1024 * 1024,
+		WriteFn: func(frame protocol.AsyncFrame) error {
+			firstStarted.Do(func() {
+				close(startedCh)
+				<-gate
+			})
+			return conn.SendBinary(context.Background(), frame.Data)
+		},
+	})
+
+	// Seed one frame so drainLoop pauses at gate while subsequent frames queue up.
+	seedPkt, _ := protocol.EncodeBinaryPacket(protocol.MsgProxyTCPData, "seed", []byte("0"))
+	baseWriter.Enqueue(protocol.AsyncFrame{Binary: true, Data: seedPkt})
+	<-startedCh
+
+	// Burst normal proxy frames into normal queue.
+	bulkPayload := bytes.Repeat([]byte("P"), 32*1024)
+	for i := 0; i < 8; i++ {
+		pkt, _ := protocol.EncodeBinaryPacket(protocol.MsgProxyTCPData, "bulk", bulkPayload)
+		if !baseWriter.Enqueue(protocol.AsyncFrame{Binary: true, Data: pkt}) {
+			t.Fatalf("normal burst enqueue failed at %d", i)
+		}
+	}
+	// FIFO-ordered control frame (proxy_tcp_close) must stay in normal queue AFTER bulk.
+	if !enqueueConnControl(conn, baseWriter, map[string]any{"type": "proxy_tcp_close", "streamId": "bulk"}, "bulk") {
+		t.Fatal("enqueueConnControl(proxy_tcp_close) failed")
+	}
+
+	// Priority frames (ping + terminal raw) must overtake queued normal burst.
+	if !enqueueConnControl(conn, baseWriter, map[string]any{"type": "ping"}, "h1") {
+		t.Fatal("enqueueConnControl(ping) failed")
+	}
+	termPkt, _ := protocol.EncodeBinaryPacket(protocol.MsgTerminalRaw, "main", []byte("echo"))
+	if !isPriorityBinaryPacket(termPkt) || !baseWriter.EnqueuePriority(protocol.AsyncFrame{Binary: true, Data: termPkt}) {
+		t.Fatal("high-priority terminal enqueue failed")
+	}
+
+	close(gate)
+	baseWriter.Close(true)
+	baseWriter.Wait()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n >= 12 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 12 {
+		t.Fatalf("received %d frames (%v), want 12", len(got), got)
+	}
+	if got[0] != "proxy:seed" || got[1] != "ctrl:ping" || got[2] != "term:main" {
+		t.Fatalf("expected priority ctrl:ping & term:main ahead of bulk proxy frames, got %v", got)
+	}
+	if got[len(got)-1] != "ctrl:proxy_tcp_close" {
+		t.Fatalf("expected ordered ctrl:proxy_tcp_close after bulk frames, got %v", got)
+	}
+}
+
+func TestDataChannelReconnectAndSharedHandler(t *testing.T) {
+	origDelays := agentDataReconnectDelays
+	agentDataReconnectDelays = []time.Duration{20 * time.Millisecond}
+	defer func() {
+		agentDataReconnectDelays = origDelays
+	}()
+
+	var mu sync.Mutex
+	var agentQuery string
+	var dataQuery string
+	var dataConnSeq int
+	dataReconnected := make(chan struct{}, 1)
+	registered := make(chan struct{})
+	var regOnce sync.Once
+	abortSeen := make(chan string, 2)
+	var mainConn *protocol.Conn
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/terminal/agent-ws":
+			mu.Lock()
+			agentQuery = r.URL.RawQuery
+			mu.Unlock()
+			conn, err := protocol.Accept(w, r, false)
+			if err != nil {
+				return
+			}
+			caps := conn.Caps()
+			caps.BinaryControl = true
+			caps.MaxProxyChunk = protocol.MaxProxyChunkBytes
+			conn.SetCaps(caps)
+			defer conn.Close(websocket.StatusNormalClosure, "")
+
+			mu.Lock()
+			mainConn = conn
+			mu.Unlock()
+
+			_ = conn.SendControl(r.Context(), map[string]any{
+				"type":                    "registered",
+				"hostId":                  "h-dc-rec",
+				"name":                    "dc-rec",
+				"status":                  "online",
+				"protocolVersion":         2,
+				"proxyDataSessionId":      "pds-rec",
+				"recommendedDataChannels": 1,
+				"capabilities": map[string]any{
+					"binaryControl":     true,
+					"proxyDataChannels": true,
+					"maxProxyChunk":     protocol.MaxProxyChunkBytes,
+				},
+			}, "h-dc-rec")
+			regOnce.Do(func() { close(registered) })
+
+			for {
+				isBin, data, err := conn.ReadMessage(r.Context())
+				if err != nil {
+					return
+				}
+				if isBin && len(data) > 0 && data[0] == protocol.MsgControlJSON {
+					if ctrl, ok := protocol.DecodeControlJSONPacket(data); ok && strVal(ctrl, "type") == "proxy_http_end" {
+						select {
+						case abortSeen <- strVal(ctrl, "reqId"):
+						default:
+						}
+					}
+				}
+			}
+
+		case "/api/terminal/agent-data-ws":
+			mu.Lock()
+			dataQuery = r.URL.RawQuery
+			dataConnSeq++
+			seq := dataConnSeq
+			mu.Unlock()
+
+			conn, err := protocol.Accept(w, r, false)
+			if err != nil {
+				return
+			}
+			caps := conn.Caps()
+			caps.BinaryControl = true
+			conn.SetCaps(caps)
+
+			if seq == 1 {
+				// Start a slow speedtest download on data channel #1, then drop the channel abruptly.
+				_ = conn.SendControl(r.Context(), map[string]any{
+					"type":   "proxy_http_start",
+					"reqId":  "shared-req-1",
+					"method": "GET",
+					"url":    "http://internal.speedtest/download?bytes=1048576",
+				}, "shared-req-1")
+				// Pause it right away so it stays active until aborted via main agent-ws (proving shared handler).
+				_ = conn.SendControl(r.Context(), map[string]any{
+					"type":  "proxy_http_pause",
+					"reqId": "shared-req-1",
+					"seq":   1,
+				}, "shared-req-1")
+				time.Sleep(30 * time.Millisecond)
+
+				// Send abort via main agent-ws to verify shared ProxyHandler cancels request started on data channel.
+				mu.Lock()
+				mc := mainConn
+				mu.Unlock()
+				if mc != nil {
+					_ = mc.SendControl(r.Context(), map[string]any{
+						"type":  "proxy_http_abort",
+						"reqId": "shared-req-1",
+					}, "shared-req-1")
+				}
+				time.Sleep(30 * time.Millisecond)
+				// Force abrupt close (no Close frame -> triggers automatic data channel reconnect).
+				_ = conn.CloseNow()
+				return
+			}
+
+			defer conn.Close(websocket.StatusNormalClosure, "")
+			if seq >= 2 {
+				select {
+				case dataReconnected <- struct{}{}:
+				default:
+				}
+			}
+			for {
+				if _, _, err := conn.ReadMessage(r.Context()); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	store := config.NewStore(t.TempDir())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- RunDaemon(ctx, DaemonStartOpts{
+			Server:         srv.URL,
+			Key:            "k",
+			HostID:         "h-dc-rec",
+			InternalDaemon: true,
+			Embedded:       true,
+			Store:          store,
+		})
+	}()
+
+	select {
+	case <-registered:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for registration")
+	}
+
+	select {
+	case <-dataReconnected:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for agent-data-ws automatic reconnect")
+	}
+
+	mu.Lock()
+	aq := agentQuery
+	dq := dataQuery
+	seqs := dataConnSeq
+	mu.Unlock()
+	if !strings.Contains(aq, "maxProxyChunk=65536") || !strings.Contains(dq, "maxProxyChunk=65536") {
+		t.Fatalf("expected maxProxyChunk=65536 in queries: agent=%q data=%q", aq, dq)
+	}
+	if seqs < 2 {
+		t.Fatalf("expected >=2 data channel connections after reconnect, got %d", seqs)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("RunDaemon error: %v", err)
+	}
+}
+
+func TestAsyncStartStreamAndSlowStdinNonBlocking(t *testing.T) {
+	exitCh := make(chan map[string]any, 2)
+	var mu sync.Mutex
+	var out bytes.Buffer
+
+	mgr := NewStreamSessionManager(
+		func(pkt []byte) {
+			if dec, ok := protocol.DecodeBinaryPacket(pkt); ok && dec.MsgType == protocol.MsgStreamOutput {
+				mu.Lock()
+				out.Write(dec.Payload)
+				mu.Unlock()
+			}
+		},
+		func(ctrl map[string]any) {
+			if strVal(ctrl, "type") == "cmd_stream_exit" {
+				exitCh <- ctrl
+			}
+		},
+		64*1024,
+	)
+	defer mgr.CloseAll()
+
+	catCmd, _ := testCatCmd()
+	var catEnv map[string]string
+	if runtime.GOOS == "windows" {
+		catEnv = map[string]string{"GT_TEST_HELPER": "1"}
+	}
+
+	start := time.Now()
+	mgr.StartStreamAsync(StreamStartOpts{
+		TaskID:    "async-cat",
+		Command:   catCmd,
+		Env:       catEnv,
+		TTY:       false,
+		ForcePipe: true,
+	})
+	// WriteInput and SendEOF immediately before spawn completes must be ordered via stdinWriter + readyCh.
+	mgr.Resize("async-cat", 100, 30)
+	mgr.WriteInput("async-cat", []byte("ordered-before-ready\n"))
+	mgr.SendEOF("async-cat")
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("StartStreamAsync/WriteInput/SendEOF blocked caller for %v", elapsed)
+	}
+
+	select {
+	case ev := <-exitCh:
+		if code, _ := ev["exitCode"].(int); code != 0 {
+			t.Fatalf("unexpected exit code %v", ev["exitCode"])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for async-cat exit")
+	}
+
+	mu.Lock()
+	gotOut := out.String()
+	mu.Unlock()
+	if !strings.Contains(gotOut, "ordered-before-ready") {
+		t.Fatalf("expected output to contain ordered-before-ready, got %q", gotOut)
+	}
+}

@@ -284,7 +284,7 @@ export const TunnelDiagnosticsPanel: React.FC<TunnelDiagnosticsPanelProps> = ({
         mbPerSec: Number((received / (dlSec * 1024 * 1024)).toFixed(2)),
       });
 
-      // Phase 3: Upload (Sliced in <= 512KiB batches)
+      // Phase 3: Upload (Concurrent worker pool over <= 512KiB batches)
       if (controller.signal.aborted || activeHostIdRef.current !== requestHostId) return;
       setSpeedtestPhase('upload');
 
@@ -299,38 +299,56 @@ export const TunnelDiagnosticsPanel: React.FC<TunnelDiagnosticsPanelProps> = ({
         batchBuf.set(seedChunk.subarray(0, copyLen), offset);
       }
 
+      const ulController = new AbortController();
+      const onOuterAbort = () => ulController.abort();
+      controller.signal.addEventListener('abort', onOuterAbort, { once: true });
+
+      let nextOffset = 0;
       let uploaded = 0;
       let lastUlUiUpdateAt = 0;
       const ulStart = performance.now();
+      const workerCount = Math.min(4, Math.max(1, Math.ceil(sizeBytes / batchMaxBytes)));
 
-      while (uploaded < sizeBytes) {
-        if (controller.signal.aborted || activeHostIdRef.current !== requestHostId) return;
-        const remaining = sizeBytes - uploaded;
-        const currentBatchSize = Math.min(batchMaxBytes, remaining);
-        const payloadSlice =
-          currentBatchSize === batchMaxBytes ? batchBuf : batchBuf.subarray(0, currentBatchSize);
+      const uploadWorker = async () => {
+        while (!ulController.signal.aborted && !controller.signal.aborted && activeHostIdRef.current === requestHostId) {
+          const startOffset = nextOffset;
+          if (startOffset >= sizeBytes) return;
+          const currentBatchSize = Math.min(batchMaxBytes, sizeBytes - startOffset);
+          nextOffset += currentBatchSize;
 
-        const ulRes = await fetch(`/api/proxy/${encodeURIComponent(requestHostId)}/speedtest/upload`, {
-          method: 'POST',
-          headers: {
-            ...getHeaders(),
-            'Content-Type': 'application/octet-stream',
-          },
-          body: new Blob([payloadSlice]),
-          signal: controller.signal,
-        });
-        if (!ulRes.ok) throw new Error(`Upload failed (${ulRes.status})`);
-        if (controller.signal.aborted || activeHostIdRef.current !== requestHostId) return;
+          const payloadSlice =
+            currentBatchSize === batchMaxBytes ? batchBuf : batchBuf.subarray(0, currentBatchSize);
+          const ulRes = await fetch(`/api/proxy/${encodeURIComponent(requestHostId)}/speedtest/upload`, {
+            method: 'POST',
+            headers: {
+              ...getHeaders(),
+              'Content-Type': 'application/octet-stream',
+            },
+            body: new Blob([payloadSlice]),
+            signal: ulController.signal,
+          });
+          if (!ulRes.ok) {
+            ulController.abort();
+            throw new Error(`Upload failed (${ulRes.status})`);
+          }
+          if (controller.signal.aborted || activeHostIdRef.current !== requestHostId) return;
 
-        uploaded += currentBatchSize;
-        const now = performance.now();
-        if (now - lastUlUiUpdateAt >= 100 || uploaded >= sizeBytes) {
-          lastUlUiUpdateAt = now;
-          const elapsedSec = Math.max(0.001, (now - ulStart) / 1000);
-          const mbps = (uploaded * 8) / (elapsedSec * 1_000_000);
-          setUlProgress(Math.min(100, Math.round((uploaded / sizeBytes) * 100)));
-          setUlCurrentMbps(Number(mbps.toFixed(2)));
+          uploaded += currentBatchSize;
+          const now = performance.now();
+          if (now - lastUlUiUpdateAt >= 100 || uploaded >= sizeBytes) {
+            lastUlUiUpdateAt = now;
+            const elapsedSec = Math.max(0.001, (now - ulStart) / 1000);
+            const mbps = (uploaded * 8) / (elapsedSec * 1_000_000);
+            setUlProgress(Math.min(100, Math.round((uploaded / sizeBytes) * 100)));
+            setUlCurrentMbps(Number(mbps.toFixed(2)));
+          }
         }
+      };
+
+      try {
+        await Promise.all(Array.from({ length: workerCount }, () => uploadWorker()));
+      } finally {
+        controller.signal.removeEventListener('abort', onOuterAbort);
       }
 
       if (controller.signal.aborted || activeHostIdRef.current !== requestHostId) return;

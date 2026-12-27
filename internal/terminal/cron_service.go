@@ -15,9 +15,68 @@ import (
 	"github.com/robfig/cron/v3"
 )
 
-const maxCronExecutions = 100
+const (
+	maxCronExecutions    = 100
+	maxCronCacheEntries  = 1024
+)
 
-var validNodeIDRe = regexp.MustCompile(`^[a-zA-Z0-9_\-\.]+$`)
+var (
+	validNodeIDRe = regexp.MustCompile(`^[a-zA-Z0-9_\-\.]+$`)
+
+	cronSchedCacheMu sync.RWMutex
+	cronSchedCache   = make(map[string]cron.Schedule)
+
+	cronTZCacheMu sync.RWMutex
+	cronTZCache   = make(map[string]*time.Location)
+)
+
+func getCachedCronSchedule(expr string) (cron.Schedule, error) {
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return nil, fmt.Errorf("empty cron expression")
+	}
+	cronSchedCacheMu.RLock()
+	sched, ok := cronSchedCache[trimmed]
+	cronSchedCacheMu.RUnlock()
+	if ok {
+		return sched, nil
+	}
+	sched, err := cron.ParseStandard(trimmed)
+	if err != nil {
+		return nil, err
+	}
+	cronSchedCacheMu.Lock()
+	if len(cronSchedCache) >= maxCronCacheEntries {
+		cronSchedCache = make(map[string]cron.Schedule)
+	}
+	cronSchedCache[trimmed] = sched
+	cronSchedCacheMu.Unlock()
+	return sched, nil
+}
+
+func getCachedLocation(tz string) (*time.Location, error) {
+	trimmed := strings.TrimSpace(tz)
+	if trimmed == "" {
+		return nil, fmt.Errorf("empty timezone")
+	}
+	cronTZCacheMu.RLock()
+	loc, ok := cronTZCache[trimmed]
+	cronTZCacheMu.RUnlock()
+	if ok {
+		return loc, nil
+	}
+	loc, err := time.LoadLocation(trimmed)
+	if err != nil {
+		return nil, err
+	}
+	cronTZCacheMu.Lock()
+	if len(cronTZCache) >= maxCronCacheEntries {
+		cronTZCache = make(map[string]*time.Location)
+	}
+	cronTZCache[trimmed] = loc
+	cronTZCacheMu.Unlock()
+	return loc, nil
+}
 
 type CronJobConfig struct {
 	ID          string            `json:"id"`
@@ -254,28 +313,21 @@ func (cs *CronService) SyncOnConnect(nodeID string) {
 }
 
 func isValidCronExpr(expr string) bool {
-	if strings.TrimSpace(expr) == "" {
-		return false
-	}
-	_, err := cron.ParseStandard(strings.TrimSpace(expr))
+	_, err := getCachedCronSchedule(expr)
 	return err == nil
 }
 
 func isValidTZ(tz string) bool {
-	trimmed := strings.TrimSpace(tz)
-	if trimmed == "" {
-		return false
-	}
-	_, err := time.LoadLocation(trimmed)
+	_, err := getCachedLocation(tz)
 	return err == nil
 }
 
 func nextCronTime(expr, tz string) *int64 {
-	sched, err := cron.ParseStandard(expr)
+	sched, err := getCachedCronSchedule(expr)
 	if err != nil {
 		return nil
 	}
-	loc, err := time.LoadLocation(tz)
+	loc, err := getCachedLocation(tz)
 	if err != nil {
 		loc = time.UTC
 	}
