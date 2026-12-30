@@ -2,7 +2,6 @@ package agent
 
 import (
 	"bytes"
-	"compress/gzip"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -467,22 +466,7 @@ func boolVal(m map[string]any, key string) (bool, bool) {
 }
 
 func gzipDecompressLimited(in []byte, maxOut int64) ([]byte, error) {
-	if len(in) == 0 {
-		return nil, nil
-	}
-	gr, err := gzip.NewReader(bytes.NewReader(in))
-	if err != nil {
-		return nil, err
-	}
-	defer gr.Close()
-	out, err := io.ReadAll(io.LimitReader(gr, maxOut+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(out)) > maxOut {
-		return nil, fmt.Errorf("decompressed payload exceeds %d byte limit", maxOut)
-	}
-	return out, nil
+	return protocol.GzipDecompress(in, maxOut)
 }
 
 type parsedHTTPRange struct {
@@ -551,19 +535,7 @@ func parseAgentRangeHeader(rangeHeader string, totalSize int64) (rng *parsedHTTP
 }
 
 func gzipCompressBestSpeed(data []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := zw.Write(data); err != nil {
-		_ = zw.Close()
-		return nil, err
-	}
-	if err := zw.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return protocol.GzipCompressBestSpeed(data)
 }
 
 func tryCompressChunk(buf []byte, filePath, acceptEncoding string) []byte {

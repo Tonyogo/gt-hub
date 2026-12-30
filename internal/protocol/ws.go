@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/coder/websocket"
 )
@@ -99,6 +101,54 @@ func (c *Conn) SendText(ctx context.Context, text string) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	return c.ws.Write(ctx, websocket.MessageText, []byte(text))
+}
+
+func (c *Conn) SendTextBytes(ctx context.Context, payload []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.ws.Write(ctx, websocket.MessageText, payload)
+}
+
+// WriteWatchdog enforces a per-write deadline for a single-writer goroutine
+// without allocating a context.WithTimeout on every frame.
+type WriteWatchdog struct {
+	timeout    time.Duration
+	onFire     func()
+	timer      *time.Timer
+	deadlineNs atomic.Int64
+}
+
+func NewWriteWatchdog(timeout time.Duration, onFire func()) *WriteWatchdog {
+	return &WriteWatchdog{timeout: timeout, onFire: onFire}
+}
+
+func (wd *WriteWatchdog) fire() {
+	d := wd.deadlineNs.Load()
+	if d > 0 && time.Now().UnixNano() >= d && wd.onFire != nil {
+		wd.onFire()
+	}
+}
+
+func (wd *WriteWatchdog) Arm() {
+	if wd == nil || wd.timeout <= 0 {
+		return
+	}
+	wd.deadlineNs.Store(time.Now().Add(wd.timeout).UnixNano())
+	if wd.timer == nil {
+		wd.timer = time.AfterFunc(wd.timeout, wd.fire)
+		return
+	}
+	wd.timer.Reset(wd.timeout)
+}
+
+func (wd *WriteWatchdog) Disarm() {
+	if wd == nil {
+		return
+	}
+	wd.deadlineNs.Store(0)
+	if wd.timer != nil {
+		wd.timer.Stop()
+	}
 }
 
 func (c *Conn) ReadMessage(ctx context.Context) (bool, []byte, error) {

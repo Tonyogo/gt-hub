@@ -39,6 +39,7 @@ type BinaryPacket struct {
 	MsgType byte
 	ID      string
 	Payload []byte
+	Raw     []byte // Full wire frame backing buf (zero-copy view set by DecodeBinaryPacket)
 }
 
 type BinaryJSONBufferPacket struct {
@@ -161,6 +162,7 @@ func DecodeBinaryPacket(buf []byte) (BinaryPacket, bool) {
 		MsgType: msgType,
 		ID:      id,
 		Payload: payload,
+		Raw:     buf,
 	}, true
 }
 

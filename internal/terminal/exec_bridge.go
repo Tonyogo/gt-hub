@@ -399,7 +399,13 @@ func (eb *ExecBridge) HandleAgentStreamControl(hostID string, msg map[string]any
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = sess.cliPeer.SendText(ctx, string(payload))
 		cancel()
-		_ = sess.cliPeer.Close(websocket.StatusNormalClosure, "Process exited")
+		if gc, ok := sess.cliPeer.(interface {
+			CloseGraceful(websocket.StatusCode, string, time.Duration) error
+		}); ok {
+			_ = gc.CloseGraceful(websocket.StatusNormalClosure, "Process exited", 2*time.Second)
+		} else {
+			_ = sess.cliPeer.Close(websocket.StatusNormalClosure, "Process exited")
+		}
 	}
 }
 

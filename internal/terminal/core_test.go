@@ -964,6 +964,95 @@ func TestUploadChunkGzipCompressionRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSaveUploadedStreamSkipsCompressionAfterIncompressibleFirstChunk(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	fs := NewFileService(hm)
+
+	var mu sync.Mutex
+	seenEnc := make(map[int64]string)
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true, BinaryFile: true})
+	agentPeer.onBinary = func(pkt []byte) {
+		dec, ok := protocol.DecodeBinaryJSONBufferPacket(pkt)
+		if !ok || dec.MsgType != protocol.MsgFileChunkReq {
+			return
+		}
+		if p, ok := dec.Meta["params"].(map[string]any); ok {
+			offF, _ := numVal(p["offset"])
+			enc, _ := p["encoding"].(string)
+			mu.Lock()
+			seenEnc[int64(offF)] = enc
+			mu.Unlock()
+		}
+		reqID := dec.ID
+		go hm.HandleAgentRPCResponse(map[string]any{
+			"type":    "file_rpc_res",
+			"reqId":   reqID,
+			"success": true,
+			"data":    map[string]any{"success": true},
+		})
+	}
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "up-rand-host", AgentPeer: agentPeer})
+
+	// Chunk 0 (512 KiB): pseudo-random incompressible data (LFSR-like bytes).
+	// Chunk 1 (512 KiB): highly compressible data — if chunk 0 disabled gzip for
+	// the stream, chunk 1 must be sent uncompressed without probing/compressing.
+	const chunkSize = 512 * 1024
+	stream := make([]byte, chunkSize*2)
+	var state uint64 = 0x9e3779b97f4a7c15
+	for i := 0; i < chunkSize; i++ {
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		stream[i] = byte(state)
+	}
+	for i := chunkSize; i < len(stream); i++ {
+		stream[i] = 'A'
+	}
+
+	res := fs.SaveUploadedStream(context.Background(), "up-rand-host", "/tmp", "opaque.bin", bytes.NewReader(stream))
+	if res["success"] != true {
+		t.Fatalf("SaveUploadedStream failed: %+v", res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if seenEnc[0] != "" {
+		t.Fatalf("expected chunk 0 uncompressed, got %q", seenEnc[0])
+	}
+	if seenEnc[chunkSize] != "" {
+		t.Fatalf("expected chunk 1 to skip compression after incompressible chunk 0, got %q", seenEnc[chunkSize])
+	}
+}
+
+func TestExtractStreamChunkPassthroughStoredBlock(t *testing.T) {
+	fs := NewFileService(nil)
+	plain := bytes.Repeat([]byte("A"), 4096)
+	res := map[string]any{
+		"success": true,
+		"data": map[string]any{
+			"rawBuffer": plain,
+		},
+	}
+	out, err := fs.extractStreamChunk(res, true, true)
+	if err != nil {
+		t.Fatalf("extractStreamChunk: %v", err)
+	}
+	// Stored-block (NoCompression) output must be >= len(plain) (header + stored block + trailer),
+	// proving LZ77 re-compression was skipped, while still decoding cleanly as valid gzip.
+	if len(out) <= len(plain) {
+		t.Fatalf("expected stored-block gzip len > %d, got %d", len(plain), len(out))
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(out))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	got, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("decoded mismatch: err=%v len=%d", err, len(got))
+	}
+}
+
 func TestSessionBinaryTerminalFraming(t *testing.T) {
 	sess := NewTerminalSession("bin-host", nil, "main")
 	defer sess.Destroy()

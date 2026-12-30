@@ -193,9 +193,6 @@ func (s *TunnelStream) Write(chunk []byte) {
 	if len(chunk) == 0 {
 		return
 	}
-	copyChunk := make([]byte, len(chunk))
-	copy(copyChunk, chunk)
-
 	st := s.state
 	st.writeMu.Lock()
 	st.mu.Lock()
@@ -205,7 +202,7 @@ func (s *TunnelStream) Write(chunk []byte) {
 		return
 	}
 	if !st.isConnected {
-		if st.pendingWriteBytes+len(copyChunk) > maxPendingWriteBytes {
+		if st.pendingWriteBytes+len(chunk) > maxPendingWriteBytes {
 			st.closed = true
 			st.pendingWrites = nil
 			st.pendingWriteBytes = 0
@@ -217,6 +214,8 @@ func (s *TunnelStream) Write(chunk []byte) {
 			}
 			return
 		}
+		copyChunk := make([]byte, len(chunk))
+		copy(copyChunk, chunk)
 		st.pendingWrites = append(st.pendingWrites, copyChunk)
 		st.pendingWriteBytes += len(copyChunk)
 		st.mu.Unlock()
@@ -225,7 +224,7 @@ func (s *TunnelStream) Write(chunk []byte) {
 	}
 	st.mu.Unlock()
 
-	s.tunnel.sendTCPData(s.id, copyChunk)
+	s.tunnel.sendTCPData(s.id, chunk)
 	st.writeMu.Unlock()
 }
 
@@ -297,17 +296,21 @@ func (t *TCPTunnelClient) Connect(ctx context.Context) error {
 	}
 
 	loopCtx, cancel := context.WithCancel(ctx)
+	wd := protocol.NewWriteWatchdog(15*time.Second, func() {
+		cancel()
+		_ = conn.CloseNow()
+	})
 	wsWriter := protocol.NewAsyncWriter(protocol.AsyncWriterOptions{
 		MaxBytes:             protocol.DefaultWSQueueMaxBytes,
 		EnablePriority:       true,
 		HighPriorityMaxBytes: 2 * 1024 * 1024,
 		WriteFn: func(frame protocol.AsyncFrame) error {
-			writeCtx, writeCancel := context.WithTimeout(loopCtx, 15*time.Second)
-			defer writeCancel()
+			wd.Arm()
+			defer wd.Disarm()
 			if frame.Binary {
-				return conn.SendBinary(writeCtx, frame.Data)
+				return conn.SendBinary(loopCtx, frame.Data)
 			}
-			return conn.SendText(writeCtx, string(frame.Data))
+			return conn.SendTextBytes(loopCtx, frame.Data)
 		},
 		OnAbort: func() {
 			cancel()
@@ -720,16 +723,22 @@ func (t *TCPTunnelClient) sendTCPData(streamID string, chunk []byte) {
 		parentCtx = context.Background()
 	}
 	chunkLimit := t.currentChunkBytes()
+	safeID := protocol.ClampPacketID(streamID)
 	for offset := 0; offset < len(chunk); offset += chunkLimit {
 		end := offset + chunkLimit
 		if end > len(chunk) {
 			end = len(chunk)
 		}
-		pkt, err := protocol.EncodeBinaryPacket(protocol.MsgProxyTCPData, streamID, chunk[offset:end])
+		seg := chunk[offset:end]
+		pb := protocol.AcquireProxyFrameBuf()
+		hdrLen, err := protocol.WriteBinaryHeader(pb.Buf, protocol.MsgProxyTCPData, safeID)
 		if err != nil {
+			pb.Release()
 			return
 		}
-		if !wsWriter.EnqueueWait(parentCtx, protocol.AsyncFrame{Binary: true, Data: pkt}, 512*1024) {
+		copy(pb.Buf[hdrLen:], seg)
+		if !wsWriter.EnqueueWaitOwned(parentCtx, protocol.AsyncFrame{Binary: true, Data: pb.Buf[:hdrLen+len(seg)], Release: pb.ReleaseFn()}, 512*1024) {
+			pb.Release()
 			return
 		}
 	}
@@ -825,6 +834,9 @@ func StartPortForwardListeners(ctx context.Context, tunnel *TCPTunnelClient, spe
 				if aErr != nil {
 					return
 				}
+				if tc, ok := conn.(*net.TCPConn); ok {
+					_ = tc.SetNoDelay(true)
+				}
 				go handleForwardConn(ctx, tunnel, conn, s)
 			}
 		}(ln)
@@ -852,7 +864,7 @@ func handleForwardConn(ctx context.Context, tunnel *TCPTunnelClient, conn net.Co
 	)
 	defer stream.Close()
 
-	buf := make([]byte, 32*1024)
+	buf := make([]byte, protocol.MaxProxyChunkBytes)
 	for {
 		n, err := conn.Read(buf)
 		if n > 0 {
@@ -878,6 +890,9 @@ func StartLocalHTTPProxyServer(ctx context.Context, tunnel *TCPTunnelClient, bin
 			conn, aErr := ln.Accept()
 			if aErr != nil {
 				return
+			}
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.SetNoDelay(true)
 			}
 			go handleHTTPProxyConn(ctx, tunnel, conn)
 		}
@@ -959,7 +974,7 @@ func handleHTTPProxyConn(ctx context.Context, tunnel *TCPTunnelClient, clientCon
 			_ = clientConn.Close()
 		}()
 
-		buf := make([]byte, 32*1024)
+		buf := make([]byte, protocol.MaxProxyChunkBytes)
 		for {
 			n, rErr := br.Read(buf)
 			if n > 0 {

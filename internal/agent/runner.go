@@ -339,17 +339,21 @@ func newConnAsyncWriter(conn *protocol.Conn, writeTimeout time.Duration, onAbort
 	if writeTimeout <= 0 {
 		writeTimeout = 15 * time.Second
 	}
+	wd := protocol.NewWriteWatchdog(writeTimeout, func() {
+		_ = conn.CloseNow()
+	})
+	writeCtx := context.Background()
 	return protocol.NewAsyncWriter(protocol.AsyncWriterOptions{
 		MaxBytes:             protocol.DefaultWSQueueMaxBytes,
 		EnablePriority:       true,
 		HighPriorityMaxBytes: 4 * 1024 * 1024,
 		WriteFn: func(frame protocol.AsyncFrame) error {
-			sendCtx, cancel := context.WithTimeout(context.Background(), writeTimeout)
-			defer cancel()
+			wd.Arm()
+			defer wd.Disarm()
 			if frame.Binary {
-				return conn.SendBinary(sendCtx, frame.Data)
+				return conn.SendBinary(writeCtx, frame.Data)
 			}
-			return conn.SendText(sendCtx, string(frame.Data))
+			return conn.SendTextBytes(writeCtx, frame.Data)
 		},
 		OnAbort: onAbortOrErr,
 		OnError: func(error) {
@@ -385,9 +389,9 @@ func enqueueConnControl(conn *protocol.Conn, writer *protocol.AsyncWriter, paylo
 	}
 	typ, _ := payload["type"].(string)
 	if protocol.ShouldPrioritizeControlType(typ) {
-		return writer.EnqueuePriority(frame)
+		return writer.EnqueuePriorityOwned(frame)
 	}
-	return writer.Enqueue(frame)
+	return writer.EnqueueOwned(frame)
 }
 
 func isPriorityBinaryPacket(pkt []byte) bool {
@@ -710,6 +714,9 @@ func (r *agentRunner) connectAndServe(ctx context.Context) (rejectedErr error, e
 		},
 		SendBinaryWait: func(sendCtx context.Context, pkt []byte) bool {
 			return connWriter.EnqueueWait(sendCtx, protocol.AsyncFrame{Binary: true, Data: pkt}, 512*1024)
+		},
+		SendBinaryWaitOwned: func(sendCtx context.Context, pkt []byte, release func()) bool {
+			return connWriter.EnqueueWaitOwned(sendCtx, protocol.AsyncFrame{Binary: true, Data: pkt, Release: release}, 512*1024)
 		},
 		OnActivity: func() {
 			r.lastPong.Store(time.Now().UnixMilli())
@@ -1254,7 +1261,7 @@ func (r *agentRunner) serveSingleDataChannel(
 		_ = dc.CloseNow()
 	})
 	sinkID := "dc-" + connKey
-	sink := NewProxySinkWithWait(
+	sink := NewProxySinkWithWaitOwned(
 		func(msg map[string]any, id string) {
 			enqueueConnControl(dc, dcWriter, msg, id)
 		},
@@ -1263,6 +1270,9 @@ func (r *agentRunner) serveSingleDataChannel(
 		},
 		func(sendCtx context.Context, pkt []byte) bool {
 			return dcWriter.EnqueueWait(sendCtx, protocol.AsyncFrame{Binary: true, Data: pkt}, 512*1024)
+		},
+		func(sendCtx context.Context, pkt []byte, release func()) bool {
+			return dcWriter.EnqueueWaitOwned(sendCtx, protocol.AsyncFrame{Binary: true, Data: pkt, Release: release}, 512*1024)
 		},
 	)
 

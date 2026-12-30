@@ -2,12 +2,14 @@ package agent
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -645,5 +647,125 @@ func TestHTTPProxyPauseResumeSeqOrderingAndSpeedtestAbort(t *testing.T) {
 	}
 	if h, _ := ph.ActiveCount(); h != 0 {
 		t.Fatalf("expected paused speedtest download to cleanup promptly after abort (elapsed=%v, active=%d)", time.Since(abortAt), h)
+	}
+}
+
+func TestProxyHandlerDisablesTransportAutoDecompression(t *testing.T) {
+	plain := bytes.Repeat([]byte("hello-gzip-passthrough-"), 64)
+	var gzBuf bytes.Buffer
+	zw := gzip.NewWriter(&gzBuf)
+	if _, err := zw.Write(plain); err != nil {
+		t.Fatalf("gzip write failed: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("gzip close failed: %v", err)
+	}
+	gzBytes := gzBuf.Bytes()
+
+	var reqMu sync.Mutex
+	var seenAcceptEnc []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ae := r.Header.Get("Accept-Encoding")
+		reqMu.Lock()
+		seenAcceptEnc = append(seenAcceptEnc, ae)
+		reqMu.Unlock()
+		if strings.Contains(ae, "gzip") {
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(gzBytes)
+			return
+		}
+		_, _ = w.Write(plain)
+	}))
+	defer srv.Close()
+
+	var mu sync.Mutex
+	headersByReq := map[string]map[string]any{}
+	bodiesByReq := map[string]*bytes.Buffer{}
+	endCh := make(chan map[string]any, 4)
+
+	ph := NewProxyHandler(ProxyHandlerOptions{
+		Enabled: true,
+		SendControl: func(msg map[string]any, id string) {
+			if msg["type"] == "proxy_http_headers" {
+				reqID, _ := msg["reqId"].(string)
+				hdrs, _ := msg["headers"].(map[string]any)
+				mu.Lock()
+				headersByReq[reqID] = hdrs
+				mu.Unlock()
+			}
+			if msg["type"] == "proxy_http_end" {
+				endCh <- msg
+			}
+		},
+		SendBinary: func(pkt []byte) {
+			dec, ok := protocol.DecodeBinaryPacket(pkt)
+			if !ok || dec.MsgType != protocol.MsgProxyHTTPResBody {
+				return
+			}
+			mu.Lock()
+			buf := bodiesByReq[dec.ID]
+			if buf == nil {
+				buf = &bytes.Buffer{}
+				bodiesByReq[dec.ID] = buf
+			}
+			buf.Write(dec.Payload)
+			mu.Unlock()
+		},
+	})
+	defer ph.CloseAll()
+
+	// 1. Request with Accept-Encoding: gzip must preserve content-encoding & raw gzip bytes
+	ph.HandleControlMessage(map[string]any{
+		"type":   "proxy_http_start",
+		"reqId":  "gz-1",
+		"method": "GET",
+		"url":    srv.URL + "/gz",
+		"headers": map[string]any{
+			"accept-encoding": "gzip",
+		},
+	})
+	ph.HandleControlMessage(map[string]any{
+		"type":  "proxy_http_req_end",
+		"reqId": "gz-1",
+	})
+	if endMsg := <-endCh; endMsg["error"] != nil {
+		t.Fatalf("unexpected gz-1 error: %+v", endMsg)
+	}
+	mu.Lock()
+	if ce, _ := headersByReq["gz-1"]["content-encoding"].(string); ce != "gzip" {
+		mu.Unlock()
+		t.Fatalf("expected content-encoding=gzip, got %+v", headersByReq["gz-1"])
+	}
+	gotGZ := append([]byte(nil), bodiesByReq["gz-1"].Bytes()...)
+	mu.Unlock()
+	if !bytes.Equal(gotGZ, gzBytes) {
+		t.Fatalf("expected raw gzip bytes (%d B), got %d B", len(gzBytes), len(gotGZ))
+	}
+
+	// 2. Request without Accept-Encoding must NOT have Accept-Encoding auto-injected
+	ph.HandleControlMessage(map[string]any{
+		"type":   "proxy_http_start",
+		"reqId":  "plain-1",
+		"method": "GET",
+		"url":    srv.URL + "/plain",
+	})
+	ph.HandleControlMessage(map[string]any{
+		"type":  "proxy_http_req_end",
+		"reqId": "plain-1",
+	})
+	if endMsg := <-endCh; endMsg["error"] != nil {
+		t.Fatalf("unexpected plain-1 error: %+v", endMsg)
+	}
+	reqMu.Lock()
+	if len(seenAcceptEnc) != 2 || seenAcceptEnc[0] != "gzip" || seenAcceptEnc[1] != "" {
+		reqMu.Unlock()
+		t.Fatalf("seenAcceptEnc = %#v, want []string{\"gzip\", \"\"}", seenAcceptEnc)
+	}
+	reqMu.Unlock()
+	mu.Lock()
+	gotPlain := append([]byte(nil), bodiesByReq["plain-1"].Bytes()...)
+	mu.Unlock()
+	if !bytes.Equal(gotPlain, plain) {
+		t.Fatalf("expected plain bytes (%d B), got %d B", len(plain), len(gotPlain))
 	}
 }

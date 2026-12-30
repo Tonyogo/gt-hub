@@ -278,3 +278,268 @@ func TestAsyncWriterEnqueueWaitBackpressureAndCancel(t *testing.T) {
 	w.Close(true)
 	w.Wait()
 }
+
+func TestAsyncWriterRingBufferWrapGrowAndShrink(t *testing.T) {
+	gate := make(chan struct{})
+	started := make(chan struct{}, 1)
+	var mu sync.Mutex
+	var got []int
+
+	w := NewAsyncWriter(AsyncWriterOptions{
+		MaxBytes: 1024 * 1024,
+		WriteFn: func(f AsyncFrame) error {
+			if len(got) == 0 {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-gate
+			}
+			mu.Lock()
+			v := int(f.Data[0])<<8 | int(f.Data[1])
+			got = append(got, v)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	// Seed first frame so drainLoop pauses at gate while queue grows past 1024 and wraps.
+	if !w.Enqueue(AsyncFrame{Binary: true, Data: []byte{0, 0}}) {
+		t.Fatal("enqueue seed failed")
+	}
+	<-started
+
+	const total = 2000
+	for i := 1; i < total; i++ {
+		if !w.Enqueue(AsyncFrame{Binary: true, Data: []byte{byte(i >> 8), byte(i)}}) {
+			t.Fatalf("enqueue %d failed", i)
+		}
+	}
+
+	w.mu.Lock()
+	capBeforeDrain := len(w.queue.buf)
+	w.mu.Unlock()
+	if capBeforeDrain <= 1024 {
+		t.Fatalf("expected ring capacity > 1024 under load, got %d", capBeforeDrain)
+	}
+
+	close(gate)
+	w.Close(true)
+	w.Wait()
+
+	mu.Lock()
+	if len(got) != total {
+		mu.Unlock()
+		t.Fatalf("got %d frames, want %d", len(got), total)
+	}
+	for i := 0; i < total; i++ {
+		if got[i] != i {
+			mu.Unlock()
+			t.Fatalf("frame %d = %d, want %d", i, got[i], i)
+		}
+	}
+	mu.Unlock()
+
+	w.mu.Lock()
+	capAfterDrain := len(w.queue.buf)
+	w.mu.Unlock()
+	if capAfterDrain != 0 {
+		t.Fatalf("expected ring buffer shrunk to nil after empty drain, got cap %d", capAfterDrain)
+	}
+}
+
+func TestAsyncWriterOwnedReleaseContracts(t *testing.T) {
+	// 1. Normal drain invokes Release exactly once after WriteFn.
+	var written atomic.Int32
+	var released atomic.Int32
+	w1 := NewAsyncWriter(AsyncWriterOptions{
+		MaxBytes: 1024,
+		WriteFn: func(f AsyncFrame) error {
+			written.Add(1)
+			return nil
+		},
+	})
+	for i := 0; i < 4; i++ {
+		var relOnce atomic.Int32
+		ok := w1.EnqueueOwned(AsyncFrame{
+			Binary: true,
+			Data:   []byte("abcd"),
+			Release: func() {
+				if written.Load() == 0 {
+					t.Error("Release called before WriteFn")
+				}
+				if relOnce.Add(1) != 1 {
+					t.Error("Release called more than once")
+				}
+				released.Add(1)
+			},
+		})
+		if !ok {
+			t.Fatalf("EnqueueOwned %d failed", i)
+		}
+	}
+	// Overflow must return false and NOT call Release.
+	var overflowRel atomic.Int32
+	if w1.EnqueueOwned(AsyncFrame{
+		Binary:  true,
+		Data:    make([]byte, 2048),
+		Release: func() { overflowRel.Add(1) },
+	}) {
+		t.Fatal("expected overflow EnqueueOwned to return false")
+	}
+	if overflowRel.Load() != 0 {
+		t.Fatalf("overflow EnqueueOwned must not invoke Release, got %d", overflowRel.Load())
+	}
+	w1.Close(true)
+	w1.Wait()
+	if released.Load() != 4 {
+		t.Fatalf("released = %d, want 4", released.Load())
+	}
+	// Post-close enqueue must return false and NOT call Release.
+	var postCloseRel atomic.Int32
+	if w1.EnqueueOwned(AsyncFrame{Binary: true, Data: []byte("x"), Release: func() { postCloseRel.Add(1) }}) {
+		t.Fatal("expected post-close EnqueueOwned to return false")
+	}
+	if postCloseRel.Load() != 0 {
+		t.Fatalf("post-close EnqueueOwned must not invoke Release, got %d", postCloseRel.Load())
+	}
+
+	// 2. Close(false) invokes Release once for every dropped frame.
+	gate := make(chan struct{})
+	started := make(chan struct{}, 1)
+	var dropRel atomic.Int32
+	w2 := NewAsyncWriter(AsyncWriterOptions{
+		MaxBytes: 1024,
+		WriteFn: func(f AsyncFrame) error {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-gate
+			return nil
+		},
+		OnAbort: func() { close(gate) },
+	})
+	w2.EnqueueOwned(AsyncFrame{Binary: true, Data: []byte("in-flight"), Release: func() { dropRel.Add(1) }})
+	<-started
+	w2.EnqueueOwned(AsyncFrame{Binary: true, Data: []byte("drop-1"), Release: func() { dropRel.Add(1) }})
+	w2.EnqueueOwned(AsyncFrame{Binary: true, Data: []byte("drop-2"), Release: func() { dropRel.Add(1) }})
+	w2.Close(false)
+	w2.Wait()
+	if dropRel.Load() != 3 {
+		t.Fatalf("Close(false) released = %d, want 3", dropRel.Load())
+	}
+
+	// 3. Write error invokes Release once for the failed frame and every queued frame.
+	var errRel atomic.Int32
+	w3 := NewAsyncWriter(AsyncWriterOptions{
+		MaxBytes: 1024,
+		WriteFn: func(f AsyncFrame) error {
+			return errors.New("write boom")
+		},
+	})
+	w3.EnqueueOwned(AsyncFrame{Binary: true, Data: []byte("err-1"), Release: func() { errRel.Add(1) }})
+	w3.EnqueueOwned(AsyncFrame{Binary: true, Data: []byte("err-2"), Release: func() { errRel.Add(1) }})
+	w3.EnqueueOwned(AsyncFrame{Binary: true, Data: []byte("err-3"), Release: func() { errRel.Add(1) }})
+	w3.Wait()
+	if errRel.Load() != 3 {
+		t.Fatalf("write error released = %d, want 3", errRel.Load())
+	}
+}
+
+func TestAsyncWriterEnqueueWaitOwnedMultiProducerRace(t *testing.T) {
+	w := NewAsyncWriter(AsyncWriterOptions{
+		MaxBytes: 4096,
+		WriteFn: func(f AsyncFrame) error {
+			time.Sleep(100 * time.Microsecond)
+			return nil
+		},
+	})
+	var released atomic.Int64
+	var sent atomic.Int64
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 16; i++ {
+				pb := AcquireProxyFrameBuf()
+				if w.EnqueueWaitOwned(context.Background(), AsyncFrame{
+					Binary:  true,
+					Data:    pb.Buf[:256],
+					Release: func() { released.Add(1); pb.Release() },
+				}, 256) {
+					sent.Add(1)
+				} else {
+					pb.Release()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	w.Close(true)
+	w.Wait()
+	if sent.Load() != 128 || released.Load() != sent.Load() {
+		t.Fatalf("sent=%d released=%d, want 128/128", sent.Load(), released.Load())
+	}
+}
+
+func TestWriteWatchdog(t *testing.T) {
+	var fired atomic.Int32
+	wd := NewWriteWatchdog(25*time.Millisecond, func() {
+		fired.Add(1)
+	})
+	// Rapid arm/disarm must never fire.
+	for i := 0; i < 50; i++ {
+		wd.Arm()
+		time.Sleep(1 * time.Millisecond)
+		wd.Disarm()
+	}
+	time.Sleep(40 * time.Millisecond)
+	if fired.Load() != 0 {
+		t.Fatalf("expected 0 watchdog fires on rapid arm/disarm, got %d", fired.Load())
+	}
+
+	// Stalled write must fire once.
+	wd.Arm()
+	time.Sleep(55 * time.Millisecond)
+	wd.Disarm()
+	if fired.Load() != 1 {
+		t.Fatalf("expected 1 watchdog fire on stalled write, got %d", fired.Load())
+	}
+
+	// Guard against stale deadline firing after disarm + re-arm.
+	wd.deadlineNs.Store(time.Now().Add(time.Hour).UnixNano())
+	wd.fire()
+	if fired.Load() != 1 {
+		t.Fatalf("expected future deadline not to fire, got %d", fired.Load())
+	}
+}
+
+func BenchmarkAsyncWriterEnqueueWaitOwned(b *testing.B) {
+	w := NewAsyncWriter(AsyncWriterOptions{
+		MaxBytes: 64 * 1024 * 1024,
+		WriteFn: func(f AsyncFrame) error {
+			return nil
+		},
+	})
+	defer func() {
+		w.Close(true)
+		w.Wait()
+	}()
+	ctx := context.Background()
+	b.SetBytes(64 * 1024)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		pb := AcquireProxyFrameBuf()
+		if !w.EnqueueWaitOwned(ctx, AsyncFrame{
+			Binary:  true,
+			Data:    pb.Buf[:64*1024],
+			Release: pb.ReleaseFn(),
+		}, 512*1024) {
+			pb.Release()
+			b.Fatal("EnqueueWaitOwned failed")
+		}
+	}
+}

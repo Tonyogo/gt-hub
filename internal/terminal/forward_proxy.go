@@ -1,7 +1,7 @@
 package terminal
 
 import (
-	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -449,7 +449,7 @@ func (fp *HTTPForwardProxy) handleConnect(w http.ResponseWriter, r *http.Request
 
 	connectedCh := make(chan struct{})
 	closedBeforeConnect := make(chan struct{})
-	closedCh := make(chan struct{})
+	connectCtx, cancelConnect := context.WithCancel(context.Background())
 	var connectOnce sync.Once
 	var cleanOnce sync.Once
 	var handleMu sync.Mutex
@@ -460,7 +460,7 @@ func (fp *HTTPForwardProxy) handleConnect(w http.ResponseWriter, r *http.Request
 	var cleanup func(closeSock bool)
 	cleanup = func(closeSock bool) {
 		cleanOnce.Do(func() {
-			close(closedCh)
+			cancelConnect()
 			fp.mu.Lock()
 			delete(fp.connectConn, conn)
 			fp.mu.Unlock()
@@ -578,37 +578,16 @@ func (fp *HTTPForwardProxy) handleConnect(w http.ResponseWriter, r *http.Request
 
 	go func(c net.Conn, sHandle *LocalTCPStreamHandle) {
 		defer cleanup(true)
-		br := bufio.NewReaderSize(c, 32*1024)
-		buf := make([]byte, 32*1024)
-		var bpTimer *time.Timer
-		defer func() {
-			if bpTimer != nil {
-				bpTimer.Stop()
-			}
-		}()
+		buf := make([]byte, protocol.MaxProxyChunkBytes)
 		for {
-			n, rErr := br.Read(buf)
+			n, rErr := c.Read(buf)
 			if n > 0 {
-				accepted, highWater := sHandle.WriteStatus(buf[:n])
-				if !accepted {
-					return
-				}
-				if highWater {
-					for sHandle.GetBufferedAmount() >= 128*1024 {
-						if !sHandle.IsOpen() {
-							return
-						}
-						if bpTimer == nil {
-							bpTimer = time.NewTimer(10 * time.Millisecond)
-						} else {
-							bpTimer.Reset(10 * time.Millisecond)
-						}
-						select {
-						case <-closedCh:
-							return
-						case <-bpTimer.C:
-						}
+				if sHandle.WriteWait != nil {
+					if !sHandle.WriteWait(connectCtx, buf[:n]) {
+						return
 					}
+				} else if accepted, _ := sHandle.WriteStatus(buf[:n]); !accepted {
+					return
 				}
 			}
 			if rErr != nil {

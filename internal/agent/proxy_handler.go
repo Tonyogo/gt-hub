@@ -47,6 +47,15 @@ type WaitingProxyResponseSink interface {
 	SendBinaryWait(ctx context.Context, pkt []byte) bool
 }
 
+// OwnedWaitingProxyResponseSink optionally allows callers to hand off pooled
+// packet buffers without an extra copy. Contract matches protocol.AsyncWriter:
+// if true is returned, release is invoked exactly once by the sink; if false is
+// returned, the caller must invoke release.
+type OwnedWaitingProxyResponseSink interface {
+	WaitingProxyResponseSink
+	SendBinaryWaitOwned(ctx context.Context, pkt []byte, release func()) bool
+}
+
 type funcProxySink struct {
 	sendControl func(map[string]any, string)
 	sendBinary  func([]byte)
@@ -75,6 +84,40 @@ func (w waitingFuncProxySink) SendBinaryWait(ctx context.Context, pkt []byte) bo
 	}
 	w.SendBinary(pkt)
 	return ctx == nil || ctx.Err() == nil
+}
+
+type ownedWaitingFuncProxySink struct {
+	waitingFuncProxySink
+	sendBinaryWaitOwned func(context.Context, []byte, func()) bool
+}
+
+func (o ownedWaitingFuncProxySink) SendBinaryWaitOwned(ctx context.Context, pkt []byte, release func()) bool {
+	if o.sendBinaryWaitOwned != nil {
+		return o.sendBinaryWaitOwned(ctx, pkt, release)
+	}
+	ok := o.SendBinaryWait(ctx, pkt)
+	if ok && release != nil {
+		release()
+	}
+	return ok
+}
+
+func NewProxySinkWithWaitOwned(
+	sendControl func(map[string]any, string),
+	sendBinary func([]byte),
+	sendBinaryWait func(context.Context, []byte) bool,
+	sendBinaryWaitOwned func(context.Context, []byte, func()) bool,
+) OwnedWaitingProxyResponseSink {
+	return ownedWaitingFuncProxySink{
+		waitingFuncProxySink: waitingFuncProxySink{
+			funcProxySink: funcProxySink{
+				sendControl: sendControl,
+				sendBinary:  sendBinary,
+			},
+			sendBinaryWait: sendBinaryWait,
+		},
+		sendBinaryWaitOwned: sendBinaryWaitOwned,
+	}
 }
 
 func NewProxySink(sendControl func(map[string]any, string), sendBinary func([]byte)) ProxyResponseSink {
@@ -296,9 +339,10 @@ type ProxyHandlerOptions struct {
 	Enabled        bool
 	MaxConcurrent  int
 	MaxChunkBytes  int
-	SendControl    func(map[string]any, string)
-	SendBinary     func([]byte)
-	SendBinaryWait func(context.Context, []byte) bool
+	SendControl         func(map[string]any, string)
+	SendBinary          func([]byte)
+	SendBinaryWait      func(context.Context, []byte) bool
+	SendBinaryWaitOwned func(context.Context, []byte, func()) bool
 	OnActivity     func()
 	StdClient      *http.Client
 	InsecureClient *http.Client
@@ -307,6 +351,7 @@ type ProxyHandlerOptions struct {
 func newProxyHTTPTransport(insecure bool) *http.Transport {
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
+		DisableCompression:    true,
 		MaxIdleConns:          256,
 		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       90 * time.Second,
@@ -424,7 +469,18 @@ func NewProxyHandler(opts ProxyHandlerOptions) *ProxyHandler {
 		sendControl: opts.SendControl,
 		sendBinary:  opts.SendBinary,
 	}
-	if opts.SendBinaryWait != nil {
+	if opts.SendBinaryWaitOwned != nil {
+		defSink = ownedWaitingFuncProxySink{
+			waitingFuncProxySink: waitingFuncProxySink{
+				funcProxySink: funcProxySink{
+					sendControl: opts.SendControl,
+					sendBinary:  opts.SendBinary,
+				},
+				sendBinaryWait: opts.SendBinaryWait,
+			},
+			sendBinaryWaitOwned: opts.SendBinaryWaitOwned,
+		}
+	} else if opts.SendBinaryWait != nil {
 		defSink = waitingFuncProxySink{
 			funcProxySink: funcProxySink{
 				sendControl: opts.SendControl,
@@ -1013,7 +1069,13 @@ func (p *ProxyHandler) handleHTTPStartWithSink(msg map[string]any, sinkID string
 			"headers":       respHeaders,
 		}, reqID)
 
-		buf := make([]byte, protocol.MaxProxyChunkBytes)
+		ownedSink, hasOwned := respSink.(OwnedWaitingProxyResponseSink)
+		safeReqID := protocol.ClampPacketID(reqID)
+		hdrLen := 2 + len(safeReqID)
+		var fallbackBuf []byte
+		if !hasOwned {
+			fallbackBuf = make([]byte, protocol.MaxProxyChunkBytes)
+		}
 		for {
 			if st.paused.Load() && !st.aborted.Load() {
 				pauseTimer := time.NewTimer(50 * time.Millisecond)
@@ -1033,14 +1095,37 @@ func (p *ProxyHandler) handleHTTPStartWithSink(msg map[string]any, sinkID string
 				return
 			}
 			readCap := p.chunkBytes()
-			n, rErr := resp.Body.Read(buf[:readCap])
-			if n > 0 {
-				resetIdle()
-				if p.opts.OnActivity != nil {
-					p.opts.OnActivity()
+			var n int
+			var rErr error
+			if hasOwned {
+				pb := protocol.AcquireProxyFrameBuf()
+				n, rErr = resp.Body.Read(pb.Buf[hdrLen : hdrLen+readCap])
+				if n > 0 {
+					resetIdle()
+					if p.opts.OnActivity != nil {
+						p.opts.OnActivity()
+					}
+					if _, hErr := protocol.WriteBinaryHeader(pb.Buf, protocol.MsgProxyHTTPResBody, safeReqID); hErr != nil {
+						pb.Release()
+						return
+					}
+					if !ownedSink.SendBinaryWaitOwned(ctx, pb.Buf[:hdrLen+n], pb.ReleaseFn()) {
+						pb.Release()
+						return
+					}
+				} else {
+					pb.Release()
 				}
-				if !p.sendChunkedToSinkWait(ctx, respSink, protocol.MsgProxyHTTPResBody, reqID, buf[:n]) {
-					return
+			} else {
+				n, rErr = resp.Body.Read(fallbackBuf[:readCap])
+				if n > 0 {
+					resetIdle()
+					if p.opts.OnActivity != nil {
+						p.opts.OnActivity()
+					}
+					if !p.sendChunkedToSinkWait(ctx, respSink, protocol.MsgProxyHTTPResBody, reqID, fallbackBuf[:n]) {
+						return
+					}
 				}
 			}
 			if rErr != nil {
@@ -1444,17 +1529,47 @@ func (p *ProxyHandler) handleTCPConnectWithSink(msg map[string]any, sinkID strin
 			"streamId": streamID,
 		}, streamID)
 
-		buf := make([]byte, protocol.MaxProxyChunkBytes)
+		ownedSink, hasOwned := respSink.(OwnedWaitingProxyResponseSink)
+		safeStreamID := protocol.ClampPacketID(streamID)
+		hdrLen := 2 + len(safeStreamID)
+		var fallbackBuf []byte
+		if !hasOwned {
+			fallbackBuf = make([]byte, protocol.MaxProxyChunkBytes)
+		}
 		for {
 			readCap := p.chunkBytes()
-			n, rErr := conn.Read(buf[:readCap])
-			if n > 0 {
-				if p.opts.OnActivity != nil {
-					p.opts.OnActivity()
+			var n int
+			var rErr error
+			if hasOwned {
+				pb := protocol.AcquireProxyFrameBuf()
+				n, rErr = conn.Read(pb.Buf[hdrLen : hdrLen+readCap])
+				if n > 0 {
+					if p.opts.OnActivity != nil {
+						p.opts.OnActivity()
+					}
+					if _, hErr := protocol.WriteBinaryHeader(pb.Buf, protocol.MsgProxyTCPData, safeStreamID); hErr != nil {
+						pb.Release()
+						st.closed.Store(true)
+						break
+					}
+					if !ownedSink.SendBinaryWaitOwned(streamCtx, pb.Buf[:hdrLen+n], pb.ReleaseFn()) {
+						pb.Release()
+						st.closed.Store(true)
+						break
+					}
+				} else {
+					pb.Release()
 				}
-				if !p.sendChunkedToSinkWait(streamCtx, respSink, protocol.MsgProxyTCPData, streamID, buf[:n]) {
-					st.closed.Store(true)
-					break
+			} else {
+				n, rErr = conn.Read(fallbackBuf[:readCap])
+				if n > 0 {
+					if p.opts.OnActivity != nil {
+						p.opts.OnActivity()
+					}
+					if !p.sendChunkedToSinkWait(streamCtx, respSink, protocol.MsgProxyTCPData, streamID, fallbackBuf[:n]) {
+						st.closed.Store(true)
+						break
+					}
 				}
 			}
 			if rErr != nil {

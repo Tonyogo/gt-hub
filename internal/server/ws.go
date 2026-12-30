@@ -88,17 +88,21 @@ func newWSPeer(conn *protocol.Conn, caps protocol.Capabilities, endpoint string)
 		caps:     caps,
 		endpoint: endpoint,
 	}
+	wd := protocol.NewWriteWatchdog(wsPeerWriteTimeout, func() {
+		p.forceClose()
+	})
+	writeCtx := context.Background()
 	p.writer = protocol.NewAsyncWriter(protocol.AsyncWriterOptions{
 		MaxBytes:             protocol.DefaultWSQueueMaxBytes,
 		EnablePriority:       enablePriority,
 		HighPriorityMaxBytes: highMaxBytes,
 		WriteFn: func(frame protocol.AsyncFrame) error {
-			ctx, cancel := context.WithTimeout(context.Background(), wsPeerWriteTimeout)
-			defer cancel()
+			wd.Arm()
+			defer wd.Disarm()
 			if frame.Binary {
-				return p.conn.SendBinary(ctx, frame.Data)
+				return p.conn.SendBinary(writeCtx, frame.Data)
 			}
-			return p.conn.SendText(ctx, string(frame.Data))
+			return p.conn.SendTextBytes(writeCtx, frame.Data)
 		},
 		OnAbort: func() {
 			p.forceClose()
@@ -121,7 +125,7 @@ func (p *wsPeer) forceClose() {
 	_ = p.conn.CloseNow()
 }
 
-func (p *wsPeer) enqueueFrame(ctx context.Context, frame protocol.AsyncFrame, priority bool) error {
+func (p *wsPeer) enqueueFrame(ctx context.Context, frame protocol.AsyncFrame, priority bool, owned bool) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -131,9 +135,14 @@ func (p *wsPeer) enqueueFrame(ctx context.Context, frame protocol.AsyncFrame, pr
 		return errors.New("websocket connection closed")
 	}
 	ok := false
-	if priority {
+	switch {
+	case priority && owned:
+		ok = p.writer.EnqueuePriorityOwned(frame)
+	case priority:
 		ok = p.writer.EnqueuePriority(frame)
-	} else {
+	case owned:
+		ok = p.writer.EnqueueOwned(frame)
+	default:
 		ok = p.writer.Enqueue(frame)
 	}
 	if !ok {
@@ -155,29 +164,59 @@ func (p *wsPeer) SendControl(ctx context.Context, payload map[string]any, id str
 		if err != nil {
 			return err
 		}
-		return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: true, Data: pkt}, priority)
+		return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: true, Data: pkt}, priority, true)
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: false, Data: []byte(protocol.WSPrefixJSON + string(raw))}, priority)
+	buf := make([]byte, len(protocol.WSPrefixJSON)+len(raw))
+	copy(buf, protocol.WSPrefixJSON)
+	copy(buf[len(protocol.WSPrefixJSON):], raw)
+	return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: false, Data: buf}, priority, true)
 }
 
-func (p *wsPeer) SendBinary(ctx context.Context, payload []byte) error {
-	priority := false
+func (p *wsPeer) isPriorityBinary(payload []byte) bool {
 	if p.endpoint == "agent-ws" && len(payload) > 0 {
 		switch payload[0] {
 		case protocol.MsgTerminalRaw, protocol.MsgStreamInput, protocol.MsgStreamOutput, protocol.MsgHistorySync, protocol.MsgControlJSON:
-			priority = true
+			return true
 		}
 	}
-	return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: true, Data: payload}, priority)
+	return false
+}
+
+func (p *wsPeer) SendBinary(ctx context.Context, payload []byte) error {
+	return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: true, Data: payload}, p.isPriorityBinary(payload), false)
+}
+
+func (p *wsPeer) SendBinaryOwned(ctx context.Context, payload []byte, release func()) error {
+	return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: true, Data: payload, Release: release}, p.isPriorityBinary(payload), true)
+}
+
+func (p *wsPeer) SendBinaryWaitOwned(ctx context.Context, payload []byte, reserveBytes int64, release func()) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if !p.IsOpen() {
+		return errors.New("websocket connection closed")
+	}
+	if !p.writer.EnqueueWaitOwned(ctx, protocol.AsyncFrame{Binary: true, Data: payload, Release: release}, reserveBytes) {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		return errors.New("websocket connection closed")
+	}
+	return nil
 }
 
 func (p *wsPeer) SendText(ctx context.Context, text string) error {
 	priority := p.endpoint == "agent-ws" && !strings.HasPrefix(text, protocol.WSPrefixJSON)
-	return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: false, Data: []byte(text)}, priority)
+	return p.enqueueFrame(ctx, protocol.AsyncFrame{Binary: false, Data: []byte(text)}, priority, true)
 }
 
 func (p *wsPeer) ReadMessage(ctx context.Context) (bool, []byte, error) {
@@ -194,6 +233,32 @@ func (p *wsPeer) Close(code websocket.StatusCode, reason string) error {
 	p.mu.Unlock()
 	if p.writer != nil {
 		p.writer.Close(false)
+	}
+	return p.conn.Close(code, reason)
+}
+
+func (p *wsPeer) CloseGraceful(code websocket.StatusCode, reason string, timeout time.Duration) error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	p.closed = true
+	p.mu.Unlock()
+	if p.writer != nil {
+		p.writer.Close(true)
+		done := make(chan struct{})
+		go func() {
+			p.writer.Wait()
+			close(done)
+		}()
+		timer := time.NewTimer(timeout)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+			p.writer.Close(false)
+		}
 	}
 	return p.conn.Close(code, reason)
 }
@@ -307,7 +372,7 @@ func (h *wsHub) RegisterRoutes(mux *http.ServeMux) {
 		mux.HandleFunc(prefix+"/agent-ws", h.makeUpgradeHandler("agent-ws", true))
 		mux.HandleFunc(prefix+"/agent-data-ws", h.makeUpgradeHandler("agent-data-ws", false))
 		mux.HandleFunc(prefix+"/exec-ws", h.makeUpgradeHandler("exec-ws", true))
-		mux.HandleFunc(prefix+"/proxy-ws", h.makeUpgradeHandler("proxy-ws", true))
+		mux.HandleFunc(prefix+"/proxy-ws", h.makeUpgradeHandler("proxy-ws", false))
 	}
 }
 

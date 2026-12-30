@@ -25,21 +25,24 @@ import (
 	"github.com/Tonyogo/gt-hub/internal/security"
 )
 
-var cliStreamCongestionHighWaterBytes int64 = 6 * 1024 * 1024
+var (
+	cliStreamCongestionHighWaterBytes int64 = 6 * 1024 * 1024
+	httpDownstreamPauseBytes                = 1 * 1024 * 1024
+	httpDownstreamResumeBytes               = 512 * 1024
+	httpDownstreamMaxBufferedBytes          = 8 * 1024 * 1024
+)
 
 const (
-	proxyMaxChunkBytes           = protocol.DefaultProxyChunkBytes
-	maxDataChannelsPerHost       = 16
-	dataChannelHeartbeatInterval = 30 * time.Second
-	dataChannelHeartbeatTimeout  = 75 * time.Second
-	egressCacheTTL               = 60 * time.Second
-	egressRequestTimeout         = 8 * time.Second
-	egressMaxBodyBytes           = 16 * 1024
-	proxyRPCTimeoutDefault       = 10 * time.Second
-	proxyHighWaterMarkBytes        = 512 * 1024
-	httpDownstreamPauseBytes       = 256 * 1024
-	httpDownstreamResumeBytes      = 128 * 1024
-	httpDownstreamMaxBufferedBytes = 4 * 1024 * 1024
+	proxyMaxChunkBytes                 = protocol.DefaultProxyChunkBytes
+	maxDataChannelsPerHost             = 16
+	dataChannelHeartbeatInterval       = 30 * time.Second
+	dataChannelHeartbeatTimeout        = 75 * time.Second
+	egressCacheTTL                     = 60 * time.Second
+	egressRequestTimeout               = 8 * time.Second
+	egressMaxBodyBytes                 = 16 * 1024
+	proxyRPCTimeoutDefault             = 10 * time.Second
+	proxyHighWaterMarkBytes            = 512 * 1024
+	proxyControlReserveBytes     int64 = 512 * 1024
 )
 
 func proxyChunkSize(peer PeerConn) int {
@@ -144,6 +147,7 @@ type HTTPProxyOpts struct {
 type TCPStreamConsumer struct {
 	OnConnected func()
 	OnData      func(payload []byte)
+	OnRawFrame  func(raw []byte, payloadLen int)
 	OnClose     func(errorMsg, code string)
 }
 
@@ -151,6 +155,7 @@ type LocalTCPStreamHandle struct {
 	StreamID          string
 	Write             func(chunk []byte) bool
 	WriteStatus       func(chunk []byte) (accepted bool, highWater bool)
+	WriteWait         func(ctx context.Context, chunk []byte) bool
 	IsOpen            func() bool
 	GetBufferedAmount func() int64
 	Close             func()
@@ -192,6 +197,8 @@ type activeHTTPRequestState struct {
 	ended            bool
 	endErr           error
 	closed           bool
+	closedAtomic     atomic.Bool
+	uploadCancel     context.CancelFunc
 }
 
 type activeTCPStreamState struct {
@@ -201,6 +208,7 @@ type activeTCPStreamState struct {
 	cliPeer     PeerConn
 	agentPeer   PeerConn
 	dataChannel *agentDataChannel
+	closed      atomic.Bool
 
 	rateMu      sync.Mutex
 	rateBucket  int64
@@ -271,21 +279,33 @@ type egressCacheEntry struct {
 	expiresAt time.Time
 }
 
+type tcpStreamMapKey struct {
+	hostID   string
+	streamID string
+}
+
 type ProxyBridge struct {
 	hm *HostManager
 
+	// Strict lock hierarchy: pb.mu -> pb.httpMu -> pb.tcpMu -> ch.mu.
+	// pb.mu guards control-plane & data-channel state; httpMu and tcpMu allow
+	// concurrent RLock lookups on the data plane.
 	mu                   sync.Mutex
 	hubSecretKey         string
 	dataHBInterval       time.Duration
 	dataHBTimeout        time.Duration
-	activeHTTPRequests   map[string]*activeHTTPRequestState
-	hostToHTTPRequests   map[string]map[string]bool
-	activeTCPStreams     map[string]*activeTCPStreamState
-	hostToTCPStreams     map[string]map[string]bool
-	cliToTCPStreams      map[PeerConn]map[string]string
 	hostProxyDataSession map[string]string
 	hostDataChannels     map[string]map[*agentDataChannel]bool
 	egressCache          map[string]egressCacheEntry
+
+	httpMu             sync.RWMutex
+	activeHTTPRequests map[string]*activeHTTPRequestState
+	hostToHTTPRequests map[string]map[string]bool
+
+	tcpMu            sync.RWMutex
+	activeTCPStreams map[tcpStreamMapKey]*activeTCPStreamState
+	hostToTCPStreams map[string]map[string]bool
+	cliToTCPStreams  map[PeerConn]map[string]string
 
 	pendingPortListRPCs map[string]struct {
 		hostID string
@@ -307,7 +327,7 @@ func NewProxyBridge(hm *HostManager) *ProxyBridge {
 		hm:                   hm,
 		activeHTTPRequests:   make(map[string]*activeHTTPRequestState),
 		hostToHTTPRequests:   make(map[string]map[string]bool),
-		activeTCPStreams:     make(map[string]*activeTCPStreamState),
+		activeTCPStreams:     make(map[tcpStreamMapKey]*activeTCPStreamState),
 		hostToTCPStreams:     make(map[string]map[string]bool),
 		cliToTCPStreams:      make(map[PeerConn]map[string]string),
 		hostProxyDataSession: make(map[string]string),
@@ -349,10 +369,6 @@ func (pb *ProxyBridge) resolveCanonicalHost(hostID string) string {
 		return cid
 	}
 	return hostID
-}
-
-func tcpStreamKey(hostID, streamID string) string {
-	return hostID + "\x00" + streamID
 }
 
 func (pb *ProxyBridge) RegisterAgentSession(hostID, sessionID string) {
@@ -642,9 +658,9 @@ func (pb *ProxyBridge) handleAgentDataChannelDisconnected(ch *agentDataChannel) 
 }
 
 func (pb *ProxyBridge) removeTCPStreamIfChannel(hostID, streamID string, ch *agentDataChannel) *activeTCPStreamState {
-	pb.mu.Lock()
-	defer pb.mu.Unlock()
-	key := tcpStreamKey(hostID, streamID)
+	pb.tcpMu.Lock()
+	defer pb.tcpMu.Unlock()
+	key := tcpStreamMapKey{hostID: hostID, streamID: streamID}
 	state := pb.activeTCPStreams[key]
 	if state == nil || state.dataChannel != ch {
 		return nil
@@ -654,8 +670,8 @@ func (pb *ProxyBridge) removeTCPStreamIfChannel(hostID, streamID string, ch *age
 }
 
 func (pb *ProxyBridge) removeHTTPRequestIfChannel(reqID string, ch *agentDataChannel) *activeHTTPRequestState {
-	pb.mu.Lock()
-	defer pb.mu.Unlock()
+	pb.httpMu.Lock()
+	defer pb.httpMu.Unlock()
 	state := pb.activeHTTPRequests[reqID]
 	if state == nil || state.dataChannel != ch {
 		return nil
@@ -668,12 +684,12 @@ func (pb *ProxyBridge) getTCPStreamLocked(hostID, streamID string) *activeTCPStr
 	if streamID == "" {
 		return nil
 	}
-	if direct := pb.activeTCPStreams[tcpStreamKey(hostID, streamID)]; direct != nil && direct.hostID == hostID {
+	if direct := pb.activeTCPStreams[tcpStreamMapKey{hostID: hostID, streamID: streamID}]; direct != nil && direct.hostID == hostID {
 		return direct
 	}
 	canonicalHostID := pb.resolveCanonicalHost(hostID)
 	if canonicalHostID != hostID {
-		if direct := pb.activeTCPStreams[tcpStreamKey(canonicalHostID, streamID)]; direct != nil {
+		if direct := pb.activeTCPStreams[tcpStreamMapKey{hostID: canonicalHostID, streamID: streamID}]; direct != nil {
 			if direct.hostID == canonicalHostID || direct.hostID == hostID {
 				return direct
 			}
@@ -683,11 +699,12 @@ func (pb *ProxyBridge) getTCPStreamLocked(hostID, streamID string) *activeTCPStr
 }
 
 func (pb *ProxyBridge) cleanupTCPStreamLocked(hostID, streamID string) {
-	key := tcpStreamKey(hostID, streamID)
+	key := tcpStreamMapKey{hostID: hostID, streamID: streamID}
 	state := pb.activeTCPStreams[key]
 	if state == nil {
 		return
 	}
+	state.closed.Store(true)
 	delete(pb.activeTCPStreams, key)
 	if state.dataChannel != nil {
 		state.dataChannel.mu.Lock()
@@ -708,6 +725,7 @@ func (pb *ProxyBridge) cleanupTCPStreamLocked(hostID, streamID string) {
 }
 
 func (pb *ProxyBridge) cleanupHTTPRequestLocked(reqID string, state *activeHTTPRequestState) {
+	state.closedAtomic.Store(true)
 	if state.dataChannel != nil {
 		state.dataChannel.mu.Lock()
 		delete(state.dataChannel.httpRequests, reqID)
@@ -744,6 +762,37 @@ func sendChunkedProxyBinary(peer PeerConn, msgType byte, id string, payload []by
 			return err
 		}
 		if err := peer.SendBinary(context.Background(), pkt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sendChunkedProxyBinaryWait(ctx context.Context, peer PeerConn, msgType byte, id string, payload []byte) error {
+	if peer == nil {
+		return io.ErrClosedPipe
+	}
+	wp, ok := peer.(WaitingPeerConn)
+	if !ok {
+		return sendChunkedProxyBinary(peer, msgType, id, payload)
+	}
+	chunkLimit := proxyChunkSize(peer)
+	safeID := protocol.ClampPacketID(id)
+	for offset := 0; offset < len(payload); offset += chunkLimit {
+		end := offset + chunkLimit
+		if end > len(payload) {
+			end = len(payload)
+		}
+		seg := payload[offset:end]
+		pb := protocol.AcquireProxyFrameBuf()
+		hdrLen, err := protocol.WriteBinaryHeader(pb.Buf, msgType, safeID)
+		if err != nil {
+			pb.Release()
+			return err
+		}
+		copy(pb.Buf[hdrLen:], seg)
+		if err := wp.SendBinaryWaitOwned(ctx, pb.Buf[:hdrLen+len(seg)], proxyControlReserveBytes, pb.ReleaseFn()); err != nil {
+			pb.Release()
 			return err
 		}
 	}
@@ -790,6 +839,14 @@ func (s *activeHTTPRequestState) runFlowControlWorker() {
 }
 
 func (s *activeHTTPRequestState) pushChunk(payload []byte) error {
+	return s.pushChunkInternal(payload, true)
+}
+
+func (s *activeHTTPRequestState) pushChunkOwned(payload []byte) error {
+	return s.pushChunkInternal(payload, false)
+}
+
+func (s *activeHTTPRequestState) pushChunkInternal(payload []byte, copyData bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ended || s.closed {
@@ -802,10 +859,14 @@ func (s *activeHTTPRequestState) pushChunk(payload []byte) error {
 			msg:    "HTTP proxy downstream buffer overflow",
 		}
 	}
-	cp := make([]byte, len(payload))
-	copy(cp, payload)
-	s.chunks = append(s.chunks, cp)
-	s.bufferedBytes += len(cp)
+	data := payload
+	if copyData {
+		cp := make([]byte, len(payload))
+		copy(cp, payload)
+		data = cp
+	}
+	s.chunks = append(s.chunks, data)
+	s.bufferedBytes += len(data)
 	if s.bufferedBytes >= httpDownstreamPauseBytes && !s.downstreamPaused {
 		s.downstreamPaused = true
 		s.desiredPaused = true
@@ -824,8 +885,13 @@ func (s *activeHTTPRequestState) finish(err error) {
 	s.ended = true
 	s.endErr = err
 	headersReceived := s.headersReceived
+	uploadCancel := s.uploadCancel
+	s.uploadCancel = nil
 	s.cond.Broadcast()
 	s.mu.Unlock()
+	if uploadCancel != nil {
+		uploadCancel()
+	}
 
 	if err != nil {
 		if !headersReceived {
@@ -844,16 +910,22 @@ func (s *activeHTTPRequestState) finish(err error) {
 }
 
 func (s *activeHTTPRequestState) closeReader() {
+	s.closedAtomic.Store(true)
 	s.mu.Lock()
 	s.closed = true
 	s.ended = true
 	s.chunks = nil
 	s.bufferedBytes = 0
+	uploadCancel := s.uploadCancel
+	s.uploadCancel = nil
 	s.cond.Broadcast()
 	s.mu.Unlock()
+	if uploadCancel != nil {
+		uploadCancel()
+	}
 }
 
-func (s *activeHTTPRequestState) nextChunk() (chunk []byte, done bool, err error) {
+func (s *activeHTTPRequestState) nextChunk() (chunk []byte, more bool, done bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for len(s.chunks) == 0 && !s.ended && !s.closed {
@@ -863,6 +935,10 @@ func (s *activeHTTPRequestState) nextChunk() (chunk []byte, done bool, err error
 		chunk = s.chunks[0]
 		s.chunks[0] = nil
 		s.chunks = s.chunks[1:]
+		if len(s.chunks) == 0 {
+			s.chunks = nil
+		}
+		more = len(s.chunks) > 0
 		s.bufferedBytes -= len(chunk)
 		if s.bufferedBytes < 0 {
 			s.bufferedBytes = 0
@@ -872,12 +948,12 @@ func (s *activeHTTPRequestState) nextChunk() (chunk []byte, done bool, err error
 			s.desiredPaused = false
 			s.scheduleFlowControlLocked()
 		}
-		return chunk, false, nil
+		return chunk, more, false, nil
 	}
 	if s.endErr != nil {
-		return nil, true, s.endErr
+		return nil, false, true, s.endErr
 	}
-	return nil, true, nil
+	return nil, false, true, nil
 }
 
 func (pb *ProxyBridge) OpenLocalTCPStream(hostID, targetHost string, targetPort int, consumer TCPStreamConsumer) (*LocalTCPStreamHandle, int, error) {
@@ -898,35 +974,45 @@ func (pb *ProxyBridge) OpenLocalTCPStream(hostID, targetHost string, targetPort 
 
 	pb.mu.Lock()
 	dataChannel := pb.selectAgentChannelLocked(canonicalHostID)
+	pb.mu.Unlock()
 	targetAgent := agentPeer
 	if dataChannel != nil {
 		targetAgent = dataChannel.peer
 	}
 
 	streamID := newRandomProxyID("lpx")
-	key := tcpStreamKey(canonicalHostID, streamID)
-	for pb.activeTCPStreams[key] != nil {
-		streamID = newRandomProxyID("lpx")
-		key = tcpStreamKey(canonicalHostID, streamID)
+	key := tcpStreamMapKey{hostID: canonicalHostID, streamID: streamID}
+	streamState := &activeTCPStreamState{
+		streamID: streamID,
+		hostID:   canonicalHostID,
+		consumer: consumer,
 	}
 
-	pb.activeTCPStreams[key] = &activeTCPStreamState{
-		streamID:    streamID,
-		hostID:      canonicalHostID,
-		consumer:    consumer,
-		agentPeer:   targetAgent,
-		dataChannel: dataChannel,
+	pb.tcpMu.Lock()
+	for pb.activeTCPStreams[key] != nil {
+		streamID = newRandomProxyID("lpx")
+		key = tcpStreamMapKey{hostID: canonicalHostID, streamID: streamID}
 	}
+	streamState.streamID = streamID
 	if dataChannel != nil {
 		dataChannel.mu.Lock()
-		dataChannel.tcpStreams[streamID] = true
-		dataChannel.mu.Unlock()
+		if dataChannel.disconnected {
+			dataChannel.mu.Unlock()
+			dataChannel = nil
+			targetAgent = agentPeer
+		} else {
+			dataChannel.tcpStreams[streamID] = true
+			dataChannel.mu.Unlock()
+		}
 	}
+	streamState.agentPeer = targetAgent
+	streamState.dataChannel = dataChannel
+	pb.activeTCPStreams[key] = streamState
 	if pb.hostToTCPStreams[canonicalHostID] == nil {
 		pb.hostToTCPStreams[canonicalHostID] = make(map[string]bool)
 	}
 	pb.hostToTCPStreams[canonicalHostID][streamID] = true
-	pb.mu.Unlock()
+	pb.tcpMu.Unlock()
 
 	err := targetAgent.SendControl(context.Background(), map[string]any{
 		"type":     "proxy_tcp_connect",
@@ -935,27 +1021,17 @@ func (pb *ProxyBridge) OpenLocalTCPStream(hostID, targetHost string, targetPort 
 		"port":     targetPort,
 	}, canonicalHostID)
 	if err != nil {
-		pb.mu.Lock()
+		pb.tcpMu.Lock()
 		pb.cleanupTCPStreamLocked(canonicalHostID, streamID)
-		pb.mu.Unlock()
+		pb.tcpMu.Unlock()
 		return nil, http.StatusBadGateway, fmt.Errorf("Failed to dispatch proxy connect to agent '%s'", hostID)
 	}
 
 	var closeOnce sync.Once
-	var closedMu sync.Mutex
-	var closed bool
+	var closed atomic.Bool
 
 	writeWithStatus := func(chunk []byte) (accepted bool, highWater bool) {
-		closedMu.Lock()
-		isClosed := closed
-		closedMu.Unlock()
-		if isClosed || !targetAgent.IsOpen() {
-			return false, false
-		}
-		pb.mu.Lock()
-		exists := pb.activeTCPStreams[key] != nil
-		pb.mu.Unlock()
-		if !exists {
+		if closed.Load() || streamState.closed.Load() || !targetAgent.IsOpen() {
 			return false, false
 		}
 		if len(chunk) > 0 {
@@ -973,31 +1049,32 @@ func (pb *ProxyBridge) OpenLocalTCPStream(hostID, targetHost string, targetPort 
 			return accepted && !highWater
 		},
 		WriteStatus: writeWithStatus,
-		IsOpen: func() bool {
-			closedMu.Lock()
-			isClosed := closed
-			closedMu.Unlock()
-			if isClosed || !targetAgent.IsOpen() {
+		WriteWait: func(ctx context.Context, chunk []byte) bool {
+			if closed.Load() || streamState.closed.Load() || !targetAgent.IsOpen() || (ctx != nil && ctx.Err() != nil) {
 				return false
 			}
-			pb.mu.Lock()
-			exists := pb.activeTCPStreams[key] != nil
-			pb.mu.Unlock()
-			return exists
+			if len(chunk) > 0 {
+				if err := sendChunkedProxyBinaryWait(ctx, targetAgent, protocol.MsgProxyTCPData, streamID, chunk); err != nil {
+					return false
+				}
+			}
+			return true
+		},
+		IsOpen: func() bool {
+			return !closed.Load() && !streamState.closed.Load() && targetAgent.IsOpen()
 		},
 		GetBufferedAmount: func() int64 {
 			return targetAgent.BufferedAmount()
 		},
 		Close: func() {
 			closeOnce.Do(func() {
-				closedMu.Lock()
-				closed = true
-				closedMu.Unlock()
+				closed.Store(true)
+				streamState.closed.Store(true)
 
-				pb.mu.Lock()
+				pb.tcpMu.Lock()
 				stillActive := pb.activeTCPStreams[key] != nil
 				pb.cleanupTCPStreamLocked(canonicalHostID, streamID)
-				pb.mu.Unlock()
+				pb.tcpMu.Unlock()
 
 				if stillActive && targetAgent.IsOpen() {
 					_ = targetAgent.SendControl(context.Background(), map[string]any{
@@ -1077,6 +1154,7 @@ func (pb *ProxyBridge) HandleHTTPProxyRequest(w http.ResponseWriter, r *http.Req
 
 	pb.mu.Lock()
 	dataChannel := pb.selectAgentChannelLocked(canonicalHostID)
+	pb.mu.Unlock()
 	targetAgent := agentPeer
 	if dataChannel != nil {
 		targetAgent = dataChannel.peer
@@ -1085,31 +1163,38 @@ func (pb *ProxyBridge) HandleHTTPProxyRequest(w http.ResponseWriter, r *http.Req
 	state := &activeHTTPRequestState{
 		reqID:       reqID,
 		hostID:      canonicalHostID,
-		agentPeer:   targetAgent,
-		dataChannel: dataChannel,
 		headersCh:   make(chan struct{}),
 		headersErr:  make(chan error, 1),
 		respHeaders: make(http.Header),
 	}
 	state.cond = sync.NewCond(&state.mu)
 
-	pb.activeHTTPRequests[reqID] = state
+	pb.httpMu.Lock()
 	if dataChannel != nil {
 		dataChannel.mu.Lock()
-		dataChannel.httpRequests[reqID] = true
-		dataChannel.mu.Unlock()
+		if dataChannel.disconnected {
+			dataChannel.mu.Unlock()
+			dataChannel = nil
+			targetAgent = agentPeer
+		} else {
+			dataChannel.httpRequests[reqID] = true
+			dataChannel.mu.Unlock()
+		}
 	}
+	state.agentPeer = targetAgent
+	state.dataChannel = dataChannel
+	pb.activeHTTPRequests[reqID] = state
 	if pb.hostToHTTPRequests[canonicalHostID] == nil {
 		pb.hostToHTTPRequests[canonicalHostID] = make(map[string]bool)
 	}
 	pb.hostToHTTPRequests[canonicalHostID][reqID] = true
-	pb.mu.Unlock()
+	pb.httpMu.Unlock()
 
 	defer func() {
 		state.closeReader()
-		pb.mu.Lock()
+		pb.httpMu.Lock()
 		pb.cleanupHTTPRequestLocked(reqID, state)
-		pb.mu.Unlock()
+		pb.httpMu.Unlock()
 	}()
 
 	method := strings.ToUpper(r.Method)
@@ -1153,46 +1238,77 @@ func (pb *ProxyBridge) HandleHTTPProxyRequest(w http.ResponseWriter, r *http.Req
 
 	// Stream request body if present
 	if !isBodyless && r.Body != nil {
-		go func() {
-			buf := make([]byte, proxyChunkSize(targetAgent))
-			for {
-				n, readErr := r.Body.Read(buf)
-				if n > 0 {
-					for targetAgent.BufferedAmount() > proxyHighWaterMarkBytes {
-						pb.mu.Lock()
-						_, active := pb.activeHTTPRequests[reqID]
-						pb.mu.Unlock()
-						if !active || !targetAgent.IsOpen() || r.Context().Err() != nil {
-							return
+		uploadCtx, cancelUpload := context.WithCancel(r.Context())
+		state.mu.Lock()
+		if state.closed || state.ended {
+			state.mu.Unlock()
+			cancelUpload()
+		} else {
+			state.uploadCancel = cancelUpload
+			state.mu.Unlock()
+			defer cancelUpload()
+			go func() {
+				chunkLimit := proxyChunkSize(targetAgent)
+				wp, hasWait := targetAgent.(WaitingPeerConn)
+				safeReqID := protocol.ClampPacketID(reqID)
+				hdrLen := 2 + len(safeReqID)
+				var fallbackBuf []byte
+				if !hasWait {
+					fallbackBuf = make([]byte, chunkLimit)
+				}
+				for {
+					var n int
+					var readErr error
+					if hasWait {
+						pbBuf := protocol.AcquireProxyFrameBuf()
+						n, readErr = r.Body.Read(pbBuf.Buf[hdrLen : hdrLen+chunkLimit])
+						if n > 0 {
+							if state.closedAtomic.Load() || !targetAgent.IsOpen() || uploadCtx.Err() != nil {
+								pbBuf.Release()
+								return
+							}
+							if _, hErr := protocol.WriteBinaryHeader(pbBuf.Buf, protocol.MsgProxyHTTPReqBody, safeReqID); hErr != nil {
+								pbBuf.Release()
+								return
+							}
+							if err := wp.SendBinaryWaitOwned(uploadCtx, pbBuf.Buf[:hdrLen+n], proxyControlReserveBytes, pbBuf.ReleaseFn()); err != nil {
+								pbBuf.Release()
+								return
+							}
+						} else {
+							pbBuf.Release()
 						}
-						time.Sleep(5 * time.Millisecond)
+					} else {
+						n, readErr = r.Body.Read(fallbackBuf)
+						if n > 0 {
+							for targetAgent.BufferedAmount() > proxyHighWaterMarkBytes {
+								if state.closedAtomic.Load() || !targetAgent.IsOpen() || uploadCtx.Err() != nil {
+									return
+								}
+								time.Sleep(5 * time.Millisecond)
+							}
+							if state.closedAtomic.Load() {
+								return
+							}
+							if err := sendChunkedProxyBinary(targetAgent, protocol.MsgProxyHTTPReqBody, reqID, fallbackBuf[:n]); err != nil {
+								return
+							}
+						}
 					}
-					pb.mu.Lock()
-					_, active := pb.activeHTTPRequests[reqID]
-					pb.mu.Unlock()
-					if !active {
-						return
-					}
-					if err := sendChunkedProxyBinary(targetAgent, protocol.MsgProxyHTTPReqBody, reqID, buf[:n]); err != nil {
+					if readErr != nil {
+						if errors.Is(readErr, io.EOF) {
+							if !state.closedAtomic.Load() && targetAgent.IsOpen() {
+								_ = targetAgent.SendControl(context.Background(), map[string]any{
+									"type":  "proxy_http_req_end",
+									"reqId": reqID,
+								}, canonicalHostID)
+							}
+						}
 						return
 					}
 				}
-				if readErr != nil {
-					if errors.Is(readErr, io.EOF) {
-						pb.mu.Lock()
-						_, active := pb.activeHTTPRequests[reqID]
-						pb.mu.Unlock()
-						if active && targetAgent.IsOpen() {
-							_ = targetAgent.SendControl(context.Background(), map[string]any{
-								"type":  "proxy_http_req_end",
-								"reqId": reqID,
-							}, canonicalHostID)
-						}
-					}
-					return
-				}
-			}
-		}()
+			}()
+		}
 	}
 
 	// Wait for response headers, timeout, or request cancellation
@@ -1260,15 +1376,19 @@ func (pb *ProxyBridge) HandleHTTPProxyRequest(w http.ResponseWriter, r *http.Req
 	})
 	defer stopCancel()
 
+	const maxUnflushedBytes = 256 * 1024
+	unflushed := 0
 	for {
-		chunk, done, chunkErr := state.nextChunk()
+		chunk, more, done, chunkErr := state.nextChunk()
 		if len(chunk) > 0 {
 			if _, wErr := w.Write(chunk); wErr != nil {
 				sendAbort()
 				return
 			}
-			if flusher != nil {
+			unflushed += len(chunk)
+			if flusher != nil && (!more || unflushed >= maxUnflushedBytes) {
 				flusher.Flush()
+				unflushed = 0
 			}
 		}
 		if chunkErr != nil {
@@ -1276,6 +1396,9 @@ func (pb *ProxyBridge) HandleHTTPProxyRequest(w http.ResponseWriter, r *http.Req
 			panic(http.ErrAbortHandler)
 		}
 		if done {
+			if flusher != nil && unflushed > 0 {
+				flusher.Flush()
+			}
 			return
 		}
 	}
@@ -1309,17 +1432,23 @@ func (pb *ProxyBridge) HandleAgentBinaryFrame(hostID string, pkt protocol.Binary
 
 	switch pkt.MsgType {
 	case protocol.MsgProxyHTTPResBody:
-		pb.mu.Lock()
+		pb.httpMu.RLock()
 		state := pb.activeHTTPRequests[pkt.ID]
-		pb.mu.Unlock()
+		pb.httpMu.RUnlock()
 		if state != nil && matchesHost(state.hostID) && len(pkt.Payload) > 0 {
-			if err := state.pushChunk(pkt.Payload); err != nil {
-				pb.mu.Lock()
+			var pushErr error
+			if len(pkt.Raw) > 0 {
+				pushErr = state.pushChunkOwned(pkt.Payload)
+			} else {
+				pushErr = state.pushChunk(pkt.Payload)
+			}
+			if pushErr != nil {
+				pb.httpMu.Lock()
 				if pb.activeHTTPRequests[pkt.ID] == state {
 					pb.cleanupHTTPRequestLocked(pkt.ID, state)
 				}
-				pb.mu.Unlock()
-				state.finish(err)
+				pb.httpMu.Unlock()
+				state.finish(pushErr)
 				if state.agentPeer != nil && state.agentPeer.IsOpen() {
 					_ = state.agentPeer.SendControl(context.Background(), map[string]any{
 						"type":  "proxy_http_abort",
@@ -1331,22 +1460,24 @@ func (pb *ProxyBridge) HandleAgentBinaryFrame(hostID string, pkt protocol.Binary
 		return true
 
 	case protocol.MsgProxyTCPData:
-		pb.mu.Lock()
-		state := pb.activeTCPStreams[tcpStreamKey(hostID, pkt.ID)]
+		pb.tcpMu.RLock()
+		state := pb.activeTCPStreams[tcpStreamMapKey{hostID: hostID, streamID: pkt.ID}]
 		if state == nil {
 			if canonicalHostID == "" {
 				canonicalHostID = pb.resolveCanonicalHost(hostID)
 			}
 			if canonicalHostID != hostID {
-				state = pb.activeTCPStreams[tcpStreamKey(canonicalHostID, pkt.ID)]
+				state = pb.activeTCPStreams[tcpStreamMapKey{hostID: canonicalHostID, streamID: pkt.ID}]
 			}
 		}
 		var consumer TCPStreamConsumer
 		if state != nil && matchesHost(state.hostID) {
 			consumer = state.consumer
 		}
-		pb.mu.Unlock()
-		if consumer.OnData != nil {
+		pb.tcpMu.RUnlock()
+		if consumer.OnRawFrame != nil && len(pkt.Raw) > 0 {
+			consumer.OnRawFrame(pkt.Raw, len(pkt.Payload))
+		} else if consumer.OnData != nil {
 			consumer.OnData(pkt.Payload)
 		}
 		return true
@@ -1382,9 +1513,9 @@ func (pb *ProxyBridge) HandleAgentControlMessage(hostID string, msg map[string]a
 	switch typ {
 	case "proxy_http_headers":
 		reqID, _ := msg["reqId"].(string)
-		pb.mu.Lock()
+		pb.httpMu.RLock()
 		state := pb.activeHTTPRequests[reqID]
-		pb.mu.Unlock()
+		pb.httpMu.RUnlock()
 		if state != nil && matchesHost(state.hostID) {
 			state.mu.Lock()
 			if rawHeaders, ok := msg["headers"].(map[string]any); ok {
@@ -1429,14 +1560,14 @@ func (pb *ProxyBridge) HandleAgentControlMessage(hostID string, msg map[string]a
 
 	case "proxy_http_end":
 		reqID, _ := msg["reqId"].(string)
-		pb.mu.Lock()
+		pb.httpMu.Lock()
 		state := pb.activeHTTPRequests[reqID]
 		if state != nil && matchesHost(state.hostID) {
 			pb.cleanupHTTPRequestLocked(reqID, state)
 		} else {
 			state = nil
 		}
-		pb.mu.Unlock()
+		pb.httpMu.Unlock()
 		if state != nil {
 			errText, _ := msg["error"].(string)
 			code, _ := msg["code"].(string)
@@ -1456,13 +1587,13 @@ func (pb *ProxyBridge) HandleAgentControlMessage(hostID string, msg map[string]a
 
 	case "proxy_tcp_connected":
 		streamID, _ := msg["streamId"].(string)
-		pb.mu.Lock()
+		pb.tcpMu.RLock()
 		state := pb.getTCPStreamLocked(hostID, streamID)
 		var onConn func()
 		if state != nil && matchesHost(state.hostID) {
 			onConn = state.consumer.OnConnected
 		}
-		pb.mu.Unlock()
+		pb.tcpMu.RUnlock()
 		if onConn != nil {
 			onConn()
 		}
@@ -1470,14 +1601,14 @@ func (pb *ProxyBridge) HandleAgentControlMessage(hostID string, msg map[string]a
 
 	case "proxy_tcp_close":
 		streamID, _ := msg["streamId"].(string)
-		pb.mu.Lock()
+		pb.tcpMu.Lock()
 		state := pb.getTCPStreamLocked(hostID, streamID)
 		var onClose func(string, string)
 		if state != nil && matchesHost(state.hostID) {
 			onClose = state.consumer.OnClose
 			pb.cleanupTCPStreamLocked(state.hostID, streamID)
 		}
-		pb.mu.Unlock()
+		pb.tcpMu.Unlock()
 		if onClose != nil {
 			errText, _ := msg["error"].(string)
 			code, _ := msg["code"].(string)
@@ -1627,11 +1758,11 @@ func (pb *ProxyBridge) HandleCLIConnection(ctx context.Context, conn PeerConn, r
 		return
 	}
 
-	pb.mu.Lock()
+	pb.tcpMu.Lock()
 	if pb.cliToTCPStreams[conn] == nil {
 		pb.cliToTCPStreams[conn] = make(map[string]string)
 	}
-	pb.mu.Unlock()
+	pb.tcpMu.Unlock()
 
 	if chunkLimit := proxyChunkSize(conn); chunkLimit > protocol.DefaultProxyChunkBytes {
 		_ = conn.SendControl(ctx, map[string]any{
@@ -1645,7 +1776,7 @@ func (pb *ProxyBridge) HandleCLIConnection(ctx context.Context, conn PeerConn, r
 	}
 
 	defer func() {
-		pb.mu.Lock()
+		pb.tcpMu.Lock()
 		streams := pb.cliToTCPStreams[conn]
 		delete(pb.cliToTCPStreams, conn)
 		type closeTarget struct {
@@ -1666,7 +1797,7 @@ func (pb *ProxyBridge) HandleCLIConnection(ctx context.Context, conn PeerConn, r
 				targets = append(targets, closeTarget{streamID: streamID, agent: agentPeer})
 			}
 		}
-		pb.mu.Unlock()
+		pb.tcpMu.Unlock()
 
 		for _, t := range targets {
 			_ = t.agent.SendControl(context.Background(), map[string]any{
@@ -1698,17 +1829,17 @@ func (pb *ProxyBridge) evictCongestedCLIStream(cliPeer PeerConn, incomingStreamI
 		return false
 	}
 	nowMs := time.Now().UnixMilli()
-	pb.mu.Lock()
+	pb.tcpMu.Lock()
 	cliSet := pb.cliToTCPStreams[cliPeer]
 	if len(cliSet) <= 1 {
-		pb.mu.Unlock()
+		pb.tcpMu.Unlock()
 		return false
 	}
 	var victim *activeTCPStreamState
 	var victimRecent int64 = -1
 	var victimTotal int64 = -1
 	for sID, hID := range cliSet {
-		st := pb.activeTCPStreams[tcpStreamKey(hID, sID)]
+		st := pb.activeTCPStreams[tcpStreamMapKey{hostID: hID, streamID: sID}]
 		if st == nil {
 			continue
 		}
@@ -1720,14 +1851,14 @@ func (pb *ProxyBridge) evictCongestedCLIStream(cliPeer PeerConn, incomingStreamI
 		}
 	}
 	if victim == nil {
-		pb.mu.Unlock()
+		pb.tcpMu.Unlock()
 		return false
 	}
 	pb.cleanupTCPStreamLocked(victim.hostID, victim.streamID)
 	victimID := victim.streamID
 	victimHost := victim.hostID
 	victimAgent := victim.agentPeer
-	pb.mu.Unlock()
+	pb.tcpMu.Unlock()
 
 	const msg = "Stream closed due to CLI downstream congestion"
 	if victimAgent != nil && victimAgent.IsOpen() {
@@ -1763,16 +1894,20 @@ func (pb *ProxyBridge) handleCLIMessage(cliPeer PeerConn, canonicalHostID string
 			if !ok {
 				return
 			}
-			pb.mu.Lock()
+			pb.tcpMu.RLock()
 			state := pb.getTCPStreamLocked(canonicalHostID, pkt.ID)
 			var targetAgent PeerConn
 			if state != nil && state.cliPeer == cliPeer && state.hostID == canonicalHostID {
 				targetAgent = state.agentPeer
 			}
-			pb.mu.Unlock()
+			pb.tcpMu.RUnlock()
 			if targetAgent != nil && targetAgent.IsOpen() {
 				if len(pkt.Payload) <= proxyChunkSize(targetAgent) {
-					_ = targetAgent.SendBinary(context.Background(), data)
+					if wp, ok := targetAgent.(WaitingPeerConn); ok {
+						_ = wp.SendBinaryOwned(context.Background(), data, nil)
+					} else {
+						_ = targetAgent.SendBinary(context.Background(), data)
+					}
 				} else {
 					_ = sendChunkedProxyBinary(targetAgent, protocol.MsgProxyTCPData, pkt.ID, pkt.Payload)
 				}
@@ -1832,31 +1967,19 @@ func (pb *ProxyBridge) handleCLIMessage(cliPeer PeerConn, canonicalHostID string
 			return
 		}
 
-		streamKey := tcpStreamKey(canonicalHostID, streamID)
+		streamKey := tcpStreamMapKey{hostID: canonicalHostID, streamID: streamID}
 		pb.mu.Lock()
-		if pb.activeTCPStreams[streamKey] != nil {
-			pb.mu.Unlock()
-			_ = cliPeer.SendControl(context.Background(), map[string]any{
-				"type":     "proxy_tcp_close",
-				"streamId": streamID,
-				"error":    "Duplicate streamId already active",
-				"code":     "EEXIST",
-			}, canonicalHostID)
-			return
-		}
-
 		dataChannel := pb.selectAgentChannelLocked(canonicalHostID)
+		pb.mu.Unlock()
 		targetAgent := currentAgent
 		if dataChannel != nil {
 			targetAgent = dataChannel.peer
 		}
 
 		streamState := &activeTCPStreamState{
-			streamID:    streamID,
-			hostID:      canonicalHostID,
-			cliPeer:     cliPeer,
-			agentPeer:   targetAgent,
-			dataChannel: dataChannel,
+			streamID: streamID,
+			hostID:   canonicalHostID,
+			cliPeer:  cliPeer,
 		}
 		streamState.consumer = TCPStreamConsumer{
 			OnConnected: func() {
@@ -1879,6 +2002,28 @@ func (pb *ProxyBridge) handleCLIMessage(cliPeer PeerConn, canonicalHostID string
 				streamState.recordDownstream(int64(len(payload)), time.Now().UnixMilli())
 				_ = sendChunkedProxyBinary(cliPeer, protocol.MsgProxyTCPData, streamID, payload)
 			},
+			OnRawFrame: func(raw []byte, payloadLen int) {
+				if !cliPeer.IsOpen() {
+					return
+				}
+				if cliPeer.BufferedAmount() >= cliStreamCongestionHighWaterBytes {
+					if pb.evictCongestedCLIStream(cliPeer, streamID) {
+						return
+					}
+				}
+				streamState.recordDownstream(int64(payloadLen), time.Now().UnixMilli())
+				if payloadLen <= proxyChunkSize(cliPeer) {
+					if wp, ok := cliPeer.(WaitingPeerConn); ok {
+						_ = wp.SendBinaryOwned(context.Background(), raw, nil)
+					} else {
+						_ = cliPeer.SendBinary(context.Background(), raw)
+					}
+					return
+				}
+				if pkt, ok := protocol.DecodeBinaryPacket(raw); ok {
+					_ = sendChunkedProxyBinary(cliPeer, protocol.MsgProxyTCPData, streamID, pkt.Payload)
+				}
+			},
 			OnClose: func(errMsg, code string) {
 				if cliPeer.IsOpen() {
 					p := map[string]any{
@@ -1896,12 +2041,31 @@ func (pb *ProxyBridge) handleCLIMessage(cliPeer PeerConn, canonicalHostID string
 			},
 		}
 
-		pb.activeTCPStreams[streamKey] = streamState
+		pb.tcpMu.Lock()
+		if pb.activeTCPStreams[streamKey] != nil {
+			pb.tcpMu.Unlock()
+			_ = cliPeer.SendControl(context.Background(), map[string]any{
+				"type":     "proxy_tcp_close",
+				"streamId": streamID,
+				"error":    "Duplicate streamId already active",
+				"code":     "EEXIST",
+			}, canonicalHostID)
+			return
+		}
 		if dataChannel != nil {
 			dataChannel.mu.Lock()
-			dataChannel.tcpStreams[streamID] = true
-			dataChannel.mu.Unlock()
+			if dataChannel.disconnected {
+				dataChannel.mu.Unlock()
+				dataChannel = nil
+				targetAgent = currentAgent
+			} else {
+				dataChannel.tcpStreams[streamID] = true
+				dataChannel.mu.Unlock()
+			}
 		}
+		streamState.agentPeer = targetAgent
+		streamState.dataChannel = dataChannel
+		pb.activeTCPStreams[streamKey] = streamState
 		if pb.hostToTCPStreams[canonicalHostID] == nil {
 			pb.hostToTCPStreams[canonicalHostID] = make(map[string]bool)
 		}
@@ -1910,12 +2074,12 @@ func (pb *ProxyBridge) handleCLIMessage(cliPeer PeerConn, canonicalHostID string
 			pb.cliToTCPStreams[cliPeer] = make(map[string]string)
 		}
 		pb.cliToTCPStreams[cliPeer][streamID] = canonicalHostID
-		pb.mu.Unlock()
+		pb.tcpMu.Unlock()
 
 		if err := targetAgent.SendControl(context.Background(), control, canonicalHostID); err != nil {
-			pb.mu.Lock()
+			pb.tcpMu.Lock()
 			pb.cleanupTCPStreamLocked(canonicalHostID, streamID)
-			pb.mu.Unlock()
+			pb.tcpMu.Unlock()
 			if cliPeer.IsOpen() {
 				_ = cliPeer.SendControl(context.Background(), map[string]any{
 					"type":     "proxy_tcp_close",
@@ -1931,14 +2095,14 @@ func (pb *ProxyBridge) handleCLIMessage(cliPeer PeerConn, canonicalHostID string
 		if streamID == "" {
 			return
 		}
-		pb.mu.Lock()
+		pb.tcpMu.Lock()
 		state := pb.getTCPStreamLocked(canonicalHostID, streamID)
 		var targetAgent PeerConn
 		if state != nil && state.cliPeer == cliPeer && state.hostID == canonicalHostID {
 			targetAgent = state.agentPeer
 			pb.cleanupTCPStreamLocked(canonicalHostID, streamID)
 		}
-		pb.mu.Unlock()
+		pb.tcpMu.Unlock()
 		if targetAgent != nil && targetAgent.IsOpen() {
 			_ = targetAgent.SendControl(context.Background(), control, canonicalHostID)
 		}
@@ -1951,6 +2115,7 @@ func (pb *ProxyBridge) HandleAgentDisconnected(hostID string) {
 		return entryHostID == hostID || entryHostID == canonicalHostID
 	}
 
+	// Phase 1: control-plane state under pb.mu
 	pb.mu.Lock()
 	delete(pb.hostProxyDataSession, hostID)
 	delete(pb.hostProxyDataSession, canonicalHostID)
@@ -1964,36 +2129,6 @@ func (pb *ProxyBridge) HandleAgentDisconnected(hostID string) {
 				channelsToClose = append(channelsToClose, ch)
 			}
 			delete(pb.hostDataChannels, keyHost)
-		}
-	}
-
-	var failedHTTP []*activeHTTPRequestState
-	for _, keyHost := range []string{hostID, canonicalHostID} {
-		if set := pb.hostToHTTPRequests[keyHost]; set != nil {
-			for reqID := range set {
-				if state := pb.activeHTTPRequests[reqID]; state != nil {
-					failedHTTP = append(failedHTTP, state)
-					delete(pb.activeHTTPRequests, reqID)
-				}
-			}
-			delete(pb.hostToHTTPRequests, keyHost)
-		}
-	}
-
-	var failedTCP []TCPStreamConsumer
-	for _, keyHost := range []string{hostID, canonicalHostID} {
-		if set := pb.hostToTCPStreams[keyHost]; set != nil {
-			streamIDs := make([]string, 0, len(set))
-			for id := range set {
-				streamIDs = append(streamIDs, id)
-			}
-			for _, id := range streamIDs {
-				if st := pb.getTCPStreamLocked(keyHost, id); st != nil {
-					failedTCP = append(failedTCP, st.consumer)
-					pb.cleanupTCPStreamLocked(st.hostID, id)
-				}
-			}
-			delete(pb.hostToTCPStreams, keyHost)
 		}
 	}
 
@@ -2019,6 +2154,43 @@ func (pb *ProxyBridge) HandleAgentDisconnected(hostID string) {
 		}
 	}
 	pb.mu.Unlock()
+
+	// Phase 2: HTTP data-plane state under pb.httpMu
+	var failedHTTP []*activeHTTPRequestState
+	pb.httpMu.Lock()
+	for _, keyHost := range []string{hostID, canonicalHostID} {
+		if set := pb.hostToHTTPRequests[keyHost]; set != nil {
+			for reqID := range set {
+				if state := pb.activeHTTPRequests[reqID]; state != nil {
+					state.closedAtomic.Store(true)
+					failedHTTP = append(failedHTTP, state)
+					delete(pb.activeHTTPRequests, reqID)
+				}
+			}
+			delete(pb.hostToHTTPRequests, keyHost)
+		}
+	}
+	pb.httpMu.Unlock()
+
+	// Phase 3: TCP data-plane state under pb.tcpMu
+	var failedTCP []TCPStreamConsumer
+	pb.tcpMu.Lock()
+	for _, keyHost := range []string{hostID, canonicalHostID} {
+		if set := pb.hostToTCPStreams[keyHost]; set != nil {
+			streamIDs := make([]string, 0, len(set))
+			for id := range set {
+				streamIDs = append(streamIDs, id)
+			}
+			for _, id := range streamIDs {
+				if st := pb.getTCPStreamLocked(keyHost, id); st != nil {
+					failedTCP = append(failedTCP, st.consumer)
+					pb.cleanupTCPStreamLocked(st.hostID, id)
+				}
+			}
+			delete(pb.hostToTCPStreams, keyHost)
+		}
+	}
+	pb.tcpMu.Unlock()
 
 	for _, ch := range channelsToClose {
 		ch.mu.Lock()

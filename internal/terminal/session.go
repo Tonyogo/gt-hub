@@ -33,6 +33,19 @@ type PeerConn interface {
 	BufferedAmount() int64
 }
 
+// WaitingPeerConn is optionally implemented by PeerConn implementations backed by
+// protocol.AsyncWriter (such as server.wsPeer) to provide zero-copy ownership transfer
+// and event-driven backpressure without polling sleeps.
+//
+// Ownership contract matches protocol.AsyncWriter: when nil is returned, release
+// (if non-nil) is invoked exactly once by the peer; when an error is returned,
+// release is NOT invoked and remains the caller's responsibility.
+type WaitingPeerConn interface {
+	PeerConn
+	SendBinaryOwned(ctx context.Context, payload []byte, release func()) error
+	SendBinaryWaitOwned(ctx context.Context, payload []byte, reserveBytes int64, release func()) error
+}
+
 var (
 	terminalQueryRe = regexp.MustCompile(`\x1b(?:\](?:4|10|11|12);\?(?:\x1b\\|\x07)|\[[>?=]?(?:0)?c|\[\??6n|\[\??\d+\$p|\[>0?q|\[(?:14|18|19|20|21)t)`)
 	decModeRe       = regexp.MustCompile(`\x1b\[\?([0-9;]+)([hl])|\x1bc`)

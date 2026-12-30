@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -746,6 +747,18 @@ func (f *failingResponseWriter) WriteHeader(int)             {}
 func (f *failingResponseWriter) Write([]byte) (int, error)   { return 0, io.ErrClosedPipe }
 
 func TestHTTPProxyFlowControlOrderAndBufferCap(t *testing.T) {
+	origPause := httpDownstreamPauseBytes
+	origResume := httpDownstreamResumeBytes
+	origMax := httpDownstreamMaxBufferedBytes
+	httpDownstreamPauseBytes = 256 * 1024
+	httpDownstreamResumeBytes = 128 * 1024
+	httpDownstreamMaxBufferedBytes = 4 * 1024 * 1024
+	defer func() {
+		httpDownstreamPauseBytes = origPause
+		httpDownstreamResumeBytes = origResume
+		httpDownstreamMaxBufferedBytes = origMax
+	}()
+
 	hm := NewHostManager(nil)
 	defer hm.Close()
 	pb := NewProxyBridge(hm)
@@ -1129,4 +1142,293 @@ func TestProxyBridgeSingleStreamCongestionIsolation(t *testing.T) {
 		t.Fatalf("expected only s-heavy closed on agentPeer with ENOBUFS, got %+v", aClosed)
 	}
 	cancel()
+}
+
+type flushCountingResponseWriter struct {
+	hdr     http.Header
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	flushes int
+	onWrite func(n int)
+}
+
+func (f *flushCountingResponseWriter) Header() http.Header { return f.hdr }
+func (f *flushCountingResponseWriter) WriteHeader(int)     {}
+func (f *flushCountingResponseWriter) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	f.buf.Write(p)
+	n := f.buf.Len()
+	f.mu.Unlock()
+	if f.onWrite != nil {
+		f.onWrite(n)
+	}
+	return len(p), nil
+}
+func (f *flushCountingResponseWriter) Flush() {
+	f.mu.Lock()
+	f.flushes++
+	f.mu.Unlock()
+}
+
+func TestHTTPProxyCoalescedFlush(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	pb := NewProxyBridge(hm)
+
+	headersSent := make(chan string, 1)
+	agentPeer := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	agentPeer.onControl = func(ctrl map[string]any) {
+		if ctrl["type"] == "proxy_http_start" {
+			reqID := ctrl["reqId"].(string)
+			headersSent <- reqID
+		}
+	}
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "flush-host", AgentPeer: agentPeer})
+
+	// 1. Back-to-back queued chunks coalesce flushes until queue drains or 256 KiB reached.
+	rw := &flushCountingResponseWriter{hdr: make(http.Header)}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pb.HandleHTTPProxyRequest(rw, httptest.NewRequest(http.MethodGet, "/bulk", nil), HTTPProxyOpts{
+			HostID:    "flush-host",
+			TargetURL: "http://127.0.0.1:8080/bulk",
+		})
+	}()
+
+	reqID := <-headersSent
+	pb.httpMu.RLock()
+	state := pb.activeHTTPRequests[reqID]
+	pb.httpMu.RUnlock()
+	if state == nil {
+		t.Fatal("expected active HTTP request state")
+	}
+
+	// Pre-queue 4 chunks of 32 KiB each BEFORE releasing headersCh so the response
+	// loop sees multiple queued chunks immediately on wake-up.
+	chunk := bytes.Repeat([]byte("X"), 32*1024)
+	for i := 0; i < 4; i++ {
+		if err := state.pushChunk(chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pb.HandleAgentControlMessage("flush-host", map[string]any{
+		"type":       "proxy_http_headers",
+		"reqId":      reqID,
+		"statusCode": float64(200),
+		"headers":    map[string]any{},
+	})
+	pb.HandleAgentControlMessage("flush-host", map[string]any{
+		"type":  "proxy_http_end",
+		"reqId": reqID,
+	})
+	<-done
+
+	rw.mu.Lock()
+	gotLen := rw.buf.Len()
+	gotFlushes := rw.flushes
+	rw.mu.Unlock()
+	if gotLen != 4*len(chunk) {
+		t.Fatalf("gotLen = %d, want %d", gotLen, 4*len(chunk))
+	}
+	// 1 flush after WriteHeader + 1 coalesced flush after all 4 chunks drained = 2 (< 5).
+	if gotFlushes >= 5 {
+		t.Fatalf("expected coalesced flushes < 5 (header + coalesced body), got %d", gotFlushes)
+	}
+}
+
+type waitingMockPeer struct {
+	*mockPeer
+	waitFn func(ctx context.Context, payload []byte, reserveBytes int64, release func()) error
+}
+
+func (w *waitingMockPeer) SendBinaryOwned(ctx context.Context, payload []byte, release func()) error {
+	if err := w.SendBinary(ctx, payload); err != nil {
+		return err
+	}
+	if release != nil {
+		release()
+	}
+	return nil
+}
+
+func (w *waitingMockPeer) SendBinaryWaitOwned(ctx context.Context, payload []byte, reserveBytes int64, release func()) error {
+	if w.waitFn != nil {
+		return w.waitFn(ctx, payload, reserveBytes, release)
+	}
+	return w.SendBinaryOwned(ctx, payload, release)
+}
+
+func TestHTTPProxyUploadEventDrivenBackpressure(t *testing.T) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	pb := NewProxyBridge(hm)
+
+	blocked := make(chan struct{}, 1)
+	releaseBlock := make(chan struct{})
+	var uploaded atomic.Int64
+	var reqEndSeen atomic.Bool
+	base := newMockPeer(protocol.Capabilities{BinaryControl: true})
+	var capturedReqID atomic.Value
+	base.onControl = func(ctrl map[string]any) {
+		switch ctrl["type"] {
+		case "proxy_http_start":
+			reqID := ctrl["reqId"].(string)
+			capturedReqID.Store(reqID)
+		case "proxy_http_req_end":
+			reqEndSeen.Store(true)
+		}
+	}
+	wp := &waitingMockPeer{
+		mockPeer: base,
+		waitFn: func(ctx context.Context, payload []byte, reserveBytes int64, release func()) error {
+			select {
+			case blocked <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseBlock:
+				uploaded.Add(int64(len(payload)))
+				if release != nil {
+					release()
+				}
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	}
+	_, _ = hm.RegisterAgent(RegisterAgentOpts{HostID: "bp-host", AgentPeer: wp})
+
+	// 1. Test normal unblock resumes upload and sends proxy_http_req_end
+	body := bytes.Repeat([]byte("u"), 1024)
+	req := httptest.NewRequest(http.MethodPost, "/up", bytes.NewReader(body))
+	req.ContentLength = int64(len(body))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pb.HandleHTTPProxyRequest(httptest.NewRecorder(), req, HTTPProxyOpts{
+			HostID:    "bp-host",
+			TargetURL: "http://127.0.0.1:8080/up",
+		})
+	}()
+
+	select {
+	case <-blocked:
+	case <-time.After(time.Second):
+		t.Fatal("expected upload goroutine to block in SendBinaryWaitOwned")
+	}
+	close(releaseBlock)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && !reqEndSeen.Load() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !reqEndSeen.Load() || uploaded.Load() == 0 {
+		t.Fatalf("expected upload completion after unblock, uploaded=%d reqEnd=%v", uploaded.Load(), reqEndSeen.Load())
+	}
+	pb.HandleAgentControlMessage("bp-host", map[string]any{
+		"type":       "proxy_http_headers",
+		"reqId":      capturedReqID.Load().(string),
+		"statusCode": float64(200),
+		"headers":    map[string]any{},
+	})
+	pb.HandleAgentControlMessage("bp-host", map[string]any{
+		"type":  "proxy_http_end",
+		"reqId": capturedReqID.Load().(string),
+	})
+	<-done
+
+	// 2. Test context cancel unblocks SendBinaryWaitOwned immediately
+	releaseBlock = make(chan struct{})
+	canceled := make(chan struct{}, 1)
+	wp.waitFn = func(ctx context.Context, payload []byte, reserveBytes int64, release func()) error {
+		select {
+		case blocked <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		select {
+		case canceled <- struct{}{}:
+		default:
+		}
+		return ctx.Err()
+	}
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	req2 := httptest.NewRequest(http.MethodPost, "/up2", bytes.NewReader(body)).WithContext(reqCtx)
+	req2.ContentLength = int64(len(body))
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		pb.HandleHTTPProxyRequest(httptest.NewRecorder(), req2, HTTPProxyOpts{
+			HostID:    "bp-host",
+			TargetURL: "http://127.0.0.1:8080/up2",
+		})
+	}()
+	<-blocked
+	cancelReq()
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("expected blocked SendBinaryWaitOwned to cancel immediately on request cancel")
+	}
+	<-done2
+}
+
+type noopPeer struct {
+	caps protocol.Capabilities
+}
+
+func (n *noopPeer) SendControl(context.Context, map[string]any, string) error { return nil }
+func (n *noopPeer) SendBinary(context.Context, []byte) error                  { return nil }
+func (n *noopPeer) SendText(context.Context, string) error                    { return nil }
+func (n *noopPeer) Close(websocket.StatusCode, string) error                  { return nil }
+func (n *noopPeer) IsOpen() bool                                              { return true }
+func (n *noopPeer) Caps() protocol.Capabilities                               { return n.caps }
+func (n *noopPeer) BufferedAmount() int64                                     { return 0 }
+
+func BenchmarkProxyBridgeTCPDispatchParallel(b *testing.B) {
+	hm := NewHostManager(nil)
+	defer hm.Close()
+	pb := NewProxyBridge(hm)
+
+	caps := protocol.Capabilities{BinaryControl: true, MaxProxyChunk: protocol.MaxProxyChunkBytes}
+	agentPeer := &noopPeer{caps: caps}
+	cliPeer := &noopPeer{caps: caps}
+	if _, err := hm.RegisterAgent(RegisterAgentOpts{HostID: "bench-host", AgentPeer: agentPeer}); err != nil {
+		b.Fatal(err)
+	}
+
+	const numStreams = 8
+	packets := make([]protocol.BinaryPacket, numStreams)
+	cliFrames := make([][]byte, numStreams)
+	payload := make([]byte, protocol.MaxProxyChunkBytes)
+	for i := 0; i < numStreams; i++ {
+		sid := fmt.Sprintf("bench-s-%d", i)
+		pb.handleCLIMessage(cliPeer, "bench-host", false, []byte(protocol.WSPrefixJSON+fmt.Sprintf(`{"type":"proxy_tcp_connect","streamId":"%s","host":"127.0.0.1","port":8080}`, sid)))
+		raw, err := protocol.EncodeBinaryPacket(protocol.MsgProxyTCPData, sid, payload)
+		if err != nil {
+			b.Fatal(err)
+		}
+		pkt, ok := protocol.DecodeBinaryPacket(raw)
+		if !ok {
+			b.Fatal("decode failed")
+		}
+		packets[i] = pkt
+		cliFrames[i] = raw
+	}
+
+	var seq atomic.Uint64
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(p *testing.PB) {
+		for p.Next() {
+			idx := int(seq.Add(1)) % numStreams
+			if idx%2 == 0 {
+				pb.HandleAgentBinaryFrame("bench-host", packets[idx])
+			} else {
+				pb.handleCLIMessage(cliPeer, "bench-host", true, cliFrames[idx])
+			}
+		}
+	})
 }
